@@ -1,0 +1,45 @@
+name: Build Orbit Pi for Apple Silicon
+on:
+  workflow_dispatch:
+  push:
+    paths: ['.github/workflows/orbit-macos.yml']
+permissions:
+  contents: read
+jobs:
+  arm64:
+    runs-on: macos-26
+    timeout-minutes: 50
+    env:
+      ORBIT_COMMIT: bbe1ce6fb0801a59b8dfc274138e424a72036c31
+      SIGNING: '0'
+      SKIP_BUILD: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: imrj05/orbit
+          ref: bbe1ce6fb0801a59b8dfc274138e424a72036c31
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - name: Build and package
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$ORBIT_COMMIT"
+          cargo build --locked --release -p orbit-pi --target aarch64-apple-darwin
+          lipo -verify_arch arm64 target/aarch64-apple-darwin/release/orbit-pi
+          bash scripts/make-dmg.sh arm64
+          hdiutil verify dist/*.dmg
+          cd dist
+          shasum -a 256 ./*.dmg > SHA256SUMS.txt
+          printf '%s\n' "$ORBIT_COMMIT" > SOURCE-COMMIT.txt
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Orbit-Pi-macOS-arm64-bbe1ce6
+          path: |
+            dist/*.dmg
+            dist/SHA256SUMS.txt
+            dist/SOURCE-COMMIT.txt
+          if-no-files-found: error
+          retention-days: 3
