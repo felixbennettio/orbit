@@ -23,12 +23,16 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
-      - name: Build and package
+      - name: Compile and verify arm64 binary
+        id: compile
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$ORBIT_COMMIT"
           cargo build --locked --release -p orbit-pi --target aarch64-apple-darwin
-          lipo -verify_arch arm64 target/aarch64-apple-darwin/release/orbit-pi
+          lipo target/aarch64-apple-darwin/release/orbit-pi -verify_arch arm64
+      - name: Package and verify DMG
+        run: |
+          set -euo pipefail
           bash scripts/make-dmg.sh arm64
           hdiutil verify dist/*.dmg
           cd dist
@@ -41,5 +45,26 @@ jobs:
             dist/*.dmg
             dist/SHA256SUMS.txt
             dist/SOURCE-COMMIT.txt
+          if-no-files-found: error
+          retention-days: 3
+      - name: Preserve signed app or executable if packaging fails
+        if: failure() && steps.compile.outcome == 'success'
+        run: |
+          set -euo pipefail
+          mkdir -p fallback
+          printf '%s\n' "$ORBIT_COMMIT" > fallback/SOURCE-COMMIT.txt
+          app="target/package/arm64/Orbit Pi.app"
+          if [ -d "$app" ] && codesign --verify --strict "$app"; then
+            ditto -c -k --keepParent "$app" fallback/Orbit-Pi-arm64.app.zip
+          else
+            tar -czf fallback/orbit-pi-arm64-binary.tar.gz -C target/aarch64-apple-darwin/release orbit-pi
+          fi
+          (cd fallback; shasum -a 256 Orbit-Pi-arm64.app.zip > SHA256SUMS.txt 2>/dev/null || shasum -a 256 orbit-pi-arm64-binary.tar.gz > SHA256SUMS.txt)
+      - name: Upload fallback
+        if: failure() && steps.compile.outcome == 'success'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Orbit-Pi-macOS-arm64-bbe1ce6-fallback
+          path: fallback/
           if-no-files-found: error
           retention-days: 3
