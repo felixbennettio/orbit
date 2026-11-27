@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Open local files from chat.** Clicking a Markdown link to an absolute local
+  file path opens the file in the default app. A trailing line number is
+  ignored when opening the file if it is not part of the filename.
+
 - **Swap-hover buttons render under Reduce Motion.** Tinted, Danger, Destructive and Glass
 buttons carry their one-frame hover swap from `variant_treatment`; under Reduce Motion the
 zero-duration branch of `motion::fade` set a second hover style on the same element, and

@@ -56,6 +56,7 @@ summary sparkline to read that day across the whole row:
   (GPUI paths and text, no webview), `subgraph` groups included, with the copyable source one
   click away; every other Mermaid diagram type keeps the honest source block instead of a fake
   preview
+- Click a Markdown link to an absolute local file path to open it in your default app.
 - In-transcript find (⌘F) and a full-window image lightbox
 - **Session details side panel** — the top bar's `ⓘ` chip opens an inspector in the right dock — rename (or generate a title), the machine, folder and branch, model and thinking level, context usage, activity (prompts sent, replies received, tool calls and failures), session token and cost totals, working-tree changes with Review / Commit, and the copyable session id and file shown in full — beside the chat, sharing it with Review and the Explorer
 - Save any settled response as Markdown from its footer, or export the **visible transcript** from the command palette. Both use a native save dialog and refuse to overwrite files. Exports omit thinking, tool output, and image data; the visible transcript may omit earlier history after compaction

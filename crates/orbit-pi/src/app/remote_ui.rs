@@ -153,7 +153,7 @@ impl OrbitApp {
 
     /// Say why a local-disk surface is unavailable, instead of opening it on
     /// the wrong machine. Returns whether the caller should stop.
-    pub(super) fn block_local_surface_for_remote(&mut self) -> bool {
+    pub(crate) fn block_local_surface_for_remote(&mut self) -> bool {
         let Some(name) = self.remote_host_name().map(str::to_owned) else {
             return false;
         };

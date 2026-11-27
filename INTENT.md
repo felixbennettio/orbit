@@ -592,6 +592,10 @@ legacy app today:
 
 ### Implementation status (living)
 
+Explicit Markdown text links to existing absolute local files open in the OS
+file handler on click. The transcript checks the full path before interpreting
+an editor-style `:line` suffix. URL links use the existing URL handler.
+
 The prompt composer marks misspelled words with the wavy underline a native text
 view draws, once typing pauses. Orbit paints its own text, so AppKit never
 spell-checked it: `spellcheck.rs` splits a draft into prose runs (fenced and

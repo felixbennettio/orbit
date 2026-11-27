@@ -1590,7 +1590,7 @@ fn register_text_selection(
                 if let Some(value) = url.strip_prefix("orbit-color-copy:") {
                     cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
                 } else {
-                    cx.open_url(&url);
+                    open_markdown_text_link(&url, cx);
                 }
             }
             window.refresh();
@@ -8450,6 +8450,49 @@ fn autolink_end(chars: &[char], start: usize) -> Option<usize> {
 /// Parse GFM inline syntax: `` `code` ``, `**bold**`, `*italic*`, `_italic_`,
 /// `~~strike~~`, `[links](url)`, and bare `http(s)://` URLs. `\*`-style
 /// escapes render literally.
+fn markdown_absolute_file_path(target: &str) -> Option<&Path> {
+    let target = target.trim();
+    let target = target
+        .strip_prefix('<')
+        .and_then(|path| path.strip_suffix('>'))
+        .unwrap_or(target);
+    let path = Path::new(target);
+    (path.is_absolute() && !target.starts_with("//") && !target.starts_with(r"\\"))
+        .then_some(path)
+}
+
+fn markdown_local_file_path(path: &Path) -> Option<&Path> {
+    if path.is_file() {
+        return Some(path);
+    }
+    // An editor-style line suffix is a hint unless it is part of a real name.
+    let (file, line) = path.to_str()?.rsplit_once(':')?;
+    let file = Path::new(file);
+    (file.is_absolute()
+        && !line.is_empty()
+        && line.bytes().all(|byte| byte.is_ascii_digit())
+        && file.is_file())
+    .then_some(file)
+}
+
+fn open_markdown_text_link(target: &str, cx: &mut App) {
+    let Some(path) = markdown_absolute_file_path(target) else {
+        cx.open_url(target);
+        return;
+    };
+    let app = cx
+        .try_global::<crate::main_window::Shell>()
+        .and_then(|shell| shell.0.borrow().clone());
+    if let Some(app) = app {
+        if app.update(cx, |app, _| app.block_local_surface_for_remote()) {
+            return;
+        }
+    }
+    if let Some(path) = markdown_local_file_path(path) {
+        crate::platform::open_path_default(path);
+    }
+}
+
 fn parse_inline(text: &str) -> Vec<InlineSpan> {
     let mut spans: Vec<InlineSpan> = Vec::new();
     let mut current = InlineSpan::default();
@@ -8534,10 +8577,22 @@ fn parse_inline(text: &str) -> Vec<InlineSpan> {
                 }
                 let mut matched = false;
                 if let Some(label_end) = label_end {
-                    if let Some(close) = (label_end + 2..chars.len())
-                        .take_while(|&k| chars[k] != '\n')
-                        .find(|&k| chars[k] == ')')
-                    {
+                    let start = label_end + 2;
+                    let close = if chars.get(start) == Some(&'<') {
+                        (start + 1..chars.len())
+                            .take_while(|&k| chars[k] != '\n')
+                            .find(|&k| chars[k] == '>')
+                            .map(|end| end + 1)
+                            .filter(|&end| chars.get(end) == Some(&')'))
+                    } else {
+                        None
+                    };
+                    let close = close.or_else(|| {
+                        (start..chars.len())
+                            .take_while(|&k| chars[k] != '\n')
+                            .find(|&k| chars[k] == ')')
+                    });
+                    if let Some(close) = close {
                         flush_span(&mut spans, &mut current);
                         let mut span = current.clone();
                         span.text = chars[i + 1..label_end].iter().collect();
@@ -8973,7 +9028,7 @@ fn paragraph_text_live(
                     ranges,
                     move |range_ix: usize, _, cx| {
                         if let Some((_, url)) = links.get(range_ix) {
-                            cx.open_url(url);
+                            open_markdown_text_link(url, cx);
                         }
                     },
                 ),
@@ -13197,6 +13252,34 @@ mod tests {
         // The radius never exceeds a capsule.
         assert_eq!(chip.radius(px(16.)), px(4.));
         assert_eq!(chip.radius(px(6.)), px(3.));
+    }
+
+    #[test]
+    fn markdown_local_file_links_resolve_absolute_paths() {
+        fn resolve(target: &str) -> Option<&Path> {
+            markdown_absolute_file_path(target).and_then(markdown_local_file_path)
+        }
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("Project Notes (draft) 文档.md");
+        std::fs::write(&path, "notes").unwrap();
+        let target = path.to_str().unwrap();
+        let spans = parse_inline(&format!("[Notes](<{target}:3>)"));
+        let link = spans.iter().find_map(|span| span.link.as_deref()).unwrap();
+
+        assert_eq!(resolve(target), Some(path.as_path()));
+        assert_eq!(resolve(link), Some(path.as_path()));
+        assert_eq!(resolve(&format!("{target}:abc")), None);
+        assert_eq!(resolve("notes.md"), None);
+        assert_eq!(resolve("https://example.com/notes.md"), None);
+        assert_eq!(resolve("//example.com/notes.md"), None);
+
+        #[cfg(unix)]
+        {
+            let literal = dir.path().join("Project Notes (draft) 文档.md:3");
+            std::fs::write(&literal, "notes").unwrap();
+            assert_eq!(resolve(link), Some(literal.as_path()));
+        }
     }
 
     #[test]
