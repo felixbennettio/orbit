@@ -621,13 +621,10 @@ pub struct OrbitApp {
     approval: Option<ApprovalRequest>,
     /// Highlighted button in the approval bar (arrow keys + hover move it).
     approval_highlight: usize,
-    /// Focus handle that carries the `Approval` key context while the bar is
-    /// open (focus moves here so ↑/↓/Enter/Escape hit it).
+    /// Tab stop that carries the `Approval` key context while the bar is open.
     approval_focus: FocusHandle,
-    /// Focus the approval bar on the next paint (`tick` has no window).
+    /// Restore composer focus on paint if a finished approval owned it.
     approval_focus_pending: bool,
-    /// Whatever held focus when the approval bar took it.
-    approval_return_focus: ReturnFocus,
     /// The id of the running `ask_user_question` tool call, if any. Set on
     /// `tool_execution_start`, cleared on its `tool_execution_end`.
     ask_tool_id: Option<String>,
@@ -1591,10 +1588,10 @@ pub struct OrbitApp {
     mcp_external_check_at: Option<Instant>,
 }
 
-/// Long text pasted into the composer, collapsed into a pill instead of
-/// flooding the box (see `composer.rs`'s paste gate).
+/// Text held in the composer as a pill, from a long paste or a transcript quote.
 #[derive(Clone)]
 struct PastedText {
+    quoted: bool,
     /// First non-empty line, for the chip label.
     title: String,
     /// Total line count, for the chip label.
@@ -1614,9 +1611,17 @@ impl PastedText {
             .take(80)
             .collect::<String>();
         Self {
+            quoted: false,
             title,
             lines: content.lines().count(),
             content,
+        }
+    }
+
+    fn quote(content: String) -> Self {
+        Self {
+            quoted: true,
+            ..Self::new(content)
         }
     }
 }
@@ -2228,13 +2233,8 @@ impl OrbitApp {
             }
         });
 
-        // Ctrl+C / Cmd+C with a live transcript selection copies that
-        // selection even while the composer holds focus. An interceptor is
-        // the only hook that runs before focus-path action dispatch, so the
-        // composer keeps its own copy whenever the transcript has nothing
-        // selected. `secondary` is Ctrl on Windows and Linux, Cmd on macOS;
-        // `platform` is the Win/Super key off macOS, so requiring it drops
-        // Ctrl+C.
+        // Transcript copy and quotation must intercept before focus-path
+        // dispatch so they can act on a selection while the composer has focus.
         let copy_selection_sub = {
             let app = cx.entity().downgrade();
             cx.intercept_keystrokes(move |event, _window, cx| {
@@ -2247,19 +2247,23 @@ impl OrbitApp {
                 } else {
                     modifiers.platform
                 };
-                if keystroke.key != "c"
-                    || !modifiers.secondary()
-                    || modifiers.shift
-                    || modifiers.alt
-                    || extra_modifier
-                {
+                let copy = keystroke.key == "c" && !modifiers.shift && modifiers.secondary();
+                let quote = cfg!(target_os = "macos")
+                    && keystroke.key == "q"
+                    && modifiers.shift
+                    && modifiers.platform;
+                if (!copy && !quote) || modifiers.alt || extra_modifier {
                     return;
                 }
                 let _ = app.update(cx, |app, cx| {
                     let Some(text) = app.transcript.selected_text() else {
                         return;
                     };
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    if quote {
+                        app.attach_transcript_quote(text, cx);
+                    } else {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
                     cx.stop_propagation();
                 });
             })
@@ -2601,12 +2605,11 @@ impl OrbitApp {
             command_palette: None,
             palette_return_focus: ReturnFocus::default(),
             dialog_return_focus: ReturnFocus::default(),
-            approval_return_focus: ReturnFocus::default(),
             dialog: None,
             dialog_focus_pending: false,
             approval: None,
             approval_highlight: 0,
-            approval_focus: cx.focus_handle(),
+            approval_focus: cx.focus_handle().tab_stop(true),
             approval_focus_pending: false,
             ask_tool_id: None,
             ask_questions: Vec::new(),

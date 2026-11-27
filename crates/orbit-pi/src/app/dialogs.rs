@@ -271,13 +271,12 @@ impl OrbitApp {
         }
         self.approval_highlight = 0;
         self.approval = Some(request);
-        self.approval_focus_pending = true;
         cx.notify();
     }
 
     /// Answer the open approval with the chosen option (`None` = cancelled /
-    /// dismissed, which the extension treats as a denial). Hands focus back to
-    /// the composer so typing continues.
+    /// dismissed, which the extension treats as a denial). Return to the
+    /// composer only when the closing bar held focus.
     pub(super) fn respond_to_approval(
         &mut self,
         option: Option<String>,
@@ -294,8 +293,9 @@ impl OrbitApp {
             None => DialogResponse::Cancelled,
         };
         self.respond_to_dialog(&request.id, &response);
-        let opener = self.approval_return_focus.take();
-        self.return_focus(opener, window, cx);
+        if self.approval_focus.is_focused(window) {
+            self.input.read(cx).focus(window);
+        }
         cx.notify();
     }
 

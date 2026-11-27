@@ -315,6 +315,80 @@ fn tab_cycles_inside_an_open_form_modal(cx: &mut gpui::TestAppContext) {
     );
 }
 
+fn open_test_approval(app: &Entity<OrbitApp>, cx: &mut gpui::VisualTestContext) {
+    app.update(cx, |app, cx| {
+        app.open_approval(
+            ApprovalRequest {
+                id: "guard-request".into(),
+                tool: "edit".into(),
+                detail: "notes.txt".into(),
+                options: vec!["Allow once".into(), "Deny".into()],
+            },
+            cx,
+        );
+    });
+    cx.run_until_parked();
+}
+
+#[gpui::test]
+fn pending_approval_preserves_composer_focus_and_draft(cx: &mut gpui::TestAppContext) {
+    let (app, cx) = open_app(cx);
+    open_test_approval(&app, cx);
+
+    cx.simulate_keystrokes("d r a f t shift-enter m o r e");
+    app.update(cx, |app, _| {
+        app.pending_regenerate = Some(PendingRegenerate {
+            state_id: "waiting-for-state".into(),
+            text: "earlier prompt".into(),
+            images: Vec::new(),
+        });
+    });
+    for shortcut in [
+        crate::platform::shortcuts::SEND,
+        crate::platform::shortcuts::SEND_ALTERNATE,
+        crate::platform::shortcuts::STEER,
+    ] {
+        cx.simulate_keystrokes(shortcut);
+    }
+    app.update(cx, |app, cx| {
+        app.submit_as("draft\nmore".into(), SendMode::FollowUp, cx);
+        assert!(app.pending_regenerate.is_some());
+    });
+    cx.update(|window, cx| {
+        let app = app.read(cx);
+        let input = app.input.read(cx);
+        assert!(input.focus_handle(cx).is_focused(window));
+        assert_eq!(input.text(), "draft\nmore");
+        assert!(app.approval.is_some());
+    });
+
+    cx.simulate_keystrokes("shift-tab");
+    cx.update(|window, cx| assert!(app.read(cx).approval_focus.is_focused(window)));
+    cx.simulate_keystrokes("down");
+    cx.update(|_, cx| assert_eq!(app.read(cx).approval_highlight, 1));
+    cx.simulate_keystrokes("enter");
+    cx.update(|window, cx| {
+        let app = app.read(cx);
+        let input = app.input.read(cx);
+        assert!(app.approval.is_none());
+        assert!(input.focus_handle(cx).is_focused(window));
+        assert_eq!(input.text(), "draft\nmore");
+    });
+}
+
+#[gpui::test]
+fn answering_approval_outside_the_bar_preserves_sidebar_focus(cx: &mut gpui::TestAppContext) {
+    let (app, cx) = open_app(cx);
+    cx.simulate_keystrokes(crate::platform::shortcuts::FOCUS_SESSIONS);
+    open_test_approval(&app, cx);
+
+    app.update_in(cx, |app, window, cx| {
+        assert!(app.sidebar_focus.is_focused(window));
+        app.respond_to_approval(None, window, cx);
+        assert!(app.sidebar_focus.is_focused(window));
+    });
+}
+
 /// The main composer keeps Tab as focus traversal when no modal is open.
 #[gpui::test]
 fn without_a_modal_tab_still_leaves_the_composer(cx: &mut gpui::TestAppContext) {

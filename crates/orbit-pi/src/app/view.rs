@@ -697,12 +697,13 @@ impl Render for OrbitApp {
                 None => self.input.read(cx).focus(window),
             }
         }
-        // The inline approval bar owns the keyboard the same way.
-        if self.approval_focus_pending {
-            self.approval_focus_pending = false;
-            self.approval_return_focus
-                .capture(&self.approval_focus, window, cx);
-            window.focus(&self.approval_focus);
+        // An inline approval never takes focus on arrival. If it goes away
+        // on an RPC event, restore focus only if the bar was using it.
+        if std::mem::take(&mut self.approval_focus_pending)
+            && self.approval.is_none()
+            && self.approval_focus.is_focused(window)
+        {
+            self.input.read(cx).focus(window);
         }
         // The rename/move field takes the keyboard when its dialog opens, and
         // hands it back on the first frame after the dialog is gone. Closing
@@ -1410,6 +1411,13 @@ impl Render for OrbitApp {
                         .w_full()
                         .relative();
                     if !empty {
+                        let app = cx.entity().downgrade();
+                        self.transcript
+                            .set_quote_handler(std::rc::Rc::new(move |text, cx| {
+                                let _ = app.update(cx, |app, cx| {
+                                    app.attach_transcript_quote(text, cx);
+                                });
+                            }));
                         slot = slot
                             .child(self.transcript.render(
                                 review_workspace.as_deref(),
@@ -1554,7 +1562,7 @@ impl Render for OrbitApp {
                                         // the queue and composer (no scrim modal).
                                         .children(self.ask_panel(cx))
                                         .children(self.inline_dialog(cx))
-                                        .children(self.approval_bar(cx))
+                                        .children(self.approval_bar(window, cx))
                                         // Queued follow-ups wait here (sticky above
                                         // the composer) until the task finishes.
                                         .children(self.queue_bar(cx))
@@ -4779,9 +4787,8 @@ impl OrbitApp {
 
     /// The primary send control. `running` selects the glyph that matches
     /// what a send actually does (queue a follow-up / steer the live turn),
-    /// and `has_payload` drives the resting state: a disabled control when
-    /// there is nothing to send, so the button never accepts a click that
-    /// silently does nothing.
+    /// and `has_payload` controls whether the label is shown. Sending is
+    /// disabled while pi waits for an approval or there is nothing to send.
     pub(super) fn send_button(
         &self,
         has_payload: bool,
@@ -4809,8 +4816,16 @@ impl OrbitApp {
         } else {
             platform::shortcuts::label(platform::shortcuts::SEND)
         };
-        let tooltip = if has_payload {
-            tr!("composer.shortcut_hint", keys = shortcut, action = action.clone())
+        let blocked = self.approval.is_some();
+        let enabled = has_payload && !blocked;
+        let tooltip = if blocked {
+            tr!("sidebar.status_approval")
+        } else if has_payload {
+            tr!(
+                "composer.shortcut_hint",
+                keys = shortcut,
+                action = action.clone()
+            )
         } else {
             tr!("composer.nothing_to_send")
         };
@@ -4831,7 +4846,7 @@ impl OrbitApp {
         // used to inherit the page ink, so in dark mode it stayed near-white
         // while the fill was light — invisible on the button, however readable
         // it was on the canvas.
-        let label_color = if has_payload {
+        let label_color = if enabled {
             theme.action_fg
         } else {
             theme.text_disabled
@@ -4846,7 +4861,7 @@ impl OrbitApp {
             ButtonSize::Medium,
         )
         .rounded_full()
-        .when(has_payload, |control| {
+        .when(enabled, |control| {
             control
                 .raised(theme.action, &theme)
                 .pressed_state(&theme, PressedRamp::Action)
@@ -4871,7 +4886,7 @@ impl OrbitApp {
             if has_payload { 1.0 } else { 0.0 },
             move |control, hover, morphed| {
                 control
-                    .bg(if has_payload {
+                    .bg(if enabled {
                         crate::motion::blend(theme.action, theme.action_hover, hover)
                     } else {
                         theme.overlay
@@ -4913,11 +4928,21 @@ impl OrbitApp {
             SendMode::FollowUp => ("icons/arrow-up.svg", tr!("composer.queue")),
             SendMode::Steer => ("icons/arrow-up-right.svg", tr!("composer.steer")),
         };
-        let tooltip = tr!(
-            "composer.shortcut_hint",
-            keys = mode.shortcut_label(theme.ui.composer_send_mode),
-            action = mode.label()
-        );
+        let blocked = self.approval.is_some();
+        let ink = if blocked {
+            theme.text_disabled
+        } else {
+            theme.text_secondary
+        };
+        let tooltip = if blocked {
+            tr!("sidebar.status_approval")
+        } else {
+            tr!(
+                "composer.shortcut_hint",
+                keys = mode.shortcut_label(theme.ui.composer_send_mode),
+                action = mode.label()
+            )
+        };
         // Bespoke: the composer's send lanes are round, labelled pills that
         // sit on the glass composer beside the morphing primary; no `Button`
         // variant is fully rounded with an overlay face.
@@ -4934,21 +4959,20 @@ impl OrbitApp {
         // `overlay`, not an opaque raised face: the composer is glass over a
         // wallpaper, and this pill is a control floating on it.
         .bg(theme.overlay)
-        .pressed_state(&theme, PressedRamp::Wash)
-        .cursor_pointer()
-        .on_mouse_up(
-            MouseButton::Left,
-            cx.listener(Self::on_send_alternate_click),
-        )
+        .when(!blocked, |button| {
+            button
+                .pressed_state(&theme, PressedRamp::Wash)
+                .cursor_pointer()
+                .on_mouse_up(
+                    MouseButton::Left,
+                    cx.listener(Self::on_send_alternate_click),
+                )
+        })
         .tooltip(move |_, cx| cx.new(|_| Tooltip::new(tooltip.clone())).into())
         .text_size(button::label_size(ButtonSize::Medium).px(&theme))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(theme.text_secondary)
-        .child(icon(
-            glyph,
-            ButtonSize::Medium.icon_size().px(&theme),
-            theme.text_secondary,
-        ))
+        .text_color(ink)
+        .child(icon(glyph, ButtonSize::Medium.icon_size().px(&theme), ink))
         .child(
             div()
                 .debug_selector(|| "send-alternate-label".to_string())
@@ -4956,6 +4980,9 @@ impl OrbitApp {
                 .line_height(relative(1.))
                 .child(label),
         );
+        if blocked {
+            return button.into_any_element();
+        }
         crate::motion::hover(
             button,
             "send-alternate-btn",
@@ -5440,10 +5467,10 @@ impl OrbitApp {
     /// The inline access-guard approval: a compact bar directly above the
     /// composer asking whether a mutating tool call may run. Rendered here
     /// rather than as the scrim modal so the transcript stays visible and the
-    /// answer sits next to the composer. Each option is a button; the bar also
-    /// owns the `Approval` key context (↑/↓ move, ⏎ confirms, esc denies). It
+    /// answer sits next to the composer. Shift-Tab from the composer reaches
+    /// the bar's `Approval` context (↑/↓ move, ⏎ confirms, esc denies). It
     /// reveals by animating its own height so the page never jumps.
-    pub(super) fn approval_bar(&self, cx: &Context<Self>) -> Option<AnyElement> {
+    pub(super) fn approval_bar(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
         /// Fixed row height — a single-line prompt, so the reveal can animate
         /// a known height and the surrounding layout can never reflow abruptly.
         const BAR_H: f32 = 48.;
@@ -5467,8 +5494,9 @@ impl OrbitApp {
             .flex()
             .items_center()
             .gap(DynamicSpacing::Base06.px(&theme));
+        let focused = self.approval_focus.is_focused(window);
         for (ix, option) in request.options.iter().enumerate() {
-            let highlighted = ix == self.approval_highlight;
+            let highlighted = focused && ix == self.approval_highlight;
             let is_deny = option.eq_ignore_ascii_case("deny");
             let is_primary = !is_deny && !option.to_ascii_lowercase().contains("always");
             let id = ElementId::NamedInteger("approval-option".into(), ix as u64);

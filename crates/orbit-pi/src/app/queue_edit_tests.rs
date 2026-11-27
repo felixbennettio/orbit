@@ -133,6 +133,78 @@ fn wire_message(command: &Value) -> &str {
     command["message"].as_str().unwrap_or("")
 }
 
+#[gpui::test]
+fn an_image_only_paste_reaches_pi_in_each_send_lane(cx: &mut gpui::TestAppContext) {
+    use base64::Engine as _;
+
+    let (app, fake) = app_with_logging_pi(cx, "image-only");
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(1, 1)
+        .write_to(&mut png, image::ImageFormat::Png)
+        .unwrap();
+    let png = png.into_inner();
+    let expected_images = serde_json::json!([{
+        "type": "image",
+        "data": base64::engine::general_purpose::STANDARD.encode(&png),
+        "mimeType": "image/png",
+    }]);
+    let image = gpui::Image::from_bytes(gpui::ImageFormat::Png, png);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let workspace = sessions::canonical_workspace_path(&fake.dir);
+            app.current_workspace = Some(workspace.clone());
+            app.workspaces.push(workspace);
+            for (index, mode) in [SendMode::FollowUp, SendMode::FollowUp, SendMode::Steer]
+                .into_iter()
+                .enumerate()
+            {
+                // Paste and send before the heartbeat has drained the clipboard.
+                app.input
+                    .update(cx, |input, _| input.pasted_images.push(image.clone()));
+                app.submit_as(String::new(), mode, cx);
+                assert!(app.attachments.is_empty(), "send should consume the image");
+                if index == 0 {
+                    assert_eq!(app.transcript.user_turn_images(0).len(), 1);
+                }
+            }
+            assert_eq!(app.queue.follow_up, [""]);
+            assert_eq!(app.queue.steering, [""]);
+        });
+    });
+    let commands = fake.wait_for(3);
+    assert_eq!(wire_types(&commands), ["prompt", "follow_up", "steer"]);
+    for command in commands {
+        assert_eq!(command["message"], "");
+        assert_eq!(command["images"], expected_images);
+    }
+}
+
+#[gpui::test]
+fn quotes_reach_pi_in_each_send_lane(cx: &mut gpui::TestAppContext) {
+    let (app, fake) = app_with_logging_pi(cx, "quotes");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let workspace = sessions::canonical_workspace_path(&fake.dir);
+            app.current_workspace = Some(workspace.clone());
+            app.workspaces.push(workspace);
+            for mode in [SendMode::FollowUp, SendMode::FollowUp, SendMode::Steer] {
+                app.attach_transcript_quote("first\n\nsecond".into(), cx);
+                app.attach_transcript_quote("third".into(), cx);
+                app.submit_as("explain this".into(), mode, cx);
+                assert!(app.pasted_texts.is_empty());
+            }
+        });
+    });
+    let commands = fake.wait_for(3);
+    assert_eq!(wire_types(&commands), ["prompt", "follow_up", "steer"]);
+    for command in commands {
+        assert_eq!(
+            wire_message(&command),
+            "explain this\n\n> first\n>\n> second\n\n> third"
+        );
+    }
+}
+
 /// Editing one queued message must leave the rest of the queue exactly as it
 /// was: same lanes, same order, only the edited text changed.
 #[gpui::test]
@@ -332,6 +404,39 @@ fn the_clear_queue_echo_does_not_resurrect_the_replaced_queue(cx: &mut gpui::Tes
             );
             assert!(app.queue.follow_up.is_empty());
             assert!(!app.queue_replaced, "the echo consumed the flag");
+        });
+    });
+}
+
+/// Stopping returns a queued quotation to the composer without replacing the
+/// draft the user started writing while it waited.
+#[gpui::test]
+fn stopping_restores_queued_quotes_alongside_the_current_draft(cx: &mut gpui::TestAppContext) {
+    let (app, _fake) = app_with_logging_pi(cx, "stop-quote");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.input
+                .update(cx, |input, cx| input.set_text("new draft", cx));
+            app.attach_transcript_quote("new quote".into(), cx);
+            app.restore_queue_on_clear = true;
+            let echo = serde_json::json!({"steering": [], "followUp": ["queued\n\n> old quote"]});
+            let mut refresh = false;
+            app.on_response(
+                "clear_queue",
+                true,
+                Some(&echo),
+                None,
+                "1",
+                &mut refresh,
+                cx,
+            );
+
+            assert_eq!(
+                app.input.read(cx).text(),
+                "queued\n\n> old quote\n\nnew draft"
+            );
+            assert_eq!(app.pasted_texts.len(), 1);
+            assert_eq!(app.pasted_texts[0].content, "new quote");
         });
     });
 }

@@ -600,6 +600,18 @@ impl OrbitApp {
     /// pasted-text pill in one wrapped row. A tray holding more than one chip
     /// gains a count header with a Clear action; a lone chip needs no label,
     /// and its own remove control says everything else.
+    pub(super) fn attach_transcript_quote(&mut self, text: String, cx: &mut Context<Self>) {
+        if text.trim().is_empty() {
+            return;
+        }
+        if self.attachment_budget_exhausted() {
+            self.report_attachment_limit();
+        } else {
+            self.pasted_texts.push(PastedText::quote(text));
+        }
+        cx.notify();
+    }
+
     pub(super) fn attachments_row(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let total = self.attachment_slots_used();
         if total == 0 {
@@ -657,8 +669,7 @@ impl OrbitApp {
             .flex_wrap()
             .gap(DynamicSpacing::Base06.px(&theme));
 
-        // Pasted text leads: it is content the user meant to send, and the
-        // images and files sit beside it as attachments.
+        // Text attachments lead, with the images and files beside them.
         let pasted = self.pasted_texts.iter().enumerate().map(|(ix, paste)| {
             // Content, not a file: the same tile as a file chip, in the neutral
             // overlay wash, so the three chip kinds line up.
@@ -671,7 +682,11 @@ impl OrbitApp {
                 .rounded(Radius::Small.px(&theme))
                 .bg(theme.overlay)
                 .child(icon(
-                    "icons/file.svg",
+                    if paste.quoted {
+                        "icons/chat.svg"
+                    } else {
+                        "icons/file.svg"
+                    },
                     IconSize::Small.px(&theme),
                     theme.text_muted,
                 ))
@@ -683,7 +698,11 @@ impl OrbitApp {
                 visual,
                 ChipContent {
                     name: paste.title.clone(),
-                    meta: tr!("composer.pasted_text", lines = paste.lines),
+                    meta: if paste.quoted {
+                        tr!("composer.quoted_text", lines = paste.lines)
+                    } else {
+                        tr!("composer.pasted_text", lines = paste.lines)
+                    },
                     tip: paste.content.clone().into(),
                 },
                 cx.listener(move |this, _: &MouseUpEvent, _, cx| {

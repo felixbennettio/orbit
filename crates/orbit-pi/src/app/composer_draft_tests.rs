@@ -49,6 +49,9 @@ fn drafts_follow_their_session(cx: &mut gpui::TestAppContext) {
             app.input
                 .update(cx, |input, cx| input.set_text("half a thought", cx));
             app.pasted_texts.push(PastedText::new("pasted".into()));
+            app.attach_transcript_quote("from this session".into(), cx);
+            app.attach_transcript_quote("one more quotation".into(), cx);
+            assert_eq!(app.input.read(cx).text(), "half a thought");
             app.files.push(AttachedFile {
                 path: PathBuf::from("/tmp/notes.md"),
                 name: "notes.md".into(),
@@ -65,8 +68,12 @@ fn drafts_follow_their_session(cx: &mut gpui::TestAppContext) {
             // Coming back brings it, attachments included.
             app.restore_composer_draft(Some(&first), cx);
             assert_eq!(app.input.read(cx).text(), "half a thought");
-            assert_eq!(app.pasted_texts.len(), 1);
+            assert_eq!(app.pasted_texts.len(), 3);
             assert_eq!(app.pasted_texts[0].content, "pasted");
+            assert!(app.pasted_texts[1].quoted);
+            assert_eq!(app.pasted_texts[1].content, "from this session");
+            assert!(app.pasted_texts[2].quoted);
+            assert_eq!(app.pasted_texts[2].content, "one more quotation");
             assert_eq!(app.files.len(), 1);
             assert_eq!(app.files[0].name, "notes.md");
         });
@@ -343,6 +350,19 @@ fn pills_fold_back_into_the_prompt(_cx: &mut gpui::TestAppContext) {
         "fn main() {\n    todo!()\n}"
     );
     assert_eq!(OrbitApp::fold_pasted_texts("just text", &[]), "just text");
+}
+
+#[gpui::test]
+fn quotes_fold_as_separate_blocks_without_changing_pastes(_cx: &mut gpui::TestAppContext) {
+    let blocks = [
+        PastedText::quote("  first\n\n    second  \n".into()),
+        PastedText::new("plain paste".into()),
+        PastedText::quote("third".into()),
+    ];
+    assert_eq!(
+        OrbitApp::fold_pasted_texts("explain this", &blocks),
+        "explain this\n\n>   first\n>\n>     second  \n\nplain paste\n\n> third"
+    );
 }
 
 /// The block the composer folds into a prompt must read back out of it, or a

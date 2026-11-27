@@ -1442,6 +1442,10 @@ impl Transcript {
         self.text_selection.borrow().selected_text()
     }
 
+    pub(crate) fn set_quote_handler(&self, quote_text: transcript_view::QuoteText) {
+        self.text_selection.borrow_mut().quote_text = Some(quote_text);
+    }
+
     /// The text of every user turn, in transcript order.
     ///
     /// This is the pairing key for pi's fork points: `get_fork_messages` names
@@ -3177,13 +3181,14 @@ impl Transcript {
     /// are the attachments that rode along with the prompt.
     pub fn append_user_message(&mut self, text: &str, images: Vec<Arc<Image>>) -> bool {
         let trimmed = text.trim();
-        if trimmed.is_empty() {
+        if trimmed.is_empty() && images.is_empty() {
             return false;
         }
         // A new task begins: the previous run's summary row steps aside.
         self.set_tail_row(false);
         let mut messages = self.messages.borrow_mut();
-        if messages.last().map(|m| m.user && m.text() == trimmed) == Some(true) {
+        // Blank captions alone don't identify duplicate image prompts.
+        if !trimmed.is_empty() && messages.last().is_some_and(|m| m.user && m.text() == trimmed) {
             return false;
         }
         messages.push(ChatMessage {

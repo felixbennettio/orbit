@@ -140,6 +140,9 @@ impl OrbitApp {
     }
 
     fn submit_composer_as(&mut self, mode: SendMode, window: &mut Window, cx: &mut Context<Self>) {
+        if self.approval.is_some() {
+            return;
+        }
         // Enter can be the key that confirms an IME candidate; never submit a
         // composition in flight (the platform routes it to the IME first, but
         // other backends may dispatch the action anyway).
@@ -156,9 +159,8 @@ impl OrbitApp {
         self.submit_as(text, mode, cx);
     }
 
-    /// Fold collapsed pastes back into the prompt text. The typed text leads;
-    /// each pill follows as its own block, separated so the agent never reads
-    /// the paste as a continuation of the sentence above it.
+    /// Fold text attachments into the prompt after the typed text. Quotes
+    /// keep their own block and preserve whitespace within each line.
     pub(super) fn fold_pasted_texts(text: &str, pasted: &[PastedText]) -> String {
         if pasted.is_empty() {
             return text.to_string();
@@ -168,7 +170,20 @@ impl OrbitApp {
             if !folded.is_empty() {
                 folded.push_str("\n\n");
             }
-            folded.push_str(&block.content);
+            if block.quoted {
+                for (ix, line) in block.content.lines().enumerate() {
+                    if ix > 0 {
+                        folded.push('\n');
+                    }
+                    folded.push('>');
+                    if !line.is_empty() {
+                        folded.push(' ');
+                        folded.push_str(line);
+                    }
+                }
+            } else {
+                folded.push_str(&block.content);
+            }
         }
         folded
     }
@@ -236,7 +251,8 @@ impl OrbitApp {
     }
 
     pub(super) fn submit_as(&mut self, text: String, mode: SendMode, cx: &mut Context<Self>) {
-        if self.rewind_transition_pending(cx) {
+        // Hold the entire draft while pi is waiting for approval.
+        if self.approval.is_some() || self.rewind_transition_pending(cx) {
             return;
         }
         // A manual send supersedes a regenerate still waiting for its branch
@@ -258,10 +274,9 @@ impl OrbitApp {
         }
         let files = std::mem::take(&mut self.files);
         let text = Self::fold_attached_files(&text, &files, self.current_workspace.as_deref());
-        if text.trim().is_empty() {
-            // Nothing to send. A file on its own would have folded into its
-            // mention above, so the tray was empty too — put it back anyway,
-            // so no future fold can silently swallow an attachment.
+        if text.trim().is_empty() && self.attachments.is_empty() {
+            // Files contribute mentions above, while images can be sent
+            // without text. Preserve the tray when there is no payload.
             self.files = files;
             return;
         }
@@ -942,7 +957,7 @@ impl OrbitApp {
     /// Send the composer's text in the lane the Enter preference does not
     /// pick (#131).
     pub(super) fn send_composer_alternate(&mut self, cx: &mut Context<Self>) {
-        if self.input.read(cx).is_composing() {
+        if self.approval.is_some() || self.input.read(cx).is_composing() {
             return;
         }
         if self.commit_autocomplete_if_open(CompletionIntent::Send, cx) {
@@ -959,7 +974,7 @@ impl OrbitApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.input.read(cx).is_composing() {
+        if self.approval.is_some() || self.input.read(cx).is_composing() {
             return;
         }
         if self.commit_autocomplete_if_open(CompletionIntent::Send, cx) {
@@ -1177,6 +1192,18 @@ impl OrbitApp {
         self.force_stop_run(cx);
     }
 
+    pub(super) fn restore_queued_text(&mut self, queued: String, cx: &mut Context<Self>) {
+        let typed = self.input.read(cx).text();
+        let restored = if typed.trim().is_empty() {
+            queued
+        } else {
+            // Keep the queued text first because it was written first.
+            format!("{queued}\n\n{typed}")
+        };
+        self.input
+            .update(cx, |input, cx| input.set_text(restored, cx));
+    }
+
     /// End the run by taking down the process that owns it, then bring a fresh
     /// pi back on the same session.
     ///
@@ -1195,16 +1222,7 @@ impl OrbitApp {
         // queued text back before the drop resets the queue: a stop must not eat
         // what the user typed while they waited.
         if let Some(queued) = self.queue.restore_text() {
-            let typed = self.input.read(cx).text();
-            let restored = if typed.trim().is_empty() {
-                queued
-            } else {
-                // Something was typed while the stop was waiting: keep both,
-                // the queued text first, because it was written first.
-                format!("{queued}\n\n{typed}")
-            };
-            self.input
-                .update(cx, |input, cx| input.set_text(restored, cx));
+            self.restore_queued_text(queued, cx);
         }
         self.restore_queue_on_clear = false;
         self.busy = false;
@@ -1758,7 +1776,6 @@ impl OrbitApp {
             self.ask_questions = parked.interaction.ask_questions;
             self.ask_replay = parked.interaction.ask_replay;
             self.dialog_focus_pending = self.dialog.is_some();
-            self.approval_focus_pending = self.approval.is_some();
             self.approval_highlight = 0;
             self.ask_focus_pending = self.ask.is_some();
             // Requests received while parked have no UI entity yet. Reopen

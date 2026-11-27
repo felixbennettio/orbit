@@ -485,17 +485,29 @@ struct TextMenu {
 enum TextMenuItem {
     CopySelection,
     CopyMessage,
+    QuoteSelection,
+    QuoteMessage,
 }
 
 impl TextMenuItem {
-    const ALL: [Self; 2] = [Self::CopySelection, Self::CopyMessage];
+    const ALL: [Self; 4] = [
+        Self::CopySelection,
+        Self::CopyMessage,
+        Self::QuoteSelection,
+        Self::QuoteMessage,
+    ];
 
-    /// Copy Selection only acts while there is a selection.
-    fn enabled(self, has_selection: bool) -> bool {
+    fn enabled(self, has_selection: bool, can_quote: bool, has_message: bool) -> bool {
         match self {
             Self::CopySelection => has_selection,
             Self::CopyMessage => true,
+            Self::QuoteSelection => can_quote && has_selection,
+            Self::QuoteMessage => can_quote && has_message,
         }
+    }
+
+    fn is_quote(self) -> bool {
+        matches!(self, Self::QuoteSelection | Self::QuoteMessage)
     }
 }
 
@@ -515,17 +527,29 @@ fn run_text_menu_item(
     window: &mut Window,
     cx: &mut App,
 ) {
-    let text = {
+    let (text, quote_text) = {
         let state = state.borrow();
-        match item {
-            TextMenuItem::CopySelection => state.selected_text(),
-            TextMenuItem::CopyMessage => state.menu.as_ref().map(|menu| menu.message_text.clone()),
-        }
+        let text = match item {
+            TextMenuItem::CopySelection | TextMenuItem::QuoteSelection => state.selected_text(),
+            TextMenuItem::CopyMessage | TextMenuItem::QuoteMessage => {
+                state.menu.as_ref().map(|menu| menu.message_text.clone())
+            }
+        };
+        (text, state.quote_text.clone())
     };
-    if let Some(text) = text {
-        cx.write_to_clipboard(ClipboardItem::new_string(text));
-    }
     close_text_menu(state, window);
+    if let Some(text) = text {
+        match item {
+            TextMenuItem::CopySelection | TextMenuItem::CopyMessage => {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            TextMenuItem::QuoteSelection | TextMenuItem::QuoteMessage => {
+                if let Some(quote_text) = quote_text {
+                    quote_text(text, cx);
+                }
+            }
+        }
+    }
 }
 
 /// The keys the open text menu answers.
@@ -537,8 +561,8 @@ fn text_menu_key(state: &TextSelectionState, key: &str, window: &mut Window, cx:
         close_text_menu(state, window);
         return;
     }
-    let has_selection = state.borrow().selected_text().is_some();
-    let enabled = |ix: usize| TextMenuItem::ALL[ix].enabled(has_selection);
+    let enabled = state.borrow().enabled_menu_items();
+    let enabled = |ix: usize| enabled[ix];
     let len = TextMenuItem::ALL.len();
     let run = {
         let mut guard = state.borrow_mut();
@@ -605,6 +629,7 @@ pub(crate) struct TextSelection {
     /// ignores word identity and never wraps back to a single click.
     last_click: Option<LastClick>,
     menu: Option<TextMenu>,
+    pub(crate) quote_text: Option<QuoteText>,
     stream_fades: HashMap<ElementId, StreamFade>,
 }
 
@@ -620,6 +645,7 @@ struct LastClick {
 }
 
 pub(crate) type TextSelectionState = Rc<RefCell<TextSelection>>;
+pub(crate) type QuoteText = Rc<dyn Fn(String, &mut App)>;
 
 impl TextSelection {
     pub(crate) fn new() -> Self {
@@ -634,8 +660,19 @@ impl TextSelection {
             down: None,
             last_click: None,
             menu: None,
+            quote_text: None,
             stream_fades: HashMap::new(),
         }
+    }
+
+    fn enabled_menu_items(&self) -> [bool; TextMenuItem::ALL.len()] {
+        let has_selection = self.selected_text().is_some();
+        let can_quote = self.quote_text.is_some();
+        let has_message = self
+            .menu
+            .as_ref()
+            .is_some_and(|menu| !menu.message_text.trim().is_empty());
+        TextMenuItem::ALL.map(|item| item.enabled(has_selection, can_quote, has_message))
     }
 
     /// Start a new render frame: blocks registered by the next paint replace
@@ -1612,17 +1649,21 @@ fn register_text_selection(
     });
 }
 
-/// The right-click menu: `Copy Selection` (disabled without one) and
-/// `Copy Message` (the clicked message's full text). Wears the branch
-/// selector's picker shell, like every other dropdown in the app.
+/// The right-click menu for copying or quoting the selection or clicked message.
 fn text_selection_menu(menu: &TextMenu, state: TextSelectionState, theme: Theme) -> AnyElement {
     let theme = theme.for_floating();
-    let has_selection = state.borrow().selected_text().is_some();
+    let (enabled, can_quote) = {
+        let state = state.borrow();
+        (state.enabled_menu_items(), state.quote_text.is_some())
+    };
     let highlighted = menu
         .keyed
         .then(|| menu.highlight.selected(TextMenuItem::ALL.len()))
         .flatten();
-    let items = TextMenuItem::ALL.iter().enumerate().map(|(ix, item)| {
+    let items = TextMenuItem::ALL.iter().enumerate().filter_map(|(ix, item)| {
+        if item.is_quote() && !can_quote {
+            return None;
+        }
         let (id, icon_path, label) = match item {
             TextMenuItem::CopySelection => (
                 "transcript-copy-selection",
@@ -1634,21 +1675,31 @@ fn text_selection_menu(menu: &TextMenu, state: TextSelectionState, theme: Theme)
                 "icons/chat.svg",
                 tr!("transcript.copy_message"),
             ),
+            TextMenuItem::QuoteSelection => (
+                "transcript-quote-selection",
+                "icons/chat.svg",
+                tr!("transcript.quote_selection"),
+            ),
+            TextMenuItem::QuoteMessage => (
+                "transcript-quote-message",
+                "icons/chat.svg",
+                tr!("transcript.quote_message"),
+            ),
         };
         let item = *item;
         let run = state.clone();
-        selection_menu_item(
+        Some(selection_menu_item(
             id,
             icon_path,
             label,
-            item.enabled(has_selection),
+            enabled[ix],
             highlighted == Some(ix),
             theme,
             move |window, cx| {
                 cx.stop_propagation();
                 run_text_menu_item(&run, item, window, cx);
             },
-        )
+        ))
     });
     let dismiss = state.clone();
     let keys = state.clone();
@@ -13459,6 +13510,35 @@ mod tests {
             cx.update(|window, _| opener.is_focused(window)),
             "focus returns to the opener"
         );
+    }
+
+    #[gpui::test]
+    fn the_text_menu_quotes_the_clicked_message_from_the_keyboard(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let selection = Rc::new(RefCell::new(TextSelection::new()));
+        let quoted = Rc::new(RefCell::new(Vec::new()));
+        cx.update(|window, cx| {
+            let focus = cx.focus_handle();
+            window.focus(&focus);
+            let mut state = selection.borrow_mut();
+            let quoted = quoted.clone();
+            state.quote_text = Some(Rc::new(move |text, _| quoted.borrow_mut().push(text)));
+            state.menu = Some(TextMenu {
+                position: gpui::point(px(10.), px(10.)),
+                message_text: "the clicked message".to_string(),
+                focus,
+                restore: None,
+                highlight: crate::ui::menu::MenuState::default(),
+                keyed: false,
+            });
+        });
+        cx.update(|window, cx| {
+            text_menu_key(&selection, "down", window, cx);
+            text_menu_key(&selection, "down", window, cx);
+            text_menu_key(&selection, "enter", window, cx);
+        });
+        assert_eq!(*quoted.borrow(), vec!["the clicked message".to_string()]);
+        assert!(selection.borrow().menu.is_none());
     }
 
     #[gpui::test]

@@ -224,8 +224,7 @@ impl OrbitApp {
             if matches!(event, Event::TurnStart | Event::AgentSettled { .. }) {
                 self.dialog = None;
                 self.dialog_focus_pending = false;
-                self.approval = None;
-                self.approval_focus_pending = false;
+                self.approval_focus_pending |= self.approval.take().is_some();
             }
             match event {
                 Event::AgentStart => {
@@ -456,8 +455,7 @@ impl OrbitApp {
                     // answered, so drop it without a reply.
                     self.dialog = None;
                     self.dialog_focus_pending = false;
-                    self.approval = None;
-                    self.approval_focus_pending = false;
+                    self.approval_focus_pending |= self.approval.take().is_some();
                     // Every custom surface belonged to that process too: the
                     // promise behind it can no longer resolve, so a form left on
                     // screen would swallow keystrokes forever. Compaction and the
@@ -1489,7 +1487,7 @@ impl OrbitApp {
                 if self.restore_queue_on_clear {
                     self.restore_queue_on_clear = false;
                     if let Some(text) = queue.restore_text() {
-                        self.input.update(cx, |input, cx| input.set_text(text, cx));
+                        self.restore_queued_text(text, cx);
                     }
                 }
                 // `queue_update` mirrors the same fact; this keeps the row
