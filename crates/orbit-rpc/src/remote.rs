@@ -404,7 +404,7 @@ pub fn launch_script(target: &RemoteTarget, launch: &RemoteLaunch<'_>) -> Result
         "--no-approve"
     };
     script.push_str(&format!(
-        "exec env PI_SKIP_VERSION_CHECK=1{env} \"$PI\" --mode rpc {project_trust} --extension \"$G/index.js\"{extension_args}\n",
+        "exec env PI_SKIP_VERSION_CHECK=1{env} ORBIT_REMOTE_SESSION=1 \"$PI\" --mode rpc {project_trust} --extension \"$G/index.js\"{extension_args}\n",
     ));
     Ok(script)
 }
@@ -1648,7 +1648,7 @@ mod tests {
             .contains("cat > \"$HOME/.orbit-pi/remote-workflow/index.js\" <<'ORBIT_GUARD_EOF'"));
         let exec = script.lines().last().expect("exec line");
         assert!(exec.starts_with(
-            "exec env PI_SKIP_VERSION_CHECK=1 ORBIT_WORKFLOW_MODE='plan'\\''s' \"$PI\""
+            "exec env PI_SKIP_VERSION_CHECK=1 ORBIT_WORKFLOW_MODE='plan'\\''s' ORBIT_REMOTE_SESSION=1 \"$PI\""
         ));
         assert!(exec.ends_with(
             "--extension \"$G/index.js\" --extension \"$HOME/.orbit-pi/remote-workflow/index.js\""

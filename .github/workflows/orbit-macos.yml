@@ -6,6 +6,9 @@ on:
       - '.github/workflows/orbit-macos.yml'
       - 'crates/orbit-pi/src/transcript_view.rs'
       - 'crates/orbit-pi/src/app/remote_ui.rs'
+      - 'crates/orbit-pi/src/auto_review.rs'
+      - 'crates/orbit-pi/src/app/permissions_ui.rs'
+      - 'contrib/orbit-guard-extension/**'
 permissions:
   contents: read
 jobs:
@@ -26,6 +29,10 @@ jobs:
           targets: aarch64-apple-darwin
       - name: Test transcript file links
         run: cargo test --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin markdown_local_file_links_resolve_absolute_paths
+      - name: Test Auto Review
+        run: |
+          node --test contrib/orbit-guard-extension/*.test.mjs
+          cargo test --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin auto_review
       - name: Compile and verify arm64 binary
         id: compile
         run: |

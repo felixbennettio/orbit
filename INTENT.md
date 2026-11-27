@@ -928,6 +928,12 @@ approval window) is refused.
 `permissions.rs` covers the store, and `app/permissions_ui_tests.rs` covers the
 page. `docs/permissions.md` is the reference.
 
+Auto Review extends the same guard for default Ask decisions in local main
+sessions. The opt-in setting and explicit Pi model selection live in
+`~/.orbit-pi/auto-review.json`. The guard sends the tool arguments and latest
+user text to the selected model and accepts a one-call approval only while the
+policy and model selection still permit it. Other outcomes use the approval bar.
+
 The Report a bug draft generator has a searchable model selector. It defaults to the active session model and saves an independent override in `~/.orbit-pi/bug-report-model.json`, leaving both the session and commit-message model unchanged.
 
 Review and the Git page re-read a diff when a change or manual refresh arrives during an in-flight load; failures are surfaced rather than silently leaving an old snapshot. Bug reports with screenshots fall back to the browser and open the saved screenshot folder when `gh` rejects an upload before issue creation, including its repository-write-access preflight.

@@ -112,6 +112,20 @@ broader — inside a confined mode. Under Full access no rule is consulted at al
   to the model like any other block. That is why the Subagents section of the
   page exists: allow what an agent needs to finish, deny what it must not do.
 
+## Auto Review
+
+In a local main session, open Settings → Permissions, choose a review model,
+and turn on Auto Review. It starts off, requires an explicit model, and applies
+to default Ask decisions. Explicit Ask and Deny rules retain their existing
+meaning. Remote sessions and subagents retain their existing approval flow.
+
+The selected model provider receives the proposed tool arguments and the text
+of the latest user message. A clear approval applies to that single request.
+Uncertain or invalid results, unavailable models, and timeouts fall back to
+manual confirmation. The guard rereads `~/.orbit-pi/auto-review.json` on each
+eligible request and checks the active rules and model again before using an
+approval.
+
 ## Storage and failure behaviour
 
 `~/.orbit-pi/access-rules.json` is written only by the app

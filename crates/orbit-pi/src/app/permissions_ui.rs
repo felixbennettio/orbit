@@ -22,12 +22,47 @@
 //! Their stored rules survive untouched for when the mode is confined again.
 
 use super::*;
-use crate::ui::chip::{ChipButton, ChipStyle};
+use crate::auto_review::{AutoReviewConfig, ReviewModel};
 use crate::permissions::{Action, Rule, Rules, Scope, Target};
 use crate::theme::tokens::{ButtonSize, DynamicSpacing, Radius, TextSize};
 use crate::ui::button::{Button, ButtonVariant};
 use crate::ui::button::{ButtonGroup, SegmentFill};
+use crate::ui::chip::{ChipButton, ChipStyle};
 use crate::ui::field::TextField;
+
+/// Index zero clears the preference. An unavailable exact provider/id remains
+/// selected in the last row so it cannot look like a different model took over.
+fn auto_review_model_options(
+    models: &[ModelEntry],
+    picked: Option<&ReviewModel>,
+) -> (Vec<String>, usize) {
+    let mut options = vec![tr!("permissions.auto_review_no_model")];
+    options.extend(models.iter().map(|model| {
+        format!(
+            "{} · {}",
+            crate::providers::provider_display_name(&model.provider),
+            model.name
+        )
+    }));
+    let selected = match picked {
+        None => 0,
+        Some(wanted) => match models
+            .iter()
+            .position(|model| model.provider == wanted.provider && model.id == wanted.id)
+        {
+            Some(index) => index + 1,
+            None => {
+                options.push(tr!(
+                    "permissions.auto_review_model_unavailable",
+                    provider = wanted.provider.as_str(),
+                    model = wanted.id.as_str()
+                ));
+                options.len() - 1
+            }
+        },
+    };
+    (options, selected)
+}
 
 /// The inline "add a pattern" form for one family. Only one is open at a time.
 pub(super) struct PatternEditor {
@@ -43,6 +78,7 @@ impl OrbitApp {
     /// opens, so a hand-edited file or a new agent shows up without a restart.
     pub(super) fn refresh_permissions(&mut self, cx: &mut Context<Self>) {
         self.permission_rules = Rules::load();
+        self.auto_review = AutoReviewConfig::load();
         self.permission_agents = crate::subagent_file::discover()
             .0
             .iter()
@@ -188,7 +224,7 @@ impl OrbitApp {
         cx.notify();
     }
 
-    /// Handle the baseline dropdown. Returns whether `kind` belongs here.
+    /// Handle the Permissions dropdowns. Returns whether `kind` belongs here.
     pub(super) fn apply_permission_select(
         &mut self,
         kind: SettingsSelect,
@@ -202,8 +238,48 @@ impl OrbitApp {
                 }
                 true
             }
+            SettingsSelect::AutoReviewModel => {
+                if self.can_configure_auto_review() {
+                    let mut next = self.auto_review.clone();
+                    next.model = if ix == 0 {
+                        None
+                    } else if let Some(model) = self.available_models.get(ix - 1) {
+                        Some(ReviewModel {
+                            provider: model.provider.clone(),
+                            id: model.id.clone(),
+                        })
+                    } else {
+                        // The unavailable saved option is displayed as-is.
+                        return true;
+                    };
+                    self.save_auto_review(next, cx);
+                }
+                true
+            }
             _ => false,
         }
+    }
+
+    fn can_configure_auto_review(&self) -> bool {
+        self.access_mode != AccessMode::FullAccess && self.remote_host_name().is_none()
+    }
+
+    fn toggle_auto_review(&mut self, cx: &mut Context<Self>) {
+        if self.can_configure_auto_review() {
+            let mut next = self.auto_review.clone();
+            next.enabled = !next.enabled;
+            self.save_auto_review(next, cx);
+        }
+    }
+
+    fn save_auto_review(&mut self, next: AutoReviewConfig, cx: &mut Context<Self>) {
+        match next.save() {
+            Ok(()) => self.auto_review = next,
+            Err(error) => {
+                self.toast_error(tr!("permissions.auto_review_save_failed", error = error));
+            }
+        }
+        cx.notify();
     }
 
     // ── page ────────────────────────────────────────────────────────
@@ -214,16 +290,83 @@ impl OrbitApp {
         this: Entity<OrbitApp>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        vec![
-            self.permissions_baseline(theme, this.clone(), cx),
-            // Full access is answered before any rule, so there is nothing to
-            // configure here: the board would only imply an effect it lacks.
-            if self.access_mode == AccessMode::FullAccess {
-                self.full_access_statement(theme)
-            } else {
-                self.permissions_tools(theme, this)
-            },
-        ]
+        let mut sections = vec![self.permissions_baseline(theme, this.clone(), cx)];
+        // Full access runs before the rules and has no requests to review.
+        if self.access_mode == AccessMode::FullAccess {
+            sections.push(self.full_access_statement(theme));
+        } else {
+            sections.push(self.auto_review_section(theme, this.clone(), cx));
+            sections.push(self.permissions_tools(theme, this));
+        }
+        sections
+    }
+
+    fn auto_review_section(
+        &self,
+        theme: Theme,
+        this: Entity<OrbitApp>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        if self.remote_host_name().is_some() {
+            return self.settings_section(
+                theme,
+                &tr!("permissions.auto_review"),
+                vec![self.setting_row(
+                    theme,
+                    &tr!("permissions.auto_review_local_only"),
+                    None,
+                    None,
+                    None,
+                )],
+            );
+        }
+
+        let (options, selected) = auto_review_model_options(
+            &self.available_models,
+            self.auto_review.model.as_ref(),
+        );
+        let model_hint = if selected == 0 || selected > self.available_models.len() {
+            Some(tr!("permissions.auto_review_model_required"))
+        } else {
+            None
+        };
+        let picker = self.select_control(
+            "auto-review-model-select",
+            SettingsSelect::AutoReviewModel,
+            options[selected].clone(),
+            options,
+            selected,
+            theme,
+            this.clone(),
+            cx,
+        );
+        self.settings_section_desc(
+            theme,
+            &tr!("permissions.auto_review"),
+            Some(&tr!("permissions.auto_review_scope")),
+            vec![
+                self.setting_row(
+                    theme,
+                    &tr!("permissions.auto_review_enabled"),
+                    Some(&tr!("permissions.auto_review_disclosure")),
+                    None,
+                    Some(self.settings_toggle(
+                        "auto-review-toggle",
+                        self.auto_review.enabled,
+                        theme,
+                        this,
+                        Self::toggle_auto_review,
+                    )),
+                ),
+                self.setting_row(
+                    theme,
+                    &tr!("permissions.auto_review_model"),
+                    model_hint.as_deref(),
+                    None,
+                    Some(picker),
+                ),
+            ],
+        )
     }
 
     /// What Full access means, in place of the rule board.

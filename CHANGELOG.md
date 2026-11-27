@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Auto Review.** Settings → Permissions offers an opt-in switch and a separate review model for default approval requests in local main sessions. Explicit rules take precedence, and a non-approval or model failure returns to manual confirmation.
+
 - **Open local files from chat.** Clicking a Markdown link to an absolute local
   file path opens the file in the default app. A trailing line number is
   ignored when opening the file if it is not part of the filename.

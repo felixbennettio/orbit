@@ -1272,6 +1272,8 @@ pub struct OrbitApp {
     /// which the guard also reads fresh on every tool call. Settings →
     /// Permissions writes them; the extension is the only enforcer.
     permission_rules: crate::permissions::Rules,
+    /// Local guard preference from `~/.orbit-pi/auto-review.json`.
+    auto_review: crate::auto_review::AutoReviewConfig,
     /// Which scope Settings → Permissions is editing: every session, main
     /// sessions only, or one subagent. The page's rows read and write this.
     permission_scope: crate::permissions::Scope,
@@ -2868,6 +2870,7 @@ impl OrbitApp {
             account_switching: false,
             access_mode,
             permission_rules: crate::permissions::Rules::load(),
+            auto_review: crate::auto_review::AutoReviewConfig::load(),
             permission_scope: crate::permissions::Scope::Any,
             pattern_editor: None,
             permission_agents: Vec::new(),
@@ -4768,8 +4771,9 @@ enum SettingsSelect {
     /// The session-retention action and threshold (Settings → Privacy).
     RetentionMode,
     RetentionDays,
-    /// The active access mode (Settings → Permissions).
+    /// The active access mode and the explicit review model (Settings → Permissions).
     AccessMode,
+    AutoReviewModel,
     /// The palette used whenever the appearance is dark (Settings → Appearance).
     DarkTheme,
     /// The palette used whenever the appearance is light (Settings → Appearance).

@@ -70,6 +70,106 @@ function fakeCtx({ hasUI = true } = {}) {
   };
 }
 
+function reviewContext({ verdict = "ALLOW", stopReason = "stop", complete } = {}) {
+  const model = { provider: "test-provider", id: "review-model" };
+  const calls = [];
+  const ctx = {
+    ...fakeCtx(),
+    model: { provider: "other", id: "session-model" },
+    sessionManager: { getBranch: () => [
+      { type: "message", message: { role: "user", content: "old request" } },
+      { type: "message", message: { role: "user", content: "Edit the example file" } },
+    ] },
+    modelRegistry: {
+      find: (provider, id) => provider === model.provider && id === model.id ? model : undefined,
+      hasConfiguredAuth: () => true,
+      complete: async (...args) => {
+        calls.push(args);
+        return complete ? complete() : { stopReason, content: [{ type: "text", text: verdict }] };
+      },
+    },
+  };
+  return { ctx, calls, model };
+}
+
+function setReview(model, enabled = true) {
+  fs.writeFileSync(path.join(home, ".orbit-pi", "auto-review.json"), JSON.stringify({ enabled, model }));
+}
+
+const sampleEdit = { toolName: "edit", input: { path: "example.txt", oldText: "old", newText: "new" } };
+
+test("auto review is opt-in and uses only the selected model", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const { ctx, calls, model } = reviewContext();
+  setReview(model, false);
+  await pi.fire("tool_call", sampleEdit, ctx);
+  assert.equal(calls.length, 0);
+  assert.equal(selectCalls, 1);
+  setReview(model);
+  assert.equal(await pi.fire("tool_call", sampleEdit, ctx), undefined);
+  assert.equal(selectCalls, 1);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], model);
+  const evidence = JSON.parse(calls[0][1].messages[0].content[0].text);
+  assert.deepEqual(evidence, { userRequest: "Edit the example file", tool: "edit", arguments: sampleEdit.input });
+  assert.equal(calls[0][1].tools, undefined);
+  assert.equal(fs.existsSync(allowFile()), false);
+});
+
+test("explicit Ask and Deny stay authoritative", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const { ctx, calls, model } = reviewContext();
+  setReview(model);
+  for (const action of ["ask", "deny"]) {
+    fs.writeFileSync(path.join(home, ".orbit-pi", "access-rules.json"), JSON.stringify({
+      rules: [{ scope: "any", target: "any", pattern: "", action }],
+    }));
+    const result = await pi.fire("tool_call", sampleEdit, ctx);
+    assert.equal(Boolean(result?.block), action === "deny");
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(selectCalls, 1);
+});
+
+test("indeterminate, incomplete, and failed reviews fall back to manual approval", async () => {
+  const pi = fakePi();
+  activate(pi);
+  for (const opts of [{ verdict: "ASK" }, { verdict: "ALLOW with reservations" }, { stopReason: "length" }, {
+    complete: () => { throw new Error("offline"); },
+  }]) {
+    const { ctx, model, calls } = reviewContext(opts);
+    setReview(model);
+    await pi.fire("tool_call", sampleEdit, ctx);
+    assert.equal(calls.length, 1);
+  }
+  const { ctx, calls } = reviewContext();
+  setReview({ provider: "test-provider", id: "removed" });
+  await pi.fire("tool_call", sampleEdit, ctx);
+  assert.equal(calls.length, 0);
+  assert.equal(selectCalls, 5);
+});
+
+test("an in-flight verdict cannot outrun a newly saved Deny or a disabled switch", async () => {
+  const pi = fakePi();
+  activate(pi);
+  for (const change of ["disable", "deny"]) {
+    const { ctx, model, calls } = reviewContext({ complete: () => {
+      if (change === "disable") setReview(model, false);
+      else fs.writeFileSync(path.join(home, ".orbit-pi", "access-rules.json"), JSON.stringify({
+        rules: [{ scope: "any", target: "any", pattern: "", action: "deny" }],
+      }));
+      return { stopReason: "stop", content: [{ type: "text", text: "ALLOW" }] };
+    } });
+    setReview(model);
+    const result = await pi.fire("tool_call", sampleEdit, ctx);
+    assert.equal(calls.length, 1);
+    assert.equal(Boolean(result?.block), change === "deny");
+  }
+  assert.equal(selectCalls, 1);
+});
+
 test("a broken rules store blocks tools even when the mode normally allows them", async () => {
   fs.writeFileSync(path.join(home, ".orbit-pi", "access-rules.json"), "{broken");
   const pi = fakePi();

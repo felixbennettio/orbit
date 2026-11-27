@@ -7753,6 +7753,7 @@ impl OrbitApp {
             | SettingsSelect::RetentionMode
             | SettingsSelect::RetentionDays
             | SettingsSelect::AccessMode
+            | SettingsSelect::AutoReviewModel
             | SettingsSelect::DarkTheme
             | SettingsSelect::LightTheme
             | SettingsSelect::Accent => unreachable!(),
@@ -7866,6 +7867,7 @@ impl OrbitApp {
             SettingsSelect::TitleModel
             | SettingsSelect::SuggestionsModel
             | SettingsSelect::ReportModel
+            | SettingsSelect::AutoReviewModel
             | SettingsSelect::DefaultModel
             | SettingsSelect::SubagentModel
                 if selected > 0 =>
@@ -7965,6 +7967,7 @@ impl OrbitApp {
             SettingsSelect::TitleModel
                 | SettingsSelect::SuggestionsModel
                 | SettingsSelect::ReportModel
+                | SettingsSelect::AutoReviewModel
                 | SettingsSelect::DefaultModel
                 | SettingsSelect::SubagentModel
         )
@@ -8273,8 +8276,6 @@ impl OrbitApp {
         ix: usize,
         cx: &mut Context<Self>,
     ) -> bool {
-        // Settings → Permissions owns four dropdowns; they live beside that
-        // page's state rather than in this file.
         if self.apply_permission_select(kind, ix, cx) {
             return true;
         }
@@ -8499,6 +8500,7 @@ impl OrbitApp {
             | SettingsSelect::RetentionMode
             | SettingsSelect::RetentionDays
             | SettingsSelect::AccessMode
+            | SettingsSelect::AutoReviewModel
             | SettingsSelect::DarkTheme
             | SettingsSelect::LightTheme
             | SettingsSelect::Accent => unreachable!(),
@@ -8710,8 +8712,10 @@ impl OrbitApp {
             self.settings_nav_cursor = index;
             self.settings_nav_scroll.scroll_to_item(index);
         }
-        if section != SettingsSection::ReportBug
-            && self.settings_select == Some(SettingsSelect::ReportModel)
+        if (section != SettingsSection::ReportBug
+            && self.settings_select == Some(SettingsSelect::ReportModel))
+            || (section != SettingsSection::Permissions
+                && self.settings_select == Some(SettingsSelect::AutoReviewModel))
         {
             self.settings_select = None;
         }
