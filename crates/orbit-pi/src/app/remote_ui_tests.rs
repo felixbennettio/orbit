@@ -84,6 +84,28 @@ fn explorer_and_review_stay_closed_for_a_remote_session(cx: &mut gpui::TestAppCo
 }
 
 #[gpui::test]
+fn markdown_file_actions_keep_the_remote_origin_after_switching(cx: &mut gpui::TestAppContext) {
+    let app = test_app(cx);
+    cx.update(|cx| {
+        let handler = app.update(cx, |app, cx| {
+            app.remote = Some(host("vps"));
+            let handler = app.session_file_link_handler(cx);
+            app.remote = None;
+            handler
+        });
+        for action in [
+            crate::markdown_links::FileLinkAction::Open,
+            crate::markdown_links::FileLinkAction::Reveal,
+            crate::markdown_links::FileLinkAction::CopyPath,
+        ] {
+            handler("README.md".into(), action, cx);
+        }
+        let expected = tr!("remote.surface_unavailable", host = "vps");
+        assert!(app.read(cx).toasts.items().iter().any(|toast| toast.title == expected));
+    });
+}
+
+#[gpui::test]
 fn file_mentions_are_off_for_a_remote_session(cx: &mut gpui::TestAppContext) {
     let app = test_app(cx);
     cx.update(|cx| {

@@ -175,6 +175,8 @@ pub(crate) struct SubagentChild {
     /// The thinking level the child ran at, as pi reported it.
     pub thinking: Option<String>,
     pub task: String,
+    /// The working directory that the delegation reported for its child.
+    pub cwd: Option<std::path::PathBuf>,
     /// The child's latest reasoning (its tail), streamed while it thinks.
     /// Display only: the parent model never receives it. Absent from older
     /// extensions.
@@ -301,6 +303,7 @@ impl SubagentChild {
                 .to_string(),
             status,
             phase,
+            cwd: value.get("cwd").and_then(Value::as_str).filter(|cwd| !cwd.is_empty()).map(std::path::PathBuf::from),
             current,
             tools: value.get("tools").and_then(Value::as_u64).unwrap_or(0),
             tool_counts,

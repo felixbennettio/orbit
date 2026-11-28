@@ -157,8 +157,12 @@ impl OrbitApp {
         let Some(name) = self.remote_host_name().map(str::to_owned) else {
             return false;
         };
-        self.toast_info(tr!("remote.surface_unavailable", host = name));
+        self.toast_remote_surface_unavailable(&name);
         true
+    }
+
+    pub(super) fn toast_remote_surface_unavailable(&mut self, host: &str) {
+        self.toast_info(tr!("remote.surface_unavailable", host = host));
     }
 }
 

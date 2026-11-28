@@ -49,6 +49,7 @@ use crate::agent_call_display::AgentCallDisplay;
 use crate::app::OrbitApp;
 use crate::context_meter::{format_tokens, hit_percent_label};
 use crate::highlight::{self, Token, TokenClass};
+use crate::markdown_links::{self, FileLinkAction, MarkdownLink};
 use crate::message_scroller::{self, MessageScrollerState};
 use crate::motion::Hover;
 use crate::shimmer::ShimmerText;
@@ -469,6 +470,7 @@ impl Selection {
 struct TextMenu {
     position: gpui::Point<Pixels>,
     message_text: String,
+    file: Option<(String, FileLinkHandler)>,
     /// The menu takes keyboard focus while open (the transcript itself has no
     /// keyboard owner), so arrows, Enter and Escape reach it.
     focus: gpui::FocusHandle,
@@ -487,6 +489,7 @@ enum TextMenuItem {
     CopyMessage,
     QuoteSelection,
     QuoteMessage,
+    File(FileLinkAction),
 }
 
 impl TextMenuItem {
@@ -497,10 +500,20 @@ impl TextMenuItem {
         Self::QuoteMessage,
     ];
 
+    const FILE: [Self; 3] = [
+        Self::File(FileLinkAction::Open),
+        Self::File(FileLinkAction::Reveal),
+        Self::File(FileLinkAction::CopyPath),
+    ];
+
+    fn for_menu(menu: &TextMenu) -> &'static [Self] {
+        if menu.file.is_some() { &Self::FILE } else { &Self::ALL }
+    }
+
     fn enabled(self, has_selection: bool, can_quote: bool, has_message: bool) -> bool {
         match self {
             Self::CopySelection => has_selection,
-            Self::CopyMessage => true,
+            Self::CopyMessage | Self::File(_) => true,
             Self::QuoteSelection => can_quote && has_selection,
             Self::QuoteMessage => can_quote && has_message,
         }
@@ -527,6 +540,14 @@ fn run_text_menu_item(
     window: &mut Window,
     cx: &mut App,
 ) {
+    if let TextMenuItem::File(action) = item {
+        let file = state.borrow().menu.as_ref().and_then(|menu| menu.file.clone());
+        close_text_menu(state, window);
+        if let Some((target, handler)) = file {
+            handler(target, action, cx);
+        }
+        return;
+    }
     let (text, quote_text) = {
         let state = state.borrow();
         let text = match item {
@@ -534,6 +555,7 @@ fn run_text_menu_item(
             TextMenuItem::CopyMessage | TextMenuItem::QuoteMessage => {
                 state.menu.as_ref().map(|menu| menu.message_text.clone())
             }
+            TextMenuItem::File(_) => None,
         };
         (text, state.quote_text.clone())
     };
@@ -548,6 +570,7 @@ fn run_text_menu_item(
                     quote_text(text, cx);
                 }
             }
+            TextMenuItem::File(_) => {}
         }
     }
 }
@@ -562,13 +585,15 @@ fn text_menu_key(state: &TextSelectionState, key: &str, window: &mut Window, cx:
         return;
     }
     let enabled = state.borrow().enabled_menu_items();
-    let enabled = |ix: usize| enabled[ix];
-    let len = TextMenuItem::ALL.len();
+    let has_file = state.borrow().menu.as_ref().is_some_and(|menu| menu.file.is_some());
+    let enabled = |ix: usize| has_file || enabled[ix];
     let run = {
         let mut guard = state.borrow_mut();
         let Some(menu) = guard.menu.as_mut() else {
             return;
         };
+        let items = TextMenuItem::for_menu(menu);
+        let len = items.len();
         let was_keyed = menu.keyed;
         match key {
             "down" | "up" | "home" | "end" if !was_keyed => {
@@ -597,7 +622,7 @@ fn text_menu_key(state: &TextSelectionState, key: &str, window: &mut Window, cx:
                 .highlight
                 .selected(len)
                 .filter(|ix| enabled(*ix))
-                .map(|ix| TextMenuItem::ALL[ix]),
+                .map(|ix| items[ix]),
             _ => None,
         }
     };
@@ -943,6 +968,20 @@ impl TextSelection {
         }
         selection.anchor = anchor;
         selection.focus = focus;
+    }
+
+    fn file_link_at(&self, position: gpui::Point<Pixels>) -> Option<String> {
+        let block = self.blocks.iter().find(|block| block.bounds.contains(&position))?;
+        let offset = block.layout.index_for_position(position).ok()?;
+        block.links.iter().find_map(|(range, target)| {
+            if !range.contains(&offset) {
+                return None;
+            }
+            match markdown_links::classify(target) {
+                MarkdownLink::File(path) => Some(path.to_owned()),
+                _ => None,
+            }
+        })
     }
 
     /// End a drag; a press that never moved resolves to the link under it.
@@ -1551,10 +1590,12 @@ fn register_text_selection(
     messages: Rc<RefCell<Vec<ChatMessage>>>,
     bounds: Bounds<Pixels>,
     hitbox: Hitbox,
+    file_links: Option<FileLinkHandler>,
     window: &mut Window,
 ) {
     window.on_mouse_event({
         let state = state.clone();
+        let file_links = file_links.clone();
         move |event: &MouseDownEvent, phase, window, cx| {
             if phase != DispatchPhase::Capture || !hitbox.is_hovered(window) {
                 return;
@@ -1591,10 +1632,14 @@ fn register_text_selection(
                         .as_ref()
                         .map(|menu| menu.restore.clone())
                         .unwrap_or_else(|| window.focused(cx));
+                    let file = file_links.as_ref().and_then(|handler| {
+                        state.borrow().file_link_at(event.position).map(|target| (target, handler.clone()))
+                    });
                     window.focus(&focus);
                     state.borrow_mut().menu = Some(TextMenu {
                         position: event.position,
                         message_text,
+                        file,
                         focus,
                         restore,
                         highlight: crate::ui::menu::MenuState::default(),
@@ -1627,7 +1672,7 @@ fn register_text_selection(
                 if let Some(value) = url.strip_prefix("orbit-color-copy:") {
                     cx.write_to_clipboard(ClipboardItem::new_string(value.to_owned()));
                 } else {
-                    open_markdown_text_link(&url, cx);
+                    open_markdown_text_link(&url, file_links.as_ref(), cx);
                 }
             }
             window.refresh();
@@ -1656,11 +1701,9 @@ fn text_selection_menu(menu: &TextMenu, state: TextSelectionState, theme: Theme)
         let state = state.borrow();
         (state.enabled_menu_items(), state.quote_text.is_some())
     };
-    let highlighted = menu
-        .keyed
-        .then(|| menu.highlight.selected(TextMenuItem::ALL.len()))
-        .flatten();
-    let items = TextMenuItem::ALL.iter().enumerate().filter_map(|(ix, item)| {
+    let actions = TextMenuItem::for_menu(menu);
+    let highlighted = menu.keyed.then(|| menu.highlight.selected(actions.len())).flatten();
+    let items = actions.iter().enumerate().filter_map(|(ix, item)| {
         if item.is_quote() && !can_quote {
             return None;
         }
@@ -1685,6 +1728,16 @@ fn text_selection_menu(menu: &TextMenu, state: TextSelectionState, theme: Theme)
                 "icons/chat.svg",
                 tr!("transcript.quote_message"),
             ),
+            TextMenuItem::File(FileLinkAction::Open) => (
+                "transcript-open-file", "icons/arrow-up-right.svg", tr!("transcript.open_file"),
+            ),
+            TextMenuItem::File(FileLinkAction::Reveal) => (
+                "transcript-reveal-file", "icons/folder.svg",
+                if cfg!(target_os = "macos") { tr!("transcript.reveal_in_finder") } else { tr!("explorer.reveal") },
+            ),
+            TextMenuItem::File(FileLinkAction::CopyPath) => (
+                "transcript-copy-file-path", "icons/copy.svg", tr!("explorer.copy_path"),
+            ),
         };
         let item = *item;
         let run = state.clone();
@@ -1692,7 +1745,7 @@ fn text_selection_menu(menu: &TextMenu, state: TextSelectionState, theme: Theme)
             id,
             icon_path,
             label,
-            enabled[ix],
+            menu.file.is_some() || enabled[ix],
             highlighted == Some(ix),
             theme,
             move |window, cx| {
@@ -1717,7 +1770,7 @@ fn text_selection_menu(menu: &TextMenu, state: TextSelectionState, theme: Theme)
                     text_menu_key(&keys, key, window, cx);
                 }
             })
-            .w(px(220.))
+            .w(picker::compact_width(&theme))
             .overflow_hidden()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .dismiss_on_outside(move |_, window, _| close_text_menu(&dismiss, window))
@@ -1824,6 +1877,7 @@ fn suppress_message_footer(has_summary: bool, ix: usize, row_count: usize) -> bo
 }
 
 pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl IntoElement + use<> {
+    let file_links = FILE_LINK_HANDLER.with(|handler| handler.borrow().clone());
     let theme = *theme::get(cx);
     let messages = view.messages.clone();
     let text_selection = view.text_selection.clone();
@@ -1954,6 +2008,7 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
     // Devicons resolve once per frame: every file row in the list shares the
     // same Nerd Fonts family (or falls back to extension badges).
     let nerd = nerd_font_family(cx);
+    let list_file_links = file_links.clone();
     let list_el =
         crate::ui::list::virtual_list(view.scroller.list_state(), move |ix, _window, cx| {
             let live = streaming.get() == Some(ix);
@@ -2104,7 +2159,8 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
                     )
                     .into_any_element();
             }
-            let row = render_row(
+            let paint = || {
+                render_row(
                 RowPaint {
                     messages: messages.clone(),
                     text_selection: text_selection.clone(),
@@ -2149,7 +2205,12 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
                 },
                 cx,
             )
-            .into_any_element();
+                .into_any_element()
+            };
+            let row = match &list_file_links {
+                Some(handler) => with_file_link_handler(handler.clone(), paint),
+                None => paint(),
+            };
             if let Some((_, turn, files)) = history_cards.iter().find(|(last, _, _)| *last == ix) {
                 let card = render_changed_files(
                     files,
@@ -2206,7 +2267,7 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
             // a selection behind them.
             |bounds, window, _| window.insert_hitbox(bounds, HitboxBehavior::Normal),
             move |bounds, hitbox, window, _| {
-                register_text_selection(state, messages, bounds, hitbox, window);
+                register_text_selection(state, messages, bounds, hitbox, file_links, window);
             },
         )
         .absolute()
@@ -8498,52 +8559,77 @@ fn autolink_end(chars: &[char], start: usize) -> Option<usize> {
     (end > start).then_some(end)
 }
 
-/// Parse GFM inline syntax: `` `code` ``, `**bold**`, `*italic*`, `_italic_`,
-/// `~~strike~~`, `[links](url)`, and bare `http(s)://` URLs. `\*`-style
-/// escapes render literally.
-fn markdown_absolute_file_path(target: &str) -> Option<&Path> {
-    let target = target.trim();
-    let target = target
-        .strip_prefix('<')
-        .and_then(|path| path.strip_suffix('>'))
-        .unwrap_or(target);
-    let path = Path::new(target);
-    (path.is_absolute() && !target.starts_with("//") && !target.starts_with(r"\\"))
-        .then_some(path)
+pub(crate) type FileLinkHandler = Rc<dyn Fn(String, FileLinkAction, &mut App)>;
+
+thread_local! {
+    static FILE_LINK_HANDLER: RefCell<Option<FileLinkHandler>> = const { RefCell::new(None) };
 }
 
-fn markdown_local_file_path(path: &Path) -> Option<&Path> {
-    if path.is_file() {
-        return Some(path);
-    }
-    // An editor-style line suffix is a hint unless it is part of a real name.
-    let (file, line) = path.to_str()?.rsplit_once(':')?;
-    let file = Path::new(file);
-    (file.is_absolute()
-        && !line.is_empty()
-        && line.bytes().all(|byte| byte.is_ascii_digit())
-        && file.is_file())
-    .then_some(file)
-}
-
-fn open_markdown_text_link(target: &str, cx: &mut App) {
-    let Some(path) = markdown_absolute_file_path(target) else {
-        cx.open_url(target);
-        return;
-    };
-    let app = cx
-        .try_global::<crate::main_window::Shell>()
-        .and_then(|shell| shell.0.borrow().clone());
-    if let Some(app) = app {
-        if app.update(cx, |app, _| app.block_local_surface_for_remote()) {
-            return;
+/// Bind the origin for this render. The transcript captures the handler before
+/// its virtual rows paint, and link events can use it after a session switch.
+pub(crate) fn with_file_link_handler<T>(handler: FileLinkHandler, render: impl FnOnce() -> T) -> T {
+    struct Restore(Option<FileLinkHandler>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            FILE_LINK_HANDLER.with(|slot| slot.replace(self.0.take()));
         }
     }
-    if let Some(path) = markdown_local_file_path(path) {
-        crate::platform::open_path_default(path);
+    let _restore = Restore(FILE_LINK_HANDLER.with(|slot| slot.replace(Some(handler))));
+    render()
+}
+
+fn open_markdown_text_link(target: &str, handler: Option<&FileLinkHandler>, cx: &mut App) {
+    match markdown_links::classify(target) {
+        MarkdownLink::External(url) if url.starts_with("//") => cx.open_url(&format!("https:{url}")),
+        MarkdownLink::External(url) => cx.open_url(url),
+        MarkdownLink::File(path) => {
+            if let Some(handler) = handler {
+                handler(path.to_owned(), FileLinkAction::Open, cx);
+                return;
+            }
+            let app = cx.try_global::<crate::main_window::Shell>()
+                .and_then(|shell| shell.0.borrow().clone());
+            if let Some(app) = app {
+                app.update(cx, |app, cx| {
+                    app.open_document_file_link(path.to_owned(), FileLinkAction::Open, None, cx);
+                });
+            }
+        }
+        MarkdownLink::Inert => {}
     }
 }
 
+/// Allow spaces and balanced parentheses in paths. Angle brackets delimit
+/// a destination whose literal parentheses need not balance.
+fn markdown_destination(chars: &[char], start: usize) -> Option<(String, usize)> {
+    let angled = chars.get(start) == Some(&'<');
+    let mut cursor = start + usize::from(angled);
+    let mut nesting = 0;
+    let mut target = String::new();
+    while let Some(&ch) = chars.get(cursor) {
+        match ch {
+            '\n' => return None,
+            '>' if angled && chars.get(cursor + 1) == Some(&')') => {
+                return Some((format!("<{target}>"), cursor + 1));
+            }
+            ')' if !angled && nesting == 0 => return Some((target, cursor)),
+            '(' if !angled => nesting += 1,
+            ')' if !angled => nesting -= 1,
+            '\\' if chars.get(cursor + 1).is_some_and(|ch| matches!(ch, '(' | ')' | '<' | '>')) => {
+                cursor += 1;
+                target.push(chars[cursor]);
+                cursor += 1;
+                continue;
+            }
+            _ => {}
+        }
+        target.push(ch);
+        cursor += 1;
+    }
+    None
+}
+
+/// Parse GFM inline syntax, including links and bare HTTP(S) URLs.
 fn parse_inline(text: &str) -> Vec<InlineSpan> {
     let mut spans: Vec<InlineSpan> = Vec::new();
     let mut current = InlineSpan::default();
@@ -8629,25 +8715,11 @@ fn parse_inline(text: &str) -> Vec<InlineSpan> {
                 let mut matched = false;
                 if let Some(label_end) = label_end {
                     let start = label_end + 2;
-                    let close = if chars.get(start) == Some(&'<') {
-                        (start + 1..chars.len())
-                            .take_while(|&k| chars[k] != '\n')
-                            .find(|&k| chars[k] == '>')
-                            .map(|end| end + 1)
-                            .filter(|&end| chars.get(end) == Some(&')'))
-                    } else {
-                        None
-                    };
-                    let close = close.or_else(|| {
-                        (start..chars.len())
-                            .take_while(|&k| chars[k] != '\n')
-                            .find(|&k| chars[k] == ')')
-                    });
-                    if let Some(close) = close {
+                    if let Some((target, close)) = markdown_destination(&chars, start) {
                         flush_span(&mut spans, &mut current);
                         let mut span = current.clone();
                         span.text = chars[i + 1..label_end].iter().collect();
-                        span.link = Some(chars[label_end + 2..close].iter().collect());
+                        span.link = Some(target);
                         spans.push(span);
                         i = close + 1;
                         matched = true;
@@ -9066,6 +9138,7 @@ fn paragraph_text_live(
             )
             .into_any_element()
     } else {
+        let file_links = FILE_LINK_HANDLER.with(|handler| handler.borrow().clone());
         let ranges: Vec<Range<usize>> = links.iter().map(|(range, _)| range.clone()).collect();
         wrapper
             .child(
@@ -9079,7 +9152,7 @@ fn paragraph_text_live(
                     ranges,
                     move |range_ix: usize, _, cx| {
                         if let Some((_, url)) = links.get(range_ix) {
-                            open_markdown_text_link(url, cx);
+                            open_markdown_text_link(url, file_links.as_ref(), cx);
                         }
                     },
                 ),
@@ -13306,30 +13379,16 @@ mod tests {
     }
 
     #[test]
-    fn markdown_local_file_links_resolve_absolute_paths() {
-        fn resolve(target: &str) -> Option<&Path> {
-            markdown_absolute_file_path(target).and_then(markdown_local_file_path)
-        }
-
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("Project Notes (draft) 文档.md");
-        std::fs::write(&path, "notes").unwrap();
-        let target = path.to_str().unwrap();
-        let spans = parse_inline(&format!("[Notes](<{target}:3>)"));
-        let link = spans.iter().find_map(|span| span.link.as_deref()).unwrap();
-
-        assert_eq!(resolve(target), Some(path.as_path()));
-        assert_eq!(resolve(link), Some(path.as_path()));
-        assert_eq!(resolve(&format!("{target}:abc")), None);
-        assert_eq!(resolve("notes.md"), None);
-        assert_eq!(resolve("https://example.com/notes.md"), None);
-        assert_eq!(resolve("//example.com/notes.md"), None);
-
-        #[cfg(unix)]
-        {
-            let literal = dir.path().join("Project Notes (draft) 文档.md:3");
-            std::fs::write(&literal, "notes").unwrap();
-            assert_eq!(resolve(link), Some(literal.as_path()));
+    fn markdown_file_destinations_keep_unicode_spaces_and_parentheses() {
+        for (markdown, path) in [
+            ("[notes](文档 (draft) 100% #1.md:12:3)", "文档 (draft) 100% #1.md:12:3"),
+            ("[notes](<~/文档 (draft.md#L3>)", "~/文档 (draft.md#L3"),
+            (r"[notes](./notes\).md)", "./notes).md"),
+            ("[notes](file:///tmp/%E6%96%87%20%E6%A1%A3.md#L2)", "file:///tmp/%E6%96%87%20%E6%A1%A3.md#L2"),
+        ] {
+            let spans = parse_inline(markdown);
+            let link = spans.iter().find_map(|span| span.link.as_deref()).unwrap();
+            assert_eq!(markdown_links::classify(link), MarkdownLink::File(path));
         }
     }
 
@@ -13476,6 +13535,7 @@ mod tests {
             selection.borrow_mut().menu = Some(TextMenu {
                 position: gpui::point(px(10.), px(10.)),
                 message_text: "the whole message".to_string(),
+                file: None,
                 focus,
                 restore: Some(opener.clone()),
                 highlight: crate::ui::menu::MenuState::default(),
@@ -13526,6 +13586,7 @@ mod tests {
             state.menu = Some(TextMenu {
                 position: gpui::point(px(10.), px(10.)),
                 message_text: "the clicked message".to_string(),
+                file: None,
                 focus,
                 restore: None,
                 highlight: crate::ui::menu::MenuState::default(),
@@ -13539,6 +13600,73 @@ mod tests {
         });
         assert_eq!(*quoted.borrow(), vec!["the clicked message".to_string()]);
         assert!(selection.borrow().menu.is_none());
+    }
+
+    #[gpui::test]
+    fn file_link_context_menu_dispatches_keyboard_actions_and_restores_focus(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let state = Rc::new(RefCell::new(TextSelection::new()));
+        let calls = Rc::new(RefCell::new(Vec::new()));
+        let target = "文档 (draft).md:12:3";
+        cx.update(|window, cx| {
+            let opener = cx.focus_handle();
+            let handler: FileLinkHandler = {
+                let calls = calls.clone();
+                Rc::new(move |target, action, _| calls.borrow_mut().push((target, action)))
+            };
+            for (keys, expected) in [
+                (&["down", "enter"][..], FileLinkAction::Open),
+                (&["down", "down", "enter"][..], FileLinkAction::Reveal),
+                (&["down", "end", "enter"][..], FileLinkAction::CopyPath),
+            ] {
+                let focus = cx.focus_handle();
+                window.focus(&focus);
+                state.borrow_mut().menu = Some(TextMenu {
+                    position: point(px(10.), px(10.)),
+                    message_text: String::new(),
+                    file: Some((target.to_owned(), handler.clone())),
+                    focus,
+                    restore: Some(opener.clone()),
+                    highlight: crate::ui::menu::MenuState::default(),
+                    keyed: false,
+                });
+                for key in keys {
+                    text_menu_key(&state, key, window, cx);
+                }
+                assert_eq!(calls.borrow_mut().pop(), Some((target.to_owned(), expected)));
+                assert!(state.borrow().menu.is_none());
+                assert!(opener.is_focused(window));
+            }
+        });
+    }
+
+    #[gpui::test]
+    fn right_click_on_markdown_file_link_opens_file_menu(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        cx.update(|_, cx| cx.set_global(theme::Theme::for_id(theme::ThemeId::Orbit)));
+        let state = Rc::new(RefCell::new(TextSelection::new()));
+        let messages = test_messages();
+        messages.borrow_mut()[0].steps[0].text = "[notes](文档 (draft).md:12:3)".into();
+        let handler: FileLinkHandler = Rc::new(|_, _, _| {});
+        cx.draw(point(px(0.), px(0.)), gpui::size(px(900.), px(600.)), |_, cx| {
+            with_file_link_handler(handler, || {
+                render_transcript(test_view(state.clone(), messages, MessageScrollerState::new(2)), cx)
+                    .into_element()
+            })
+        });
+        let position = {
+            let state = state.borrow();
+            let block = state.blocks.iter().find(|block| !block.links.is_empty()).unwrap();
+            let offset = block.links[0].0.start + 1;
+            let glyph = block.layout.position_for_index(offset).unwrap();
+            point(glyph.x + px(1.), glyph.y + px(4.))
+        };
+        cx.simulate_mouse_move(position, None, gpui::Modifiers::none());
+        cx.simulate_mouse_down(position, MouseButton::Right, gpui::Modifiers::none());
+        let state = state.borrow();
+        let menu = state.menu.as_ref().expect("right click opens a menu");
+        assert_eq!(menu.file.as_ref().map(|(path, _)| path.as_str()), Some("文档 (draft).md:12:3"));
+        assert_eq!(TextMenuItem::for_menu(menu), &TextMenuItem::FILE);
     }
 
     #[gpui::test]

@@ -39,9 +39,12 @@ impl OrbitApp {
         interrupted
     }
 
-    /// Do not replace the process or submit into it while pi is forking.
-    /// The fork reply determines which session owns the process.
+    /// Keep process-changing actions and prompts off an unconfirmed session.
+    /// The reattach or fork reply determines which session owns the process.
     pub(super) fn rewind_transition_pending(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.stop_recovery.is_some() || self.stop_reattach.is_some() {
+            return true;
+        }
         if self.rewind_fork_id.is_some() {
             self.toast_warning(tr!("rewind.in_progress"));
             cx.notify();

@@ -34,7 +34,9 @@ beforeEach(() => {
 });
 
 function writeOrbitFile(name, value) {
-  fs.writeFileSync(path.join(home, ".orbit-pi", name), JSON.stringify(value));
+  const file = path.join(home, ".orbit-pi", name);
+  fs.mkdirSync(path.dirname(file), { recursive: true });
+  fs.writeFileSync(file, JSON.stringify(value));
 }
 
 /**
@@ -543,9 +545,9 @@ test("inherited guardrails become one --extension per path, never doubled", asyn
   const first = call.argv.indexOf("--extension");
   assert.deepEqual(call.argv.slice(first, first + 4), [
     "--extension",
-    guard,
-    "--extension",
     workflow,
+    "--extension",
+    guard,
   ]);
   assert.equal(call.argv.filter((value) => value === "--extension").length, 2);
 });
@@ -563,7 +565,7 @@ test("the prompt file holds the body and both fixed blocks, then is removed", as
   await callTool(pi, spawn, { agent: "scout", task: "find auth" });
 
   assert.match(promptText, /You are a scout\./);
-  assert.match(promptText, /permission scope was fixed/);
+  assert.match(promptText, /tool ceiling was fixed/);
   assert.match(promptText, /does not receive your transcript/);
   assert.ok(!promptText.includes("Task: find auth"));
   // The prompt lives in a directory of its own, so a predictable file name in
@@ -608,7 +610,7 @@ test("an impossible delegation is refused before it spends anything (D-Z)", asyn
 });
 
 test("Plan caps an editing agent even under Full access", async () => {
-  writeOrbitFile("access.json", { mode: "full-access" });
+  writeOrbitFile("access-sessions/session-a.json", { mode: "full-access" });
   writeOrbitFile("workflow.json", { "session-a": "plan" });
   const spawn = fakeSpawn(successfulChild);
   const result = await callTool(fakePi(), spawn, { agent: "worker", task: "fix it" });
@@ -635,7 +637,7 @@ test("an agent's pinned mode is used for the child", async () => {
 for (const storeState of ["missing", "corrupt"]) {
   for (const mode of ["plan", "ask"]) {
     test(`a ${storeState} store inherits resumed ${mode} in preflight and the child env`, async () => {
-      writeOrbitFile("access.json", { mode: "full-access" });
+      writeOrbitFile("access-sessions/session-a.json", { mode: "full-access" });
       if (storeState === "corrupt") {
         fs.writeFileSync(path.join(home, ".orbit-pi", "workflow.json"), "{not json");
       }

@@ -9,6 +9,8 @@
 //! - envelopes parse loosely; unknown shapes flow through as raw JSON
 //! - the client never blocks a UI frame: draining is `try_recv`-based
 
+mod state_heartbeat;
+pub use state_heartbeat::StatePulse;
 pub mod client;
 pub mod remote;
 pub mod types;

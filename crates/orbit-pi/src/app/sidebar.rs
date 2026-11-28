@@ -933,7 +933,8 @@ pub(crate) enum BlockReason {
 /// *now*, and a stale "unread" badge would bury that.
 pub(crate) fn status_lane(status: Option<SessionStatus>, review: Option<ReviewMark>) -> StatusLane {
     match status {
-        Some(SessionStatus::Running | SessionStatus::Retrying | SessionStatus::Compacting) => {
+        Some(SessionStatus::Running | SessionStatus::Retrying | SessionStatus::Compacting
+            | SessionStatus::Finalizing | SessionStatus::Stalled | SessionStatus::Unresponsive) => {
             StatusLane::Progress
         }
         Some(SessionStatus::WaitingApproval) => StatusLane::Blocked(BlockReason::Approval),

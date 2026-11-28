@@ -40,7 +40,7 @@ use gpui::{
     Subscription, TextAlign, Transformation, UniformListScrollHandle, Window,
 };
 use orbit_rpc::{
-    CommandBody, ContextUsage, Event, PendingQueue, PiClient, QueueLane, QuotaReport, SessionState,
+    CommandBody, ContextUsage, Event, PiClient, QueueLane, QuotaReport, SessionState,
     SessionUsage,
 };
 use serde_json::Value;
@@ -219,7 +219,7 @@ struct ParkedSession {
     /// emits `queue_update` when the queue changes, so a warm resume would
     /// otherwise show nothing — and a stale restore would show messages pi
     /// already delivered. Drain keeps it current while parked.
-    queue: PendingQueue,
+    queue: QueueState,
     /// When this session was last parked; drives idle TTL reaping.
     parked_at: Instant,
 }
@@ -260,9 +260,9 @@ pub(crate) struct QueuedMessage {
 /// Save control as the draft changes.
 struct QueueEdit {
     target: QueuedMessage,
-    /// The text the field opened on. pi reports the queue as bare strings, so
-    /// this is how the editor re-finds its message after a `queue_update`.
-    original: String,
+    /// Stable local identity, including for rows with identical text.
+    entry_id: u64,
+    focus: FocusHandle,
     input: Entity<ComposerInput>,
     _sub: Subscription,
 }
@@ -349,11 +349,10 @@ pub struct OrbitApp {
     /// True while a delayed respawn is queued, so a second exit event cannot
     /// queue another one behind it.
     auto_restart_scheduled: bool,
-    /// True once the user has asked to stop the current run. pi reports a
-    /// cancelled automatic retry as `auto_retry_end { success: false }` — the
-    /// same shape an exhausted retry uses — so the request itself, not the
-    /// wording, decides whether that is a failure (issue #76).
-    abort_requested: bool,
+    /// The process is being reaped off the UI thread. The value controls
+    /// whether completion may reattach to the session it stopped.
+    stop_recovery: Option<bool>,
+    stop_reattach: Option<(String, Instant)>,
     /// When the outstanding `abort` went out. Set with the request while a run
     /// is in flight, cleared by every way a run can end, so
     /// [`OrbitApp::check_stalled_stop`] only ever fires on a stop pi never
@@ -376,6 +375,7 @@ pub struct OrbitApp {
     /// Sidebar width in pixels — adjusted by dragging its right edge.
     sidebar_width: Pixels,
     lives: HashMap<PathBuf, ParkedSession>,
+    reaping_parked: std::collections::HashSet<PathBuf>,
     /// Live processes parked before pi claimed their session file — the user
     /// switched away mid-boot, or between `new_session` and the `get_state`
     /// reply that names the file. Drained every tick like `lives`; re-keyed
@@ -470,19 +470,11 @@ pub struct OrbitApp {
     model_provider: String,
     thinking_label: String,
     busy: bool,
-    /// Pending steering + follow-up messages reported by pi's `queue_update`
-    /// (and echoed by `clear_queue`). While the agent runs, messages sent from
-    /// the composer are queued as follow-ups and shown here until delivered.
-    queue: PendingQueue,
-    /// A `clear_queue` was sent as part of Escape; restore the returned text
-    /// into the composer when the response arrives (docs' interactive-Esc).
-    restore_queue_on_clear: bool,
-    /// The queue the app itself replaced (an edit or a "send now", #79).
-    /// pi's `clear_queue` echo carries the *pre-replace* list, so that one
-    /// echo is skipped and the following `queue_update` reconciles instead.
-    queue_replaced: bool,
+    /// Pi's active queue plus local payloads and in-flight queue operations.
+    queue: QueueState,
     /// The queued message open in the queue bar's inline editor, if any.
     queue_edit: Option<QueueEdit>,
+    queue_edit_return_focus: Option<FocusHandle>,
     /// Settings → Agent: `set_follow_up_mode` value.
     follow_up_mode: String,
     /// Settings → Agent: `set_steering_mode` value.
@@ -529,9 +521,6 @@ pub struct OrbitApp {
     /// land while the window is frontmost. Rendered bottom-right over every
     /// surface (see [`toast_ui`]).
     toasts: toast::Toasts,
-    /// Text of the last optimistic follow-up. Cleared once pi confirms it in
-    /// `queue_update`; restored to the composer if the command fails.
-    pending_follow_up: Option<String>,
     /// The agent error the run's most recent failed attempt carried, held
     /// until the run settles: pi retries a transient provider failure on the
     /// same turn, so only the settle knows whether the run ended there. A
@@ -1262,9 +1251,10 @@ pub struct OrbitApp {
     /// A profile switch is waiting on the credential-routing gate. No command
     /// may reach a process spawned for the previous selection meanwhile.
     account_switching: bool,
-    /// The active access mode. Persisted to `~/.orbit-pi/access.json`, which
-    /// the guard extension reads fresh on every tool call.
+    /// The active session's access mode, resolved when Pi reports its id.
     access_mode: AccessMode,
+    access_pending: Option<AccessMode>,
+    access_transition: Option<String>,
     /// The per-command / per-agent rules from `~/.orbit-pi/access-rules.json`,
     /// which the guard also reads fresh on every tool call. Settings →
     /// Permissions writes them; the extension is the only enforcer.
@@ -2136,8 +2126,7 @@ impl OrbitApp {
         // the file on the very first tool call of the session. A failed write
         // means the guard cannot read a mode and falls back to its own
         // default, so it is reported instead of dropped.
-        let access_mode = AccessMode::load();
-        let access_mode_error = access_mode.persist().err().unwrap_or_default();
+        let access_mode = AccessMode::default();
         // MCP configuration and secrets must be loaded before the first spawn
         // so the child's environment carries every `${NAME}` reference the
         // config uses, and so the process can be stamped with the config it
@@ -2508,6 +2497,7 @@ impl OrbitApp {
                 .unwrap_or(SIDEBAR_DEFAULT_W)
                 .max(SIDEBAR_MIN_W)),
             lives: HashMap::new(),
+            reaping_parked: Default::default(),
             pending_parks: Vec::new(),
             execution: SessionExecution::default(),
             session_outcomes: HashMap::new(),
@@ -2543,10 +2533,9 @@ impl OrbitApp {
             model_provider: String::new(),
             thinking_label: "…".into(),
             busy: false,
-            queue: PendingQueue::default(),
-            restore_queue_on_clear: false,
-            queue_replaced: false,
+            queue: QueueState::default(),
             queue_edit: None,
+            queue_edit_return_focus: None,
             follow_up_mode: "one-at-a-time".into(),
             steering_mode: "one-at-a-time".into(),
             auto_compaction: true,
@@ -2564,20 +2553,15 @@ impl OrbitApp {
             error_source: (!connect_error.is_empty()).then(|| "account_profiles".to_string()),
             auto_restarts: 0,
             auto_restart_scheduled: false,
-            abort_requested: false,
+            stop_recovery: None,
+            stop_reattach: None,
             abort_sent_at: None,
             prompt_in_flight: None,
             toasts: toast::Toasts::new(),
-            pending_follow_up: None,
             pending_agent_error: None,
             session_name_input,
-            status: if connect_error.is_empty() {
-                access_mode_error.clone()
-            } else {
-                connect_error.clone()
-            },
-            status_at: (!connect_error.is_empty() || !access_mode_error.is_empty())
-                .then(Instant::now),
+            status: connect_error.clone(),
+            status_at: (!connect_error.is_empty()).then(Instant::now),
             current_title: None,
             current_workspace: Some(workspace),
             workspace_logo,
@@ -2872,6 +2856,8 @@ impl OrbitApp {
             account_clone_pending: false,
             account_switching: false,
             access_mode,
+            access_pending: None,
+            access_transition: None,
             permission_rules: crate::permissions::Rules::load(),
             auto_review: crate::auto_review::AutoReviewConfig::load(),
             permission_scope: crate::permissions::Scope::Any,
@@ -4820,6 +4806,8 @@ mod ssh_auth_ui;
 use remote_ui::{remote_unavailable, TaskPlace};
 mod retention_ui;
 mod rewind_ui;
+mod queue;
+use queue::{QueueClear, QueueEntry, QueueState};
 mod runtime;
 mod search;
 mod session;

@@ -57,10 +57,6 @@ export function workflowPath(dir = orbitDir()) {
   return path.join(dir, "workflow.json");
 }
 
-export function accessPath(dir = orbitDir()) {
-  return path.join(dir, "access.json");
-}
-
 /** The per-command / per-agent permission rules Settings → Permissions writes. */
 export function rulesPath(dir = orbitDir()) {
   return path.join(dir, "access-rules.json");
@@ -123,8 +119,9 @@ export function agentEntry(config, name) {
 }
 
 /** The access mode Orbit's guard would use, read from its own store. */
-export function readAccessMode(filePath = accessPath()) {
-  const raw = readJson(filePath);
+export function readAccessMode(sessionId, directory = orbitDir()) {
+  if (typeof sessionId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId)) return DEFAULT_ACCESS_MODE;
+  const raw = readJson(path.join(directory, "access-sessions", `${sessionId}.json`));
   const mode = raw?.mode;
   return ["supervised", "auto-accept-edits", "full-access"].includes(mode) ? mode : DEFAULT_ACCESS_MODE;
 }

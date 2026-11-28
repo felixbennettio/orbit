@@ -73,11 +73,15 @@ test("a disabled list wins over an agent entry", () => {
 
 test("the access mode falls back to supervised", () => {
   const dir = tempDir();
-  assert.equal(readAccessMode(path.join(dir, "access.json")), "supervised");
-  fs.writeFileSync(path.join(dir, "access.json"), JSON.stringify({ mode: "full-access" }));
-  assert.equal(readAccessMode(path.join(dir, "access.json")), "full-access");
-  fs.writeFileSync(path.join(dir, "access.json"), "{not json");
-  assert.equal(readAccessMode(path.join(dir, "access.json")), "supervised");
+  const modes = path.join(dir, "access-sessions");
+  const file = path.join(modes, "session-a.json");
+  fs.mkdirSync(modes);
+  assert.equal(readAccessMode("session-a", dir), "supervised");
+  fs.writeFileSync(file, JSON.stringify({ mode: "full-access" }));
+  assert.equal(readAccessMode("session-a", dir), "full-access");
+  assert.equal(readAccessMode("session-b", dir), "supervised");
+  fs.writeFileSync(file, "{not json");
+  assert.equal(readAccessMode("session-a", dir), "supervised");
 });
 
 test("the workflow mode resolves store → env → newest branch entry → build", () => {

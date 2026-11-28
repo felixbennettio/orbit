@@ -27,12 +27,21 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
-      - name: Test transcript file links
-        run: cargo test --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin markdown_local_file_links_resolve_absolute_paths
-      - name: Test Auto Review
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+      - name: Test bundled extensions
+        run: node --test $(find contrib -name '*.test.mjs' | sort)
+      - name: Verify image content against Pi 1.6.1
         run: |
-          node --test contrib/orbit-guard-extension/*.test.mjs
-          cargo test --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin auto_review
+          npm install --prefix "$RUNNER_TEMP/orbit-pi-contract" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.6.1
+          ORBIT_PI_AGENT_SESSION_MODULE="$RUNNER_TEMP/orbit-pi-contract/node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js" node --test scripts/test-pi-image-content.mjs
+      - name: Test Orbit regressions
+        run: |
+          for filter in file_link markdown_links editor_file auto_review queue_edit_tests stop_escalation_tests session_status session_park_tests pending_approval composer_draft_tests null_edit_result; do
+            cargo test --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin "$filter"
+          done
+          cargo test --locked --release -p orbit-rpc --target aarch64-apple-darwin --lib state_heartbeat
       - name: Compile and verify arm64 binary
         id: compile
         run: |

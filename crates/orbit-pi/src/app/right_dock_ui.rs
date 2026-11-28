@@ -263,7 +263,33 @@ impl OrbitApp {
             .dock_child_log_path(tab)
             .and_then(|path| self.child_logs.get(&path))
             .filter(|log| !log.unreadable && !log.transcript.is_empty());
+        let cwd = |child: &crate::subagent::SubagentChild| {
+            let parent = self.current_workspace.as_deref();
+            match child.cwd.as_deref() {
+                Some(path) if path.is_absolute() => Some(path.to_path_buf()),
+                Some(path) => parent.map(|parent| parent.join(path)),
+                None => None,
+            }
+        };
         if let (Some(log), Some(child)) = (live_log, self.dock_child(tab)) {
+            let transcript = crate::transcript_view::with_file_link_handler(
+                self.file_link_handler(cwd(&child), cx),
+                || log.transcript.render(
+                    None,
+                    viewport_height,
+                    width,
+                    self.agent_calls,
+                    None,
+                    Some(self.image_opener(cx)),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    cx,
+                ),
+            );
             let body = div()
                 .debug_selector(|| "right-dock-subagent-transcript".to_string())
                 .flex_1()
@@ -279,21 +305,7 @@ impl OrbitApp {
                         .min_h_0()
                         .w_full()
                         .relative()
-                        .child(log.transcript.render(
-                            None,
-                            viewport_height,
-                            width,
-                            self.agent_calls,
-                            None,
-                            Some(self.image_opener(cx)),
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            None,
-                            cx,
-                        )),
+                        .child(transcript),
                 )
                 .into_any_element();
             return crate::sidepane::dock_shell("right-dock-subagent", width, theme, body)
@@ -302,12 +314,15 @@ impl OrbitApp {
         let run = self.transcript.subagent_run_at(tab.message_ix, tab.tool_ix);
         let child = run.as_ref().and_then(|run| run.children.get(tab.child_ix));
         let content = match (run.as_ref(), child) {
-            (Some(run), Some(_)) => crate::transcript_view::render_subagent_panel(
-                run,
-                tab.child_ix,
-                (tab.message_ix, tab.tool_ix),
-                self.transcript.copied_sections(),
-                theme,
+            (Some(run), Some(child)) => crate::transcript_view::with_file_link_handler(
+                self.file_link_handler(cwd(child), cx),
+                || crate::transcript_view::render_subagent_panel(
+                    run,
+                    tab.child_ix,
+                    (tab.message_ix, tab.tool_ix),
+                    self.transcript.copied_sections(),
+                    theme,
+                ),
             ),
             // The row changed shape under the tab: say so instead of a blank.
             _ => div()

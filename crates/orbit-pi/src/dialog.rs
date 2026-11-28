@@ -142,6 +142,19 @@ pub struct ApprovalRequest {
 }
 
 impl ApprovalRequest {
+    /// A guard select which Pi retired after its cancellation signal fired.
+    pub fn cancelled_title(value: &serde_json::Value) -> Option<&str> {
+        (value.get("statusKey")?.as_str()? == "orbit:approval-cancel")
+            .then(|| value.get("statusText")?.as_str())
+            .flatten()
+    }
+
+    pub fn matches_title(&self, title: &str) -> bool {
+        title
+            .strip_prefix(GUARD_TITLE_PREFIX)
+            .and_then(|rest| rest.split_once('\t'))
+            .is_some_and(|(tool, detail)| tool == self.tool && detail == self.detail)
+    }
     /// Build an approval from an `extension_ui_request`, or `None` when it is
     /// not a guard request (wrong method, or no marker in the title).
     pub fn from_event(id: String, method: &str, value: &serde_json::Value) -> Option<Self> {

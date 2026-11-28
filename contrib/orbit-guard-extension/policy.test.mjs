@@ -145,15 +145,17 @@ test("summarize prefers the salient argument and stays single-line", () => {
 
 test("readMode reads the mode file and degrades on any failure", () => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), "orbit-guard-"));
-  const file = path.join(dir, "access.json");
+  const file = path.join(dir, "session-a.json");
   try {
-    assert.equal(readMode(file), DEFAULT_MODE, "missing file → default");
-    fs.writeFileSync(file, JSON.stringify({ mode: "supervised" }));
-    assert.equal(readMode(file), "supervised");
+    assert.equal(readMode("session-a", dir), DEFAULT_MODE, "missing file → default");
+    fs.writeFileSync(file, JSON.stringify({ mode: "full-access" }));
+    assert.equal(readMode("session-a", dir), "full-access");
+    assert.equal(readMode("session-b", dir), DEFAULT_MODE);
+    assert.equal(readMode("../session-a", dir), DEFAULT_MODE);
     fs.writeFileSync(file, JSON.stringify({ mode: "bogus" }));
-    assert.equal(readMode(file), DEFAULT_MODE, "unknown value → default");
+    assert.equal(readMode("session-a", dir), DEFAULT_MODE, "unknown value → default");
     fs.writeFileSync(file, "{not json");
-    assert.equal(readMode(file), DEFAULT_MODE, "broken json → default");
+    assert.equal(readMode("session-a", dir), DEFAULT_MODE, "broken json → default");
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }
@@ -184,8 +186,8 @@ test("path helpers point under ~/.orbit-pi", () => {
   const prev = process.env.HOME;
   process.env.HOME = "/tmp/orbit-home-test";
   try {
-    assert.equal(modeFilePath(), "/tmp/orbit-home-test/.orbit-pi/access.json");
-    assert.equal(allowlistPath(), "/tmp/orbit-home-test/.orbit-pi/access-allow.json");
+    assert.equal(modeFilePath(), "/tmp/orbit-home-test/.orbit-pi/access-sessions");
+    assert.equal(allowlistPath("a"), "/tmp/orbit-home-test/.orbit-pi/access-sessions/a.allow.json");
   } finally {
     process.env.HOME = prev;
   }

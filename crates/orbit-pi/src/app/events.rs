@@ -9,6 +9,7 @@ struct ParkedDrain {
     changed: bool,
     /// The session is mid-run (drives the sidebar loader).
     busy: bool,
+    stop_expired: bool,
     /// The process named its session file; move it from the pending pool into
     /// `lives` under this path.
     rekey: Option<PathBuf>,
@@ -18,7 +19,10 @@ impl OrbitApp {
     /// Heartbeat (~90ms): drain protocol events into the UI. Returns whether a
     /// run is in flight so the caller can repaint faster while tokens stream.
     pub(crate) fn tick(&mut self, cx: &mut Context<Self>) -> bool {
-        let active = self.tick_once(cx);
+        self.tick_once(cx);
+        self.pump_queue(cx);
+        // A settle may already be in the pipe when the Stop grace expires.
+        self.check_stalled_stop(cx);
         // A quit asked for while pi was forking waits for the reply that moves
         // this process onto the branch. Checked after the drain (not inside
         // it) so the reply from this tick is applied first, and on ticks with
@@ -27,7 +31,7 @@ impl OrbitApp {
             cx.quit();
             return false;
         }
-        active
+        self.is_active()
     }
 
     fn tick_once(&mut self, cx: &mut Context<Self>) -> bool {
@@ -177,10 +181,6 @@ impl OrbitApp {
         if let Some(client) = self.client.as_mut() {
             self.runtime.alive = client.is_alive();
         }
-        // A stop pi has not answered stops being a request and becomes an
-        // action. Runs before the event drain on purpose: while pi is stuck it
-        // sends no events at all, which is exactly the tick that needs it.
-        self.check_stalled_stop(cx);
         // Images pasted in the composer become message attachments.
         self.drain_pasted_files(cx);
         self.drain_pasted_images(cx);
@@ -196,12 +196,21 @@ impl OrbitApp {
             self.file_drag_hovered = false;
             cx.notify();
         }
-        let events = {
-            let Some(client) = self.client.as_ref() else {
+        let (events, pulse) = {
+            let Some(client) = self.client.as_mut() else {
                 return self.is_active();
             };
-            client.drain_events()
+            client.drain_with_state_heartbeat()
         };
+        if pulse.resumed {
+            let now = Instant::now();
+            if let Some(sent) = &mut self.abort_sent_at {
+                *sent = now;
+            }
+            if let Some((_, sent)) = &mut self.stop_reattach {
+                *sent = now;
+            }
+        }
         // The bridge writes snapshots into the session file, not the event
         // stream; poll for new entries on a slow clock independent of events.
         self.poll_quota_entries();
@@ -210,16 +219,25 @@ impl OrbitApp {
         if self.transcript.rail_hint_timed_out() {
             cx.notify();
         }
-        if events.is_empty() {
-            // Keep the live "Working for…" clock moving while a turn is open.
-            if self.busy || self.transcript.is_streaming() || copy_pending {
-                cx.notify();
-            }
-            return self.is_active();
-        }
-
+        let previous_status = self.execution.status();
+        let mut processed_events = false;
+        let mut events = events.into_iter();
+        let mut pulse = Some(pulse);
         let mut refresh_sessions = false;
-        for event in &events {
+        while let Some(event) = events.next().or_else(|| {
+            let pulse = pulse.take()?;
+            let id = self.session_id.as_deref();
+            self.execution.observe_pulse(
+                pulse,
+                self.queue.has_pending_work(),
+                self.dialog.is_some() || self.approval.is_some() || self.ask.is_some()
+                    || self.ask_replay.is_some() || self.custom_ui.last().is_some()
+                    || self.retrying || self.is_compacting,
+                |data| id.is_some_and(|id| data.get("sessionId").and_then(Value::as_str) == Some(id)),
+            )
+        }) {
+            processed_events = true;
+            let event = &event;
             self.execution.apply_event(event);
             if matches!(event, Event::TurnStart | Event::AgentSettled { .. }) {
                 self.dialog = None;
@@ -286,8 +304,8 @@ impl OrbitApp {
                 Event::AutoRetryEnd { value } => {
                     self.retrying = false;
                     self.retry_detail = None;
-                    let cancelled = std::mem::replace(&mut self.abort_requested, false);
-                    let success = value.get("success").and_then(|v| v.as_bool());
+                    let cancelled = session_status::retry_cancelled(value);
+                    let success = value.get("success").and_then(Value::as_bool);
                     // A retry the user stopped is a cancel, not a failed retry:
                     // pi answers the abort with `success: false` and
                     // `finalError: "Retry cancelled"`, and raising a banner for
@@ -308,20 +326,7 @@ impl OrbitApp {
                         self.transcript.mark_turn_aborted();
                     }
                 }
-                Event::QueueUpdate { value } => {
-                    self.queue = PendingQueue::from_value(value);
-                    // pi confirmed the optimistic follow-up; stop tracking it.
-                    let confirmed = self
-                        .pending_follow_up
-                        .as_ref()
-                        .is_some_and(|pending| self.queue.follow_up.iter().any(|t| t == pending));
-                    if confirmed {
-                        self.pending_follow_up = None;
-                    }
-                    // An open inline editor follows its message to whatever
-                    // position pi now reports, or closes once it is gone.
-                    self.reanchor_queue_edit(cx);
-                }
+                Event::QueueUpdate { value } => self.queue.update(value),
                 Event::ExtensionError { value } => {
                     let path = value
                         .get("extensionPath")
@@ -361,16 +366,13 @@ impl OrbitApp {
                     if self.remote.is_some() {
                         self.refresh_remote_git(cx);
                     }
-                    self.abort_requested = false;
                     self.abort_sent_at = None;
                     self.busy = false;
                     self.retrying = false;
                     self.retry_detail = None;
-                    self.pending_follow_up = None;
-                    // A settled run has no queued continuation left; clear the
-                    // bar even if the final `queue_update` was missed.
-                    self.queue = PendingQueue::default();
-                    self.queue_edit = None;
+                    self.queue.settled();
+                    self.recover_queue_drafts(cx);
+                    self.close_queue_edit();
                     // The run is over, so this is where a failure it ended on
                     // is reported — never per attempt. A stop the user asked
                     // for is not a failure, and its held error is dropped
@@ -445,9 +447,8 @@ impl OrbitApp {
                     self.busy = false;
                     self.retrying = false;
                     self.retry_detail = None;
-                    self.pending_follow_up = None;
-                    self.queue = PendingQueue::default();
-                    self.queue_edit = None;
+                    self.queue.interrupted();
+                    self.close_queue_edit();
                     // The departing process's held agent error cannot belong
                     // to the next run.
                     self.pending_agent_error = None;
@@ -468,12 +469,18 @@ impl OrbitApp {
                     self.title_generating = false;
                     self.runtime.alive = false;
                     self.runtime.exited = true;
-                    self.abort_requested = false;
                     self.abort_sent_at = None;
                     self.auth.on_disconnect();
                     // An exit the app can recover from on its own is a restart,
                     // not a failure to leave on screen — see `on_process_exited`.
-                    self.on_process_exited(cx);
+                    let was_reattaching = self.stop_reattach.take().is_some();
+                    if was_reattaching {
+                        self.reap_active_client(false, cx);
+                    } else {
+                        self.on_process_exited(cx);
+                    }
+                    self.recover_queue_drafts(cx);
+                    self.reset_queue();
                     if fork_interrupted {
                         self.set_error_from(
                             REWIND_INTERRUPTED_ERROR_SOURCE,
@@ -540,6 +547,14 @@ impl OrbitApp {
             if self.transcript.apply_event(event) {
                 cx.notify();
             }
+        }
+        if !processed_events {
+            if previous_status != self.execution.status()
+                || self.busy || self.transcript.is_streaming() || copy_pending
+            {
+                cx.notify();
+            }
+            return self.is_active();
         }
         self.busy = self.execution.status().is_in_progress();
         if let Some(path) = &self.current_session_path {
@@ -663,7 +678,7 @@ impl OrbitApp {
         }
         let mut changed = false;
         let mut any_busy = false;
-        let mut dead: Vec<PathBuf> = Vec::new();
+        let mut dead: Vec<(PathBuf, bool)> = Vec::new();
         // Settles to announce once the `lives` borrow (and the map itself)
         // are no longer held.
         let mut finished: Vec<(PathBuf, Option<String>, Option<transcript::TurnSummary>)> =
@@ -682,12 +697,19 @@ impl OrbitApp {
             {
                 changed = true;
             }
-            if !parked.client.is_alive() {
-                dead.push(path.clone());
+            if drained.stop_expired || !parked.client.is_alive() {
+                dead.push((path.clone(), drained.stop_expired));
             }
         }
-        for path in dead {
-            self.lives.remove(&path);
+        for (path, stopped) in dead {
+            if let Some(parked) = self.lives.remove(&path) {
+                if stopped {
+                    self.reap_parked_stop(Some(path), parked, cx);
+                } else {
+                    self.stash_interrupted_queue(Some(path), parked.queue);
+                }
+                changed = true;
+            }
         }
         // Pending parks: live processes whose session file pi has not named
         // yet. They drain like any parked session (a run started during boot
@@ -705,8 +727,13 @@ impl OrbitApp {
             );
             changed |= drained.changed;
             any_busy |= drained.busy;
-            if !self.pending_parks[ix].client.is_alive() {
-                self.pending_parks.remove(ix);
+            if drained.stop_expired {
+                let parked = self.pending_parks.remove(ix);
+                self.reap_parked_stop(drained.rekey, parked, cx);
+                changed = true;
+            } else if !self.pending_parks[ix].client.is_alive() {
+                let parked = self.pending_parks.remove(ix);
+                self.stash_interrupted_queue(drained.rekey, parked.queue);
                 changed = true;
             } else if let Some(path) = drained.rekey {
                 let parked = self.pending_parks.remove(ix);
@@ -740,6 +767,31 @@ impl OrbitApp {
     /// used to — a `new_session`/`clone` reply asks the process for
     /// `get_state`, and the reply naming `sessionFile` re-keys it into `lives`
     /// (issue #46).
+    fn reap_parked_stop(
+        &mut self,
+        path: Option<PathBuf>,
+        parked: ParkedSession,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(path) = &path {
+            self.reaping_parked.insert(path.clone());
+            self.remember_session_outcome(path.clone(), SessionStatus::Stopped);
+        }
+        self.stash_interrupted_queue(path.clone(), parked.queue);
+        let client = parked.client;
+        let reap = cx.background_spawn(async move { drop(client) });
+        cx.spawn(async move |this, cx| {
+            reap.await;
+            if let Some(path) = path {
+                let _ = this.update(cx, |app, cx| {
+                    app.reaping_parked.remove(&path);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     fn drain_parked_session(
         parked: &mut ParkedSession,
         path: Option<&Path>,
@@ -748,7 +800,22 @@ impl OrbitApp {
     ) -> ParkedDrain {
         let mut changed = false;
         let mut rekey = None;
-        for event in parked.client.drain_events() {
+        let previous_status = parked.execution.status();
+        let (events, pulse) = parked.client.drain_with_state_heartbeat();
+        let mut pulse = Some(pulse);
+        let mut events = events.into_iter();
+        while let Some(event) = events.next().or_else(|| {
+            let pulse = pulse.take()?;
+            let expected = path.or(rekey.as_deref());
+            parked.execution.observe_pulse(
+                pulse,
+                parked.queue.has_pending_work(),
+                parked.interaction.dialog.is_some() || parked.interaction.approval.is_some()
+                    || parked.interaction.ask.is_some() || parked.interaction.ask_replay.is_some(),
+                |data| expected.is_some_and(|path| data.get("sessionFile").and_then(Value::as_str)
+                    .is_some_and(|file| Path::new(file) == path)),
+            )
+        }) {
             let own_prompt = matches!(&event, Event::Response { id, command, .. }
                 if command == "prompt" && parked.execution.prompt_id.as_deref() == Some(id));
             parked.execution.apply_event(&event);
@@ -758,6 +825,9 @@ impl OrbitApp {
                 parked.transcript.set_review_turn_open(false);
             }
             changed = true;
+            if let Event::Response { command, id, success, data, .. } = &event {
+                parked.queue.reply(command, id, *success, data.as_ref());
+            }
             match &event {
                 Event::AgentStart => parked.busy = true,
                 // `agent_settled` is the real settle (queued steering /
@@ -769,9 +839,7 @@ impl OrbitApp {
                     // The clock was parked open with this run. Close it here;
                     // the active view's `finish_turn` does not see this process.
                     parked.turns.finish();
-                    // A settled run has no queued continuation left; clear
-                    // the mirror even if the final `queue_update` was missed.
-                    parked.queue = PendingQueue::default();
+                    parked.queue.settled();
                     // A pending session has no sidebar row yet, so there is
                     // no path to name in a notification; it is re-keyed
                     // moments later and notices from then on.
@@ -790,17 +858,24 @@ impl OrbitApp {
                     parked.busy = false;
                     parked.interaction = ParkedInteraction::default();
                     parked.retry_detail = None;
-                    parked.queue = PendingQueue::default();
+                    parked.queue.interrupted();
                 }
                 // pi emits `queue_update` only when the queue changes, so a
                 // parked session must mirror it here to restore the pending
                 // bar on resume — and to drop messages pi already delivered.
                 Event::QueueUpdate { value } => {
-                    parked.queue = PendingQueue::from_value(value);
+                    parked.queue.update(value);
                 }
                 // Native requests remain blocked until this session is opened.
                 // The reducer saved the raw request; no answer is fabricated.
-                Event::ExtensionUiRequest { id, method, .. } => {
+                Event::ExtensionUiRequest { id, method, value } => {
+                    if method == "setStatus" {
+                        if let Some(title) = ApprovalRequest::cancelled_title(value) {
+                            if parked.interaction.approval.as_ref().is_some_and(|request| request.matches_title(title)) {
+                                parked.interaction.approval = None;
+                            }
+                        }
+                    }
                     if matches!(method.as_str(), "select" | "input") {
                         if let Some(replay) = parked.interaction.ask_replay.as_mut() {
                             // These answers were already committed by the user;
@@ -907,10 +982,14 @@ impl OrbitApp {
                 parked.transcript.set_review_turn_open(parked.turns.open);
             }
         }
+        let client = &parked.client;
+        parked.queue.pump(|body, _| client.send(body).ok().map(|(id, _)| id));
         parked.busy = parked.execution.status().is_in_progress();
         ParkedDrain {
-            changed,
+            changed: changed || previous_status != parked.execution.status(),
             busy: parked.busy,
+            stop_expired: parked.busy
+                && parked.execution.parked_stop_at.is_some_and(|sent| sent.elapsed() >= ABORT_GRACE),
             rekey,
         }
     }
@@ -998,6 +1077,34 @@ impl OrbitApp {
         refresh_sessions: &mut bool,
         cx: &mut Context<Self>,
     ) {
+        if command == "switch_session"
+            && self
+                .stop_reattach
+                .as_ref()
+                .is_some_and(|(expected, _)| expected == id)
+        {
+            self.stop_reattach = None;
+            let cancelled = data
+                .and_then(|value| value.get("cancelled"))
+                .and_then(Value::as_bool)
+                == Some(true);
+            if !success || cancelled {
+                if !success {
+                    self.on_command_failure(command, error, cx);
+                }
+                self.reap_active_client(false, cx);
+                return;
+            }
+        }
+        self.queue.reply(command, id, success, data);
+        if self.access_transition.as_deref() == Some(id) {
+            self.access_transition = None;
+            self.session_id = None;
+            if !success || data.and_then(|v| v.get("cancelled")).and_then(Value::as_bool) == Some(true) {
+                self.reset_session_access();
+                self.send(CommandBody::GetState, "get_state");
+            }
+        }
         // Provider-auth commands are handled here so success/failure and the
         // no-payload replies (`auth.cancel`) never fall through the
         // data-required branch below.
@@ -1201,6 +1308,7 @@ impl OrbitApp {
                     }
                     if let Some(id) = data.get("sessionId").and_then(Value::as_str) {
                         self.session_id = Some(id.to_string());
+                        self.resolve_session_access(id);
                         self.reset_quota_entries();
                     }
                 }
@@ -1242,8 +1350,9 @@ impl OrbitApp {
                     self.adopt_session_file(PathBuf::from(file));
                 }
                 if let Some(id) = data.get("sessionId").and_then(Value::as_str) {
-                    if self.session_id.as_deref() != Some(id) {
+                    if self.access_transition.is_none() && self.session_id.as_deref() != Some(id) {
                         self.session_id = Some(id.to_string());
+                        self.resolve_session_access(id);
                         // Entry ids are per-session; a different session means
                         // the bridge cursor must start over.
                         self.reset_quota_entries();
@@ -1479,28 +1588,6 @@ impl OrbitApp {
                 }
                 self.send(CommandBody::GetState, "get_state");
                 self.refresh_catalogs();
-            }
-            // `clear_queue` echoes the text it dropped so Escape can put it
-            // back in the composer (docs' interactive-Esc behavior).
-            "clear_queue" => {
-                let queue = PendingQueue::from_value(data);
-                if self.restore_queue_on_clear {
-                    self.restore_queue_on_clear = false;
-                    if let Some(text) = queue.restore_text() {
-                        self.restore_queued_text(text, cx);
-                    }
-                }
-                // `queue_update` mirrors the same fact; this keeps the row
-                // correct even if the event is missed. A queue the app itself
-                // rebuilt is the exception: this echo carries the list from
-                // *before* the rebuild, so applying it would blink the old rows
-                // back in. The `queue_update`s that follow are authoritative.
-                if !std::mem::take(&mut self.queue_replaced) {
-                    self.queue = queue;
-                    // The dropped messages are gone, so an inline editor on one
-                    // of them has nothing left to save.
-                    self.reanchor_queue_edit(cx);
-                }
             }
             _ => {
                 let _ = success;

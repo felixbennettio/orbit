@@ -101,6 +101,7 @@ pub struct PiClient {
     /// onto a stdin nobody will ever drain, and the app looks live but deaf
     /// (issue #76).
     writer_alive: Arc<AtomicBool>,
+    state_heartbeat: crate::state_heartbeat::StateHeartbeat,
 }
 
 struct Outgoing {
@@ -386,6 +387,7 @@ impl PiClient {
             stderr_ring,
             next_id: std::sync::atomic::AtomicU64::new(1),
             writer_alive,
+            state_heartbeat: Default::default(),
         })
     }
 
@@ -393,10 +395,19 @@ impl PiClient {
     /// receiver for that matched `response` event. Callers that must match a
     /// reply to the exact command they sent keep the id.
     pub fn send(&self, body: CommandBody) -> Result<(String, Receiver<Event>)> {
+        self.send_with_prefix(body, "")
+    }
+
+    pub(crate) fn send_state_heartbeat(&self) -> Result<String> {
+        self.send_with_prefix(CommandBody::GetState, crate::state_heartbeat::ID_PREFIX)
+            .map(|(id, _)| id)
+    }
+
+    fn send_with_prefix(&self, body: CommandBody, prefix: &str) -> Result<(String, Receiver<Event>)> {
         if !self.writer_alive.load(Ordering::Relaxed) {
             return Err(anyhow!("pi is not reading its stdin"));
         }
-        let id = self.next_id_fetch();
+        let id = format!("{prefix}{}", self.next_id_fetch());
         let command = crate::types::Command::new(id.clone(), body);
         let wire = command.to_wire()?;
         let (tx, rx) = mpsc::channel();
@@ -415,7 +426,7 @@ impl PiClient {
     }
 
     /// Drop a command's response waiter, e.g. after its write never landed.
-    fn forget_pending(&self, id: &str) {
+    pub(crate) fn forget_pending(&self, id: &str) {
         self.pending
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -441,6 +452,16 @@ impl PiClient {
             out.push(event);
         }
         out
+    }
+
+    /// Drain the app-facing event stream and drive the tracked `get_state`
+    /// heartbeat. Call on every app tick, including while this client is parked.
+    pub fn drain_with_state_heartbeat(&mut self) -> (Vec<Event>, crate::StatePulse) {
+        let mut events = self.drain_events();
+        let mut heartbeat = std::mem::take(&mut self.state_heartbeat);
+        let pulse = heartbeat.tick(self, &mut events, std::time::Instant::now(), std::time::SystemTime::now());
+        self.state_heartbeat = heartbeat;
+        (events, pulse)
     }
 
     /// Drain recent stderr lines written by pi.

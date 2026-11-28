@@ -7,8 +7,8 @@
 //!
 //! A stop now carries its timestamp and, once the grace has run out (or on a
 //! second press after the retry window), Orbit stops waiting for pi: it closes
-//! the turn locally, drops the process — the client kills the whole tree, so the
-//! wedged tool child goes with it — and starts a fresh pi on the same session.
+//! the turn locally, reaps the process off the UI thread, and reattaches a
+//! replacement to the saved session when there is one.
 #![cfg(unix)]
 
 use super::*;
@@ -68,6 +68,47 @@ fn app_with_silent_pi(cx: &mut gpui::TestAppContext) -> (Entity<OrbitApp>, Silen
 /// replacement.
 fn active_pid(app: &mut OrbitApp) -> Option<u32> {
     app.client.as_ref().map(PiClient::child_pid)
+}
+
+/// The recovering process could still be on its initial session. A send during
+/// this interval must leave both the transcript and the composer draft alone.
+#[gpui::test]
+fn a_stop_reattach_keeps_the_unsent_draft(cx: &mut gpui::TestAppContext) {
+    let (app, _fake) = app_with_silent_pi(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.stop_reattach = Some(("switch-test".into(), Instant::now()));
+            app.input
+                .update(cx, |input, cx| input.set_text("draft\nsecond line", cx));
+            app.submit_as("draft\nsecond line".into(), SendMode::FollowUp, cx);
+            assert_eq!(app.input.read(cx).text(), "draft\nsecond line");
+            assert!(!app.busy);
+            assert!(app.prompt_in_flight.is_none());
+        });
+    });
+}
+
+/// Leaving a session during the grace period must preserve the Stop request.
+#[gpui::test]
+fn an_unanswered_stop_still_expires_after_parking(cx: &mut gpui::TestAppContext) {
+    let (app, fake) = app_with_silent_pi(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let path = fake.dir.join("session.jsonl");
+            app.current_session_path = Some(path.clone());
+            app.submit_as("run the tests".into(), SendMode::FollowUp, cx);
+            app.request_abort(cx);
+            app.abort_sent_at = Some(Instant::now() - ABORT_GRACE);
+            app.park_active_session();
+            assert!(app.lives.contains_key(&path));
+            app.tick_background(cx);
+            assert!(!app.lives.contains_key(&path));
+            assert_eq!(
+                app.session_outcomes.get(&path),
+                Some(&SessionStatus::Stopped)
+            );
+        });
+    });
 }
 
 /// A stop with a run behind it is timestamped; a stop on an idle composer is

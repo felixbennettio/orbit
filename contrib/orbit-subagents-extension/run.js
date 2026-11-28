@@ -16,10 +16,9 @@ export const DETAILS_VERSION = "subagent/1";
 
 /** Fixed prompt blocks (D-Y). Cheap, constant, and prefix-stable. */
 export const SCOPE_BLOCK =
-  "Your permission scope was fixed when you started and cannot be widened from inside this " +
-  "session; operations that need approval are rejected automatically. When the job needs access " +
-  "beyond that scope, do not retry the denied operation — state the limitation in your reply so " +
-  "the delegating agent can handle it.";
+  "Your tool ceiling was fixed when you started and cannot be widened from inside this " +
+  "session. The parent may be asked to approve calls within that ceiling. When a call is " +
+  "denied, do not retry it; state the limitation in your reply so the delegating agent can handle it.";
 
 export const GUIDANCE_BLOCK =
   "Your final answer is delivered to your parent. Include the result and the evidence in that " +
@@ -120,6 +119,7 @@ export function buildEnv({
   }
   // Apply Orbit's variables last: a hand-written secret may deliberately use
   // a reserved name, but deleting it must never widen the child's mode/tier.
+  delete env.ORBIT_SUBAGENT_APPROVAL;
   Object.assign(env, {
     ORBIT_SUBAGENT_STATUS_TOKEN: "",
     PI_SKIP_VERSION_CHECK: "1",

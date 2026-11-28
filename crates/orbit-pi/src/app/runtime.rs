@@ -79,18 +79,6 @@ impl OrbitApp {
             );
             return;
         }
-        // A rejected follow-up/steer never entered pi's queue: drop the
-        // optimistic chip and hand the text back so nothing is lost.
-        if matches!(command, "follow_up" | "steer") {
-            if let Some(text) = self.pending_follow_up.take() {
-                if let Some(pos) = self.queue.follow_up.iter().position(|t| *t == text) {
-                    self.queue.follow_up.remove(pos);
-                }
-                if self.input.read(cx).text().trim().is_empty() {
-                    self.input.update(cx, |input, cx| input.set_text(text, cx));
-                }
-            }
-        }
         if command == "clone" {
             self.account_clone_pending = false;
             // A failed clone stayed on its source file; reclaim that binding.
@@ -147,12 +135,24 @@ impl OrbitApp {
                 return None;
             }
         }
+        if self.remote.is_none() && self.access_pending.is_some()
+            && matches!(&body, CommandBody::Prompt { .. } | CommandBody::FollowUp { .. } | CommandBody::Steer { .. })
+        {
+            self.toast_warning(tr!("access.mode_set_unavailable", mode = self.access_mode.label()));
+            return None;
+        }
+        let changes_session = matches!(&body, CommandBody::NewSession | CommandBody::SwitchSession { .. } | CommandBody::CloneSession);
         let Some(client) = self.client.as_ref() else {
             self.toast_warning(tr!("runtime.pi_not_running"));
             return None;
         };
         match client.send(body) {
-            Ok((id, _)) => Some(id),
+            Ok((id, _)) => {
+                if changes_session {
+                    self.access_transition = Some(id.clone());
+                }
+                Some(id)
+            }
             Err(err) => {
                 // Tagged with `label`: a later success on the same command
                 // clears this banner, so a transient write failure cannot
@@ -202,6 +202,8 @@ impl OrbitApp {
             error: None,
         };
         self.client = Some(client);
+        self.stop_reattach = None;
+        self.access_transition = None;
         // A new process starts a new session stream: entry ids from the old
         // process mean nothing here, and its unanswered stats request is gone.
         self.context_stats_in_flight = None;
@@ -231,6 +233,7 @@ impl OrbitApp {
             self.error_source = None;
         }
         self.client = None;
+        self.stop_reattach = None;
         // The departing process owed us a stats reply that will never come.
         self.context_stats_in_flight = None;
         self.context_stats_pending = false;
@@ -241,7 +244,6 @@ impl OrbitApp {
             self.sessions_refresh_pending = true;
         }
         self.runtime = RuntimeStatus::default();
-        self.abort_requested = false;
         // The stop this clock belonged to has no process left to answer it.
         self.abort_sent_at = None;
         // A prompt the departing process never answered cannot be recognised
@@ -261,10 +263,15 @@ impl OrbitApp {
         self.dialog_focus_pending = false;
         self.approval = None;
         self.approval_focus_pending = false;
+        self.ask = None;
+        self.ask_tool_id = None;
+        self.ask_questions.clear();
+        self.ask_replay = None;
+        self.ask_focus_pending = false;
         // Queued messages were queued for a run that no longer exists, and the
         // retry counter was counting that run's attempts.
-        self.reset_queue();
-        self.pending_follow_up = None;
+        self.queue.interrupted();
+        self.queue_edit = None;
         self.retrying = false;
         self.retry_detail = None;
         // A held agent error belonged to the departing run's attempt.
@@ -627,7 +634,7 @@ impl OrbitApp {
 
     /// Spawn the pi process (Start button). No-op while one is running.
     pub(super) fn runtime_start(&mut self, cx: &mut Context<Self>) {
-        if self.client.is_some() {
+        if self.client.is_some() || self.stop_recovery.is_some() {
             return;
         }
         let cwd = self
@@ -660,25 +667,65 @@ impl OrbitApp {
         if self.rewind_transition_pending(cx) {
             return;
         }
-        if self.client.is_none() {
+        if let Some(restart) = &mut self.stop_recovery {
+            *restart = false;
+        }
+        if self.client.is_some() {
+            self.reap_active_client(false, cx);
+        }
+    }
+
+    pub(super) fn reap_active_client(&mut self, restart: bool, cx: &mut Context<Self>) {
+        if self.stop_recovery.is_some() {
             return;
         }
-        self.drop_client();
+        let Some(client) = self.client.take() else {
+            return;
+        };
+        self.queue.interrupted();
+        self.recover_queue_drafts(cx);
+        self.pending_regenerate = None;
         self.busy = false;
-        // The prompt this process was running has no answer coming: close the
-        // transcript's live row too, or it would spin on a dead pi.
-        self.transcript.abandon_reply();
-        self.toast_info(tr!("runtime.pi_process_stopped"));
+        self.transcript.apply_event(&Event::ProcessExited);
+        self.finish_turn(cx);
+        self.drop_client();
+        let path = self.current_session_path.clone();
+        self.stop_recovery = Some(restart && path.is_some());
+        let reap = cx.background_spawn(async move { drop(client) });
+        cx.spawn(async move |this, cx| {
+            reap.await;
+            let _ = this.update(cx, |app, cx| {
+                let reattach = app.stop_recovery.take() == Some(true)
+                    && app.client.is_none()
+                    && app.current_session_path == path;
+                if reattach {
+                    if app.respawn_into_session(cx) {
+                        app.toast_warning(tr!("runtime.pi_unresponsive_restart"));
+                    }
+                } else if app.client.is_none() && app.current_session_path == path {
+                    app.toast_info(tr!("runtime.pi_process_stopped"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
         cx.notify();
     }
 
     /// Stop then start the pi process (Restart button, and the automatic
     /// respawn after an exit).
     pub(super) fn runtime_restart(&mut self, cx: &mut Context<Self>) {
-        if self.rewind_transition_pending(cx) {
+        if self.stop_recovery.is_some() || self.rewind_transition_pending(cx) {
             return;
         }
+        let was_running = self.is_running();
         self.drop_client();
+        self.recover_queue_drafts(cx);
+        if was_running {
+            self.busy = false;
+            self.transcript.apply_event(&Event::ProcessExited);
+            self.finish_turn(cx);
+        }
         self.runtime_start(cx);
         self.reattach_current_session();
     }
@@ -741,12 +788,17 @@ impl OrbitApp {
             Ok(client) => {
                 self.adopt_client(client);
                 self.mcp_stamp = self.mcp.fingerprint_for(Some(&workspace));
-                self.send(
+                let request = self.send_tracked(
                     CommandBody::SwitchSession {
                         session_path: session_path.to_string_lossy().into_owned(),
                     },
                     "switch_session",
                 );
+                self.stop_reattach = request.map(|id| (id, Instant::now()));
+                if self.stop_reattach.is_none() {
+                    self.reap_active_client(false, cx);
+                    return false;
+                }
                 cx.notify();
                 true
             }
@@ -893,6 +945,7 @@ impl OrbitApp {
             .record_session(&path, &parked.accounts)
         {
             self.set_error_from("account_profiles", error.to_string());
+            self.stash_interrupted_queue(Some(path), parked.queue);
             return;
         }
         parked.parked_at = Instant::now();
@@ -900,7 +953,7 @@ impl OrbitApp {
             let victim = self
                 .lives
                 .iter()
-                .filter(|(_, p)| !p.busy)
+                .filter(|(_, p)| !p.busy && !p.queue.has_pending_work())
                 .min_by_key(|(_, p)| p.parked_at)
                 .map(|(k, _)| k.clone());
             if let Some(victim) = victim {
@@ -919,7 +972,8 @@ impl OrbitApp {
         }
         let now = Instant::now();
         let alive = |parked: &ParkedSession| {
-            parked.busy || now.duration_since(parked.parked_at) < PARKED_IDLE_TTL
+            parked.busy || parked.queue.has_pending_work()
+                || now.duration_since(parked.parked_at) < PARKED_IDLE_TTL
         };
         self.lives.retain(|_, parked| alive(parked));
         self.pending_parks.retain(alive);

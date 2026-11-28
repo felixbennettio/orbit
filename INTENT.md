@@ -592,9 +592,18 @@ legacy app today:
 
 ### Implementation status (living)
 
-Explicit Markdown text links to existing absolute local files open in the OS
-file handler on click. The transcript checks the full path before interpreting
-an editor-style `:line` suffix. URL links use the existing URL handler.
+Plan and Ask assess each simple command in a static Bash chain or pipeline.
+They allow `cd` with a literal path and file input redirection, and block
+runtime expansion, output redirection, and unsupported shell syntax.
+
+Markdown file links capture the originating session’s working directory and
+remote status at render time. The shared worker resolves absolute, relative,
+home-relative, and percent-encoded file URLs for Open File, Reveal, and Copy
+Path. Literal paths take precedence over editor-style locations. Directories
+open in the file manager, files use the workspace’s preferred editor or the
+system default, and a missing target raises a toast. Web links still open in
+the browser. Remote sessions use the existing unavailable toast without
+probing the local filesystem.
 
 The prompt composer marks misspelled words with the wavy underline a native text
 view draws, once typing pauses. Orbit paints its own text, so AppKit never
@@ -1168,13 +1177,16 @@ of preview contents and on-device visual verification remain unverified.
 Session rows show execution status independently of read/unread state. The same
 `SessionExecution` reducer consumes the foreground and parked sessions' real pi
 events: Running, Waiting for approval/input, Retrying, Compacting, Completed,
-Failed, Stopped, Disconnected, or Idle when no outcome is known. Only
-`agent_settled` completes a run; `agent_end` may still lead to retries or queued
-work. **A stop the user asked for is the one local exception**: `abort` is only a
-request, and a pi whose event loop is stuck never reads it, so an unanswered stop
-is given a grace period and then escalated in Orbit — the turn is closed and the
-process replaced, instead of Stop being a dead button. The request stays a
-request (pi's own settle still wins the race); it just cannot hang forever.
+Failed, Stopped, Disconnected, or Idle when no outcome is known. Each active or
+parked Pi client probes `get_state` independently. Probes pause after wake, and
+fresh responses distinguish a responsive stall or finalization from an
+unresponsive process. `agent_end` may still lead to retries or queued work.
+Orbit can recover a missed `agent_settled` only when terminal events precede a
+fresh response for the same session, the Pi 1.6.1 RPC patch confirms completed
+finalization, and no tool, approval, queued prompt, compaction, or retry remains.
+An unanswered Stop gets a grace period, then Orbit closes the turn and reaps the
+old process off the UI thread. It can reattach to a saved session after reaping,
+with drafts retained and prompt submission held until Pi confirms the switch.
 The RPC parser preserves the settle's `aborted` bit, including stops before
 an assistant message exists. Outcomes survive reading, switching, and warm-process
 reaping for this app launch (`session_outcomes`); historical and externally written

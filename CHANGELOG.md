@@ -7,11 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Stuck sessions.** The run status distinguishes a responsive stall, confirmed finalization, and an unresponsive Pi. Orbit can recover a missed settle with the Pi 1.6.1 RPC patch. An unanswered Stop reaps the old process off the UI thread and reconnects to the same saved session when available, preserving drafts.
+
 - **Auto Review.** Settings → Permissions offers an opt-in switch and a separate review model for default approval requests in local main sessions. Explicit rules take precedence, and a non-approval or model failure returns to manual confirmation.
 
-- **Open local files from chat.** Clicking a Markdown link to an absolute local
-  file path opens the file in the default app. A trailing line number is
-  ignored when opening the file if it is not part of the filename.
+- **Read-only Bash chains in Plan and Ask.** Static commands such as `cd repo && git status` and `rg TODO src | head` pass when every stage is read-only. Runtime expansion and write redirections remain blocked.
+
+- **Open local files from chat.** Markdown file links resolve against the
+  session’s actual working folder, including worktrees. Home-relative and absolute
+  paths, encoded file URLs, and editor locations are supported. The context menu
+  can open, reveal, or copy the path. Remote sessions show the existing
+  unavailable message for local file actions.
 
 - **Swap-hover buttons render under Reduce Motion.** Tinted, Danger, Destructive and Glass
 buttons carry their one-frame hover swap from `variant_treatment`; under Reduce Motion the

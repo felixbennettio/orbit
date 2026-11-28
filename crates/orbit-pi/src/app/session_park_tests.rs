@@ -232,7 +232,7 @@ fn missing_parked_session_stays_parked_and_shows_unavailable(cx: &mut gpui::Test
             mcp_stamp: stamp,
             turns: crate::turn_review::TurnClock::default(),
             widgets: Vec::new(),
-            queue: PendingQueue::default(),
+            queue: QueueState::default(),
             parked_at: Instant::now(),
             execution: SessionExecution::default(),
             interaction: ParkedInteraction::default(),
@@ -294,7 +294,7 @@ fn shortcut_switch_to_a_warm_session_keeps_the_running_process(cx: &mut gpui::Te
                     mcp_stamp: stamp,
                     turns: crate::turn_review::TurnClock::default(),
                     widgets: Vec::new(),
-                    queue: PendingQueue::default(),
+                    queue: QueueState::default(),
                     parked_at: Instant::now(),
                     execution: SessionExecution::default(),
                     interaction: ParkedInteraction::default(),
@@ -381,7 +381,7 @@ exec cat >/dev/null
                     mcp_stamp: stamp,
                     turns: crate::turn_review::TurnClock::default(),
                     widgets: Vec::new(),
-                    queue: PendingQueue::default(),
+                    queue: QueueState::default(),
                     parked_at: Instant::now(),
                     execution: SessionExecution::default(),
                     interaction: ParkedInteraction::default(),
@@ -537,7 +537,7 @@ fn cross_workspace_switch_back_resumes_the_running_session(cx: &mut gpui::TestAp
                     mcp_stamp: stamp_b,
                     turns: crate::turn_review::TurnClock::default(),
                     widgets: Vec::new(),
-                    queue: PendingQueue::default(),
+                    queue: QueueState::default(),
                     parked_at: Instant::now(),
                     execution: SessionExecution::default(),
                     interaction: ParkedInteraction::default(),
@@ -602,7 +602,10 @@ fn queued_messages_survive_a_switch_away_and_back(cx: &mut gpui::TestAppContext)
             app.adopt_client(client);
             app.current_session_path = Some(running_path.clone());
             app.busy = true;
-            app.queue.follow_up.push("summarize when done".into());
+            app.queue = QueueState::seed(orbit_rpc::PendingQueue {
+                steering: vec![],
+                follow_up: vec!["summarize when done".into()],
+            });
 
             let parked_target = spawn_fake(app, &target);
             let stamp = app.mcp.fingerprint_for(Some(&target_session.cwd));
@@ -618,7 +621,7 @@ fn queued_messages_survive_a_switch_away_and_back(cx: &mut gpui::TestAppContext)
                     mcp_stamp: stamp,
                     turns: crate::turn_review::TurnClock::default(),
                     widgets: Vec::new(),
-                    queue: PendingQueue::default(),
+                    queue: QueueState::default(),
                     parked_at: Instant::now(),
                     execution: SessionExecution::default(),
                     interaction: ParkedInteraction::default(),
@@ -634,8 +637,8 @@ fn queued_messages_survive_a_switch_away_and_back(cx: &mut gpui::TestAppContext)
 
             app.switch_to_session(running_session.clone(), true, cx);
             assert_eq!(
-                app.queue.follow_up,
-                vec!["summarize when done".to_string()],
+                app.queue.texts(QueueLane::FollowUp),
+                ["summarize when done"],
                 "the queued message returns with the session"
             );
         });
@@ -682,7 +685,10 @@ exec cat >/dev/null
             app.adopt_client(client);
             app.current_session_path = Some(running_path.clone());
             app.busy = true;
-            app.queue.follow_up.push("delivered while away".into());
+            app.queue = QueueState::seed(orbit_rpc::PendingQueue {
+                steering: vec![],
+                follow_up: vec!["delivered while away".into()],
+            });
 
             let parked_target = spawn_fake(app, &target);
             let stamp = app.mcp.fingerprint_for(Some(&target_session.cwd));
@@ -698,7 +704,7 @@ exec cat >/dev/null
                     mcp_stamp: stamp,
                     turns: crate::turn_review::TurnClock::default(),
                     widgets: Vec::new(),
-                    queue: PendingQueue::default(),
+                    queue: QueueState::default(),
                     parked_at: Instant::now(),
                     execution: SessionExecution::default(),
                     interaction: ParkedInteraction::default(),

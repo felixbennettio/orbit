@@ -4,9 +4,8 @@
 //! intercepts every `tool_call` and confirms the ones the active mode does not
 //! auto-approve. The mode is the single source of truth on both sides:
 //!
-//! - the app reads/writes it here, persisting to `~/.orbit-pi/access.json`
-//! - the extension reads the same file fresh on every tool call, so changing
-//!   the mode re-arms live sessions without a restart
+//! - the app persists one mode file per pi session id under `~/.orbit-pi/access-sessions/`
+//! - the extension reads that file fresh on every tool call, including in workers
 //!
 //! Modes mirror the workbench convention (Supervised / Auto-accept edits /
 //! Full access). `Supervised` is the default, and it is also what every
@@ -83,11 +82,10 @@ impl AccessMode {
         }
     }
 
-    /// Load the persisted mode, falling back to the default when the file is
-    /// missing, unreadable, or malformed. The default is the strictest mode, so
-    /// every one of those states prompts rather than allows.
-    pub fn load() -> Self {
-        Self::load_at(&store_path())
+    /// Load this session's mode. Legacy global modes are intentionally not
+    /// inherited by fresh sessions.
+    pub fn load_for(session_id: &str) -> Self {
+        store_path(session_id).map_or_else(Self::default, |path| Self::load_at(&path))
     }
 
     fn load_at(path: &std::path::Path) -> Self {
@@ -104,15 +102,11 @@ impl AccessMode {
             .unwrap_or_default()
     }
 
-    /// Persist the mode to `~/.orbit-pi/access.json`. This is also the file
-    /// the guard extension reads, so a write re-arms live sessions.
-    ///
-    /// The write is atomic (temp + rename) and owner-only, so a crash cannot
-    /// leave a half-written file behind — which the guard would have to treat
-    /// as malformed — and the error is returned rather than swallowed: a mode
-    /// the app could not persist is a mode the guard will not enforce.
-    pub fn persist(self) -> Result<(), String> {
-        Self::persist_at(&store_path(), self)
+    /// Persist only this session's mode. The guard reads the file on every
+    /// call, so this also re-arms its live workers.
+    pub fn persist_for(self, session_id: &str) -> Result<(), String> {
+        let path = store_path(session_id).ok_or_else(|| tr!("access.mode_set_unavailable", mode = self.label()))?;
+        Self::persist_at(&path, self)
     }
 
     fn persist_at(path: &std::path::Path, mode: Self) -> Result<(), String> {
@@ -124,7 +118,7 @@ impl AccessMode {
                 error = err
             )
         })?;
-        let temporary = parent.join(format!(".access.json.{}.tmp", std::process::id()));
+        let temporary = path.with_extension(format!("json.{}.tmp", std::process::id()));
         let write = || -> Result<(), String> {
             let mut file = std::fs::OpenOptions::new()
                 .write(true)
@@ -174,20 +168,18 @@ impl AccessMode {
     }
 }
 
-/// `~/.orbit-pi/access-allow.json` — the guard extension's "Always allow this
-/// tool" grants, keyed by mode. Orbit only ever reads it to report what is
-/// remembered and to clear it; the extension does the writing.
-pub(crate) fn allowlist_path() -> PathBuf {
-    crate::platform::home_dir()
-        .join(".orbit-pi")
-        .join("access-allow.json")
+/// The guard stores remembered grants for one session, grouped by mode.
+fn allowlist_path(session_id: &str) -> Option<PathBuf> {
+    store_path(session_id).map(|path| path.with_extension("allow.json"))
 }
 
 /// Tool names the user has chosen "Always allow" for, across every mode, in a
 /// stable order. Anything unreadable or malformed reads as "nothing granted" —
 /// the safe direction, since a missing grant only means the prompt returns.
-pub(crate) fn remembered_approvals() -> Vec<String> {
-    remembered_approvals_at(&allowlist_path())
+pub(crate) fn remembered_approvals(session_id: Option<&str>) -> Vec<String> {
+    session_id
+        .and_then(allowlist_path)
+        .map_or_else(Vec::new, |path| remembered_approvals_at(&path))
 }
 
 fn remembered_approvals_at(path: &std::path::Path) -> Vec<String> {
@@ -214,8 +206,10 @@ fn remembered_approvals_at(path: &std::path::Path) -> Vec<String> {
 
 /// Forget every "Always allow" grant. Returns how many tool names were dropped
 /// so the caller can report it; a missing file is not an error.
-pub(crate) fn clear_remembered_approvals() -> Result<usize, String> {
-    clear_remembered_approvals_at(&allowlist_path())
+pub(crate) fn clear_remembered_approvals(session_id: Option<&str>) -> Result<usize, String> {
+    session_id
+        .and_then(allowlist_path)
+        .map_or(Ok(0), |path| clear_remembered_approvals_at(&path))
 }
 
 fn clear_remembered_approvals_at(path: &std::path::Path) -> Result<usize, String> {
@@ -231,11 +225,20 @@ fn clear_remembered_approvals_at(path: &std::path::Path) -> Result<usize, String
     }
 }
 
-/// `~/.orbit-pi/access.json` — the app and the guard extension share it.
-fn store_path() -> PathBuf {
-    crate::platform::home_dir()
-        .join(".orbit-pi")
-        .join("access.json")
+/// Validate ids before using a protocol value as a filename. Keep this in
+/// sync with `readMode` in the guard and `readAccessMode` in subagents.
+fn store_path(session_id: &str) -> Option<PathBuf> {
+    if session_id.is_empty()
+        || session_id.len() > 128
+        || !session_id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        return None;
+    }
+    Some(
+        crate::platform::home_dir()
+            .join(".orbit-pi/access-sessions")
+            .join(format!("{session_id}.json")),
+    )
 }
 
 #[cfg(test)]

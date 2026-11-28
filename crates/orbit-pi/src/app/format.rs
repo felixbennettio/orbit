@@ -19,10 +19,10 @@ pub(crate) fn humanize_command(command: &str) -> String {
 /// A queued message's position in the whole strip, steering rows first — the
 /// one number element ids key on, so a row keeps its identity when the lanes
 /// are rendered in one pass.
-pub(crate) fn queue_row_slot(queue: &PendingQueue, target: QueuedMessage) -> u64 {
+pub(crate) fn queue_row_slot(steering_count: usize, target: QueuedMessage) -> u64 {
     match target.lane {
         QueueLane::Steer => target.index as u64,
-        QueueLane::FollowUp => (queue.steering.len() + target.index) as u64,
+        QueueLane::FollowUp => (steering_count + target.index) as u64,
     }
 }
 

@@ -1,4 +1,6 @@
 use super::*;
+use crate::markdown_links::{self, FileLinkAction, ResolveError};
+use crate::transcript_view::FileLinkHandler;
 use crate::theme::tokens::{context_menu, picker, popover, ButtonSize, IconSize, BASE_REM_PX};
 use crate::ui::field::search_field;
 use crate::ui::popover::{dropdown_below, DropdownAlign};
@@ -18,6 +20,92 @@ const APP_ICON: IconSize = IconSize::Custom(18. / BASE_REM_PX);
 const OPEN_IN_SPLIT: &str = "open-in-split";
 
 impl OrbitApp {
+    /// Capture the origin when building the transcript. Neither a worktree
+    /// switch nor a remote/local switch can rebase a pending click.
+    pub(super) fn session_file_link_handler(&self, cx: &Context<Self>) -> FileLinkHandler {
+        self.file_link_handler(self.current_workspace.clone(), cx)
+    }
+
+    pub(super) fn file_link_handler(
+        &self,
+        cwd: Option<PathBuf>,
+        cx: &Context<Self>,
+    ) -> FileLinkHandler {
+        let app = cx.entity().downgrade();
+        let workspace = self.current_workspace.clone();
+        let host = self.remote_host_name().map(str::to_owned);
+        Rc::new(move |target, action, cx| {
+            let _ = app.update(cx, |this, cx| {
+                if let Some(host) = &host {
+                    this.toast_remote_surface_unavailable(host);
+                    cx.notify();
+                    return;
+                }
+                this.run_file_link(target, action, cwd.clone(), workspace.as_deref(), cx);
+            });
+        })
+    }
+
+    /// Standalone Markdown previews retain their absolute-file support and
+    /// can supply their own document directory as a relative base.
+    pub(crate) fn open_document_file_link(
+        &mut self,
+        target: String,
+        action: FileLinkAction,
+        directory: Option<PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.block_local_surface_for_remote() {
+            cx.notify();
+            return;
+        }
+        let workspace = self.current_workspace.clone();
+        self.run_file_link(target, action, directory, workspace.as_deref(), cx);
+    }
+
+    fn run_file_link(
+        &self,
+        target: String,
+        action: FileLinkAction,
+        cwd: Option<PathBuf>,
+        workspace: Option<&Path>,
+        cx: &mut Context<Self>,
+    ) {
+        let editor = self
+            .open_in_prefs
+            .preferred_editor(workspace, &self.open_in_apps)
+            .cloned();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let link = markdown_links::resolve(&target, cwd.as_deref(), platform::home_dir_opt().as_deref())?;
+                    let result = match action {
+                        FileLinkAction::Open => platform::open_resolved_file_link(&link, editor.as_ref()),
+                        FileLinkAction::Reveal => platform::try_reveal_in_file_manager(&link.path),
+                        FileLinkAction::CopyPath => return Ok(Some(link.path)),
+                    };
+                    result.map_err(|error| ResolveError::Io { path: link.path, error })?;
+                    Ok(None)
+                })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match result {
+                    Ok(Some(path)) => cx.write_to_clipboard(ClipboardItem::new_string(path.to_string_lossy().into_owned())),
+                    Ok(None) => {}
+                    Err(ResolveError::Invalid) => this.toast_error(tr!("transcript.file_link_invalid")),
+                    Err(ResolveError::Io { path, error }) if error.kind() == std::io::ErrorKind::NotFound => {
+                        this.toast_error(tr!("transcript.file_link_missing", path = path.display()));
+                    }
+                    Err(ResolveError::Io { path, error }) => {
+                        this.toast_error(tr!("transcript.file_link_failed", path = path.display(), error = error));
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
     /// Resolve installed folder-capable apps once, off-thread.
     pub(crate) fn detect_open_in_apps(&self, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {

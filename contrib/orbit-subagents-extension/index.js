@@ -419,21 +419,31 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
     });
   }
 
-  const accessMode = readAccessMode(path.join(deps.home ?? os.homedir(), ".orbit-pi", "access.json"));
+  const orbitDir = path.join(deps.home ?? os.homedir(), ".orbit-pi");
+  const accessMode = readAccessMode(sessionId, orbitDir);
+  const extensions = parseBundledExtensions(deps.env?.ORBIT_BUNDLED_EXTENSIONS);
+  const workflowIndex = extensions.findIndex((file) => path.basename(path.dirname(file)) === "workflow-extension");
+  // Pi runs tool-call hooks in extension order. Let the workflow block
+  // restricted calls before they can open a review or approval.
+  if (workflowIndex > 0) extensions.unshift(...extensions.splice(workflowIndex, 1));
+  const canRelay = !deps.env?.ORBIT_REMOTE_SESSION && ctx?.hasUI && extensions.some((file) =>
+    path.basename(file) === "index.js" && path.basename(path.dirname(file)) === "guard-extension") &&
+    typeof pi?.events?.emit === "function";
   const workflowMode = resolveWorkflowMode({
     sessionId,
     store: readWorkflowStore(path.join(deps.home ?? os.homedir(), ".orbit-pi", "workflow.json")),
     env: deps.env,
     entries: branchEntries(ctx),
   });
-  const allowed = allowedCeiling(accessMode, workflowMode);
-  // Settings → Permissions can pre-authorize a family for one agent, which is
-  // what lets a `worker` run under Supervised instead of being refused here.
-  // Only an unconditional allow rule counts: a pattern authorizes the commands
-  // it matches, not the tier, and this check must not promise a run it cannot
-  // finish.
+  // In the absence of a relay, only previously authorized tool families
+  // may raise the launch ceiling. Pattern rules still apply per call.
   const rules = readRules(path.join(deps.home ?? os.homedir(), ".orbit-pi", "access-rules.json"));
 
+  const agentMode = (agent) => {
+    if (workflowMode !== "build") return workflowMode;
+    const pinned = agentEntry(config, agent.name).mode;
+    return pinned === "plan" || pinned === "ask" ? pinned : workflowMode;
+  };
   const byName = new Map(agents.map((agent) => [agent.name, agent]));
   const resolved = [];
   for (const task of request.tasks) {
@@ -455,13 +465,14 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
         { mode: request.mode, cwd, now: now(), workflowMode },
       );
     }
+    const childMode = agentMode(agent);
     const effective = effectiveCeiling({
       agentName: agent.name,
-      allowed,
-      workflowMode,
+      allowed: allowedCeiling(accessMode, childMode),
+      workflowMode: childMode,
       rules,
     });
-    if (!ceilingAllowed(agent.ceiling, effective)) {
+    if (!(canRelay && childMode === "build") && !ceilingAllowed(agent.ceiling, effective)) {
       return refusal(
         agent.name,
         task.task,
@@ -493,14 +504,6 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
   }
   counts.set(sessionId, already + resolved.length);
 
-  const extensions = parseBundledExtensions(deps.env?.ORBIT_BUNDLED_EXTENSIONS);
-  const agentMode = (agent) => {
-    const pinned = agentEntry(config, agent.name).mode;
-    if (pinned === "inherit") return workflowMode;
-    if (pinned === "plan" || pinned === "ask") return pinned;
-    return "build";
-  };
-
   const children = [];
   const progress = trailingProgress((force) => emitProgress(onUpdate, request.mode, children, force));
   // One id per delegation names its children's live logs; last week's logs
@@ -528,6 +531,14 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
       parentThinking: typeof ctx?.thinkingLevel === "string" ? ctx.thinkingLevel : null,
       parentCwd: ctx?.cwd,
       onProgress: progress.push,
+      approval: canRelay ? (request, signal, resolve, accept) => {
+        const sameWorkspace = sameCanonicalWorkspace(ctx?.cwd, state.cwd);
+        if (request.phase === "review" && !sameWorkspace) return;
+        pi.events.emit("orbit:child-approval", {
+          request, ctx, signal, resolve, accept, agent: agent.name,
+          cwd: sameWorkspace ? null : state.cwd,
+        });
+      } : null,
       runId,
     });
   };
@@ -752,6 +763,50 @@ function removePromptDir(dir) {
   }
 }
 
+// One in-flight request per private child directory. A child's removal of
+// the request, parent abort, timeout, or process exit cancels its prompt.
+export function observeApprovals(directory, dispatch, interval = 50) {
+  const pending = path.join(directory, "approval-request.json");
+  const reply = path.join(directory, "approval-reply.json");
+  const temporary = path.join(directory, "approval-reply.tmp");
+  let active = null;
+  const poll = () => {
+    let request;
+    try {
+      const file = fs.lstatSync(pending, { throwIfNoEntry: false });
+      if (file?.isFile() && file.size <= 128 * 1024) request = JSON.parse(fs.readFileSync(pending, "utf8"));
+    } catch { /* No complete request. */ }
+    if (active && active.id !== request?.id) {
+      active.controller.abort();
+      active = null;
+    }
+    if (active || typeof request?.id !== "string") return;
+    const current = { id: request.id, controller: new AbortController() };
+    active = current;
+    const resolve = (value) => {
+      if (active !== current || current.controller.signal.aborted) return;
+      try {
+        fs.writeFileSync(temporary, JSON.stringify({ id: current.id, value }), { mode: 0o600 });
+        fs.renameSync(temporary, reply);
+      } catch { /* Directory was removed or the reply cannot be delivered. */ }
+    };
+    let accepted = false;
+    try {
+      dispatch(request, current.controller.signal, resolve, () => { accepted = true; });
+    } catch {
+      resolve(null);
+    }
+    if (!accepted) resolve(null);
+  };
+  const timer = setInterval(poll, interval);
+  timer.unref?.();
+  return () => {
+    clearInterval(timer);
+    active?.controller.abort();
+    active = null;
+  };
+}
+
 /**
  * Spawn and observe one child. Resolves with the settled state; never rejects
  * for a child-side failure (only an internal fault throws).
@@ -767,6 +822,7 @@ export async function runChild(state, {
   parentThinking,
   parentCwd,
   onProgress,
+  approval = null,
   runId = null,
 }) {
   const now = deps.now;
@@ -809,6 +865,9 @@ export async function runChild(state, {
     workflowMode: state.workflowMode,
   });
 
+  const stopApprovals = approval ? observeApprovals(promptDir, approval) : () => {};
+  if (approval) env.ORBIT_SUBAGENT_APPROVAL = promptDir;
+
   let child;
   try {
     child = deps.spawn(deps.piBinary, argv, {
@@ -823,6 +882,7 @@ export async function runChild(state, {
     state.phase = "spawning";
     state.error = truncate(`could not start pi: ${error?.message ?? error}`, 500);
     state.endedAt = now();
+    stopApprovals();
     removePromptDir(promptDir);
     return state;
   }
@@ -859,6 +919,7 @@ export async function runChild(state, {
   const timer = timeoutMinutes > 0
     ? setTimeout(() => {
         timedOut = true;
+        stopApprovals();
         killTree(child, "SIGTERM", deps);
         setTimeout(() => killTree(child, "SIGKILL", deps), 3000).unref?.();
       }, timeoutMinutes * 60_000)
@@ -870,6 +931,7 @@ export async function runChild(state, {
     if (!signal) return;
     onAbort = () => {
       state.aborted = true;
+      stopApprovals();
       killTree(child, "SIGTERM", deps);
       setTimeout(() => killTree(child, "SIGKILL", deps), 3000).unref?.();
       resolve();
@@ -891,6 +953,7 @@ export async function runChild(state, {
     abortPromise.then(() => setTimeout(() => finish(1), 3500).unref?.());
   });
 
+  stopApprovals();
   consumeAll(decoder.end());
   log?.close();
   if (timer) clearTimeout(timer);

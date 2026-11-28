@@ -127,11 +127,88 @@ test("plan and ask gate bash by the allowlist", () => {
   assert.equal(blockReason("ask", "bash", { command: "git diff HEAD" }), undefined);
   assert.match(blockReason("plan", "bash", { command: "rm -rf build" }), /blocked/);
   assert.match(blockReason("ask", "bash", { command: "git commit -m x" }), /blocked/);
-  // Compound/redirect/substitution are rejected outright.
+  // A single unsafe segment still blocks the whole command.
   for (const command of ["cat a; rm b", "cat a && rm b", "cat a | sh", "echo x > f", "echo $(rm x)", "echo `rm x`", "ls\nrm x"]) {
     assert.equal(isSafeCommand(command), false, `${command} must be rejected`);
   }
   assert.equal(isSafeCommand(""), false);
+});
+
+test("Plan and Ask assess every stage of static Bash lists", () => {
+  const reads = [
+    `cd -- 'repo; & docs' && git status --short && rg -n 'rm|git commit|a>b' src`,
+    `cd repo\\ with\\ spaces; git status --short || rg TODO README.md`,
+    `\ncd ./subdir &&\n# Review this directory\ngit status\nrg -n TODO |\n head -n 5;\n`,
+    `"rg" -n '$(literal) $HOME \`literal\` (test)' src | wc -l`,
+    String.raw`rg a\|b a\>b \$literal "\$literal; (x)"`,
+    `rg -n 'a;b' < 'read > me.txt' | sort -u`,
+    `<README.md rg -n Orbit | head -n 3`,
+    `cat 0<README.md | wc -l`,
+    `git sta\\\ntus && rg TODO src`,
+    `date -u '+%Y-%m-%d'; uniq -c -f 1 input`,
+  ];
+  for (const command of reads) {
+    for (const mode of ["plan", "ask"]) {
+      assert.equal(blockReason(mode, "bash", { command }), undefined, `${mode}: ${command}`);
+    }
+  }
+  assert.equal(blockReason("plan", "powershell", { command: "git status" }), undefined);
+  assert.match(blockReason("plan", "powershell", { command: "git status; rg TODO" }), /blocked/);
+});
+
+test("compound assessment fails closed on unsupported syntax and unsafe stages", () => {
+  const blocked = [
+    "cd repo && git status && git branch topic",
+    "git status || rg --pre=custom-mutation pattern .",
+    `git status | r"g" --p''re=custom-mutation pattern .`,
+    "git status | find . -delete",
+    "cat input | sort < data -o output",
+    "cat input | sort -T -- -o output",
+    "git status; git diff --out=changes.patch",
+    "git status; git status-extra",
+    "git status; cat-custom README.md",
+    "git status; date --set=today",
+    "git status; uniq input output",
+    "git status; uniq input -c",
+    "cd \"$HOME\" && git status",
+    "cd ~/repo && git status",
+    "cd -- && git status",
+    "cd - && git status",
+    "rg TODO src/*.rs",
+    "rg TODO {src,tests}",
+    "rg \"$(pwd)\" src",
+    "rg \"`pwd`\" src",
+    "rg $((1+1)) src",
+    "cat <(git status)",
+    "cat <<EOF\nread me\nEOF",
+    "cat <<< 'read me'",
+    "cat <&0",
+    "cat 2<input",
+    "cat < /dev/tcp/example.test/80",
+    "cat <> input",
+    "git status >output",
+    "git status >>output",
+    "git status &>output",
+    "git status 2>&1",
+    "git status & rg TODO",
+    "git status &&\n# No second command\n",
+    "git status | | rg TODO",
+    "git status ;; rg TODO",
+    "git status && ; rg TODO",
+    "git status; <input\n",
+    "git status | rg TODO <",
+    "git status; rg 'unclosed",
+    "git status; rg unfinished\\",
+    "git status\0; rg TODO",
+    "(git status)",
+    "# No command\n",
+  ];
+  for (const command of blocked) {
+    for (const mode of ["plan", "ask"]) {
+      assert.match(blockReason(mode, "bash", { command }), /blocked/, `${mode}: ${command}`);
+    }
+    assert.equal(blockReason("build", "bash", { command }), undefined, command);
+  }
 });
 
 test("Plan and Ask reject mutating utility options and subcommands", () => {

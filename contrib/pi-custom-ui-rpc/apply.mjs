@@ -27,6 +27,7 @@ import { execSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { withRunPhase } from "./run-phase.js";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const MARKER_BEGIN = "/*orbit-custom-ui-rpc:begin*/";
@@ -174,6 +175,7 @@ function main() {
     return;
   }
   const root = packageRoot(bin);
+  const { version } = JSON.parse(fs.readFileSync(path.join(root, "package.json"), "utf8"));
   const targets = findTargets(root);
   if (targets.length === 0) {
     console.error(
@@ -197,7 +199,7 @@ function main() {
         process.exitCode = 1;
         continue;
       }
-      fs.writeFileSync(target.path, updated);
+      fs.writeFileSync(target.path, withRunPhase(updated, version));
       console.log(`Updated ${target.path}`);
       patchedAny = true;
       continue;
@@ -216,7 +218,7 @@ function main() {
     if (!fs.existsSync(backup)) {
       fs.copyFileSync(target.path, backup);
     }
-    fs.writeFileSync(target.path, patch(target.text));
+    fs.writeFileSync(target.path, withRunPhase(patch(target.text), version));
     console.log(`Patched ${target.path}`);
     patchedAny = true;
   }

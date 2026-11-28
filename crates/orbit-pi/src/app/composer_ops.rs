@@ -1282,18 +1282,50 @@ impl OrbitApp {
     /// the guard extension could not be installed the mode has no effect, and
     /// the status line says so rather than implying it took.
     pub(super) fn set_access_mode(&mut self, mode: AccessMode, cx: &mut Context<Self>) {
+        if self.remote.is_some() {
+            return;
+        }
+        if let Some(id) = self.session_id.as_deref().filter(|_| self.access_transition.is_none()) {
+            if let Err(error) = mode.persist_for(id) {
+                self.toast_error(error);
+                cx.notify();
+                return;
+            }
+        } else {
+            self.access_pending = Some(mode);
+        }
         self.access_mode = mode;
         self.clear_follow_up_suggestions();
-        // A mode the guard cannot read is not the mode in force: report the
-        // write failure rather than a confident "Access mode: …".
-        match mode.persist() {
-            Err(error) => self.toast_error(error),
-            Ok(()) if self.extensions.guard().is_none() => {
-                self.toast_warning(tr!("access.mode_set_unavailable", mode = mode.label()));
-            }
-            Ok(()) => self.set_status(tr!("access.mode_set", mode = mode.label())),
+        if self.extensions.guard().is_none() {
+            self.toast_warning(tr!("access.mode_set_unavailable", mode = mode.label()));
+        } else {
+            self.set_status(tr!("access.mode_set", mode = mode.label()));
         }
         cx.notify();
+    }
+
+    pub(super) fn reset_session_access(&mut self) {
+        self.access_mode = AccessMode::default();
+        self.access_pending = None;
+    }
+
+    pub(super) fn resolve_session_access(&mut self, id: &str) {
+        self.access_mode = if self.remote.is_some() {
+            self.access_pending = None;
+            AccessMode::default()
+        } else {
+            let stored = AccessMode::load_for(id);
+            match self.access_pending.take() {
+                Some(mode) => match mode.persist_for(id) {
+                    Ok(()) => mode,
+                    Err(error) => {
+                        self.toast_error(error);
+                        stored
+                    }
+                },
+                None => stored,
+            }
+        };
     }
 
     // ── workflow mode (per session; the workflow extension's policy) ────

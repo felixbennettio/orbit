@@ -205,7 +205,7 @@ fn queue_bar_is_one_compact_grouped_surface(cx: &mut gpui::TestAppContext) {
 
     let width = px(600.);
     let draw = |queue: PendingQueue, cx: &mut gpui::VisualTestContext| {
-        app.update(cx, |app, _| app.queue = queue);
+        app.update(cx, |app, _| app.queue = QueueState::seed(queue);
         let _ = cx.draw(
             point(px(0.), px(0.)),
             gpui::size(width, px(400.)),
@@ -320,10 +320,10 @@ fn a_queued_skill_file_stays_clamped_inside_its_row(cx: &mut gpui::TestAppContex
     assert!(empty.is_none(), "the fixture starts with an empty queue");
 
     app.update(cx, |app, _| {
-        app.queue = PendingQueue {
+        app.queue = QueueState::seed(PendingQueue {
             steering: vec![],
             follow_up: vec![skill],
-        }
+        });
     });
     let _ = cx.draw(
         point(px(0.), px(0.)),
@@ -603,10 +603,10 @@ fn an_edited_row_holds_its_inline_field(cx: &mut gpui::TestAppContext) {
             let mut app = OrbitApp::new(cx);
             app.branch = None;
             app.status_at = None;
-            app.queue = PendingQueue {
+            app.queue = QueueState::seed(PendingQueue {
                 steering: vec![],
                 follow_up: vec!["tighten the hero copy".into()],
-            };
+            });
             app
         })
     });

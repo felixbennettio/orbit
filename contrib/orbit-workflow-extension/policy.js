@@ -148,96 +148,119 @@ export function policyTools() {
   return [...new Set([...DISABLED_TOOLS.plan, ...DISABLED_TOOLS.ask])];
 }
 
-// Destructive shell operations. A conservative backstop to the allowlist: if
-// any matches, the command is blocked even when it also looks safe.
-const DESTRUCTIVE_PATTERNS = [
-  /\brm\b/i,
-  /\brmdir\b/i,
-  /\bmv\b/i,
-  /\bcp\b/i,
-  /\bmkdir\b/i,
-  /\btouch\b/i,
-  /\bchmod\b/i,
-  /\bchown\b/i,
-  /\bln\b/i,
-  /\btee\b/i,
-  /\btruncate\b/i,
-  /\bdd\b/i,
-  /\bnpm\s+(install|uninstall|update|ci|link|publish)/i,
-  /\byarn\s+(add|remove|install|publish)/i,
-  /\bpnpm\s+(add|remove|install|publish)/i,
-  /\bpip\s+(install|uninstall)/i,
-  /\bbrew\s+(install|uninstall|upgrade)/i,
-  /\bgit\s+(add|commit|push|pull|merge|rebase|reset|checkout|stash|cherry-pick|revert|tag|init|clone)/i,
-  /\bgit\s+branch\s+-[dD]/i,
-  /\bsudo\b/i,
-  /\bsu\b/i,
-  /\bkill\b/i,
-  /\bpkill\b/i,
-  /\bkillall\b/i,
-  /\breboot\b/i,
-  /\bshutdown\b/i,
-  /\b(vim?|nano|emacs|code|subl)\b/i,
-];
+// Match complete argv words. A utility name or operator inside an argument
+// has no effect on the shell structure or on which utility policy applies.
+const READ_ONLY_UTILITIES = new Set([
+  "cat", "head", "tail", "grep", "rg", "find", "fd", "ls", "pwd",
+  "tree", "wc", "stat", "du", "df", "sort", "uniq", "diff", "which", "whereis",
+  "uname", "whoami", "id", "date", "uptime", "ps", "env", "printenv", "eza", "jq",
+]);
+const GIT_READ_SUBCOMMANDS = new Set([
+  "status", "log", "diff", "show", "blame", "rev-parse", "ls-files", "ls-tree",
+]);
+const NPM_READ_SUBCOMMANDS = new Set(["list", "ls", "view", "info", "search", "outdated", "audit"]);
+const YARN_READ_SUBCOMMANDS = new Set(["list", "info", "why", "audit"]);
 
-// Read-only commands allowed in plan/ask mode. Anchored at the start.
-const SAFE_PATTERNS = [
-  /^\s*cat\b/, /^\s*head\b/, /^\s*tail\b/,
-  /^\s*grep\b/, /^\s*rg\b/, /^\s*find\b/, /^\s*fd\b/, /^\s*ls\b/, /^\s*pwd\b/,
-  /^\s*tree\b/, /^\s*wc\b/, /^\s*stat\b/, /^\s*du\b/, /^\s*df\b/,
-  /^\s*sort\b/, /^\s*uniq\b/, /^\s*diff\b/, /^\s*which\b/, /^\s*whereis\b/,
-  /^\s*uname\b/, /^\s*whoami\b/, /^\s*id\b/, /^\s*date\b/, /^\s*uptime\b/,
-  /^\s*ps\b/, /^\s*env\b/, /^\s*printenv\b/, /^\s*eza\b/, /^\s*jq\b/,
-  /^\s*git\s+(status|log|diff|show|blame|rev-parse|ls-files|ls-tree|remote|config\s+--get)/i,
-  /^\s*git\s+branch(?!\s+-[dD])/i,
-  /^\s*npm\s+(list|ls|view|info|search|outdated|audit)/i,
-  /^\s*yarn\s+(list|info|why|audit)/i,
-  /^\s*node\s+--version/i,
-  /^\s*python\d?\s+--version/i,
-];
-
-/** Split one simple shell command into argv. Quoting is honored; bad input fails closed. */
-function shellWords(command) {
-  const words = [];
+/** Check each simple command in a static Bash list without executing it. */
+function assessShellList(command, allowCompound) {
+  let words = [];
   let word = "";
-  let quote = null;
-  let escaped = false;
   let started = false;
-  for (const char of command) {
-    if (escaped) {
-      word += char;
-      escaped = false;
-      started = true;
-      continue;
+  let quotedOrEscaped = false;
+  let quote = null;
+  let hasInputRedirect = false;
+  let needsInputPath = false;
+  let needsCommand = false;
+  let sawCommand = false;
+
+  function finishWord() {
+    if (!started) return true;
+    if (needsInputPath) {
+      // Bash treats these paths as network redirections.
+      if (!word || /^\/dev\/(tcp|udp)\//.test(word)) return false;
+      needsInputPath = false;
+    } else {
+      words.push(word);
     }
+    word = "";
+    started = false;
+    quotedOrEscaped = false;
+    return true;
+  }
+
+  for (let index = 0; index < command.length; index += 1) {
+    const char = command[index];
+    const next = command[index + 1];
     if (char === "\\" && quote !== "'") {
-      escaped = true;
-      started = true;
-      continue;
+      if (next === undefined) return false;
+      if (next === "\n") {
+        index += 1;
+        continue;
+      }
+      // Inside double quotes, a backslash only escapes these four bytes.
+      if (quote === null || '$`"\\'.includes(next)) {
+        word += next;
+        started = quotedOrEscaped = true;
+        index += 1;
+        continue;
+      }
     }
     if (quote !== null) {
       if (char === quote) quote = null;
+      else if (quote === '"' && (char === "$" || char === "`")) return false;
       else word += char;
-      started = true;
       continue;
     }
     if (char === "'" || char === '"') {
       quote = char;
-      started = true;
+      started = quotedOrEscaped = true;
       continue;
     }
-    if (/\s/.test(char)) {
-      if (started) words.push(word);
-      word = "";
-      started = false;
+    if (char === " " || char === "\t") {
+      if (!finishWord()) return false;
       continue;
     }
+    if (char === "#" && !started) {
+      const newline = command.indexOf("\n", index);
+      if (newline === -1) break;
+      index = newline - 1;
+      continue;
+    }
+    if (char === "<") {
+      if (!allowCompound || needsInputPath) return false;
+      // An unquoted number adjacent to '<' is a descriptor, not an operand.
+      // Only stdin is supported. Quoted or escaped digits remain an argument.
+      if (started && !quotedOrEscaped && /^[0-9]+$/.test(word)) {
+        if (!/^0+$/.test(word)) return false;
+        word = "";
+        started = false;
+      }
+      if (!finishWord()) return false;
+      hasInputRedirect = needsInputPath = true;
+      continue;
+    }
+    if (";\n&|".includes(char)) {
+      if (!allowCompound || !finishWord() || needsInputPath) return false;
+      // Newlines can also appear before the first command and after a pipe or
+      // conditional connector. They do not satisfy a pending command.
+      if (char === "\n" && words.length === 0 && !hasInputRedirect) continue;
+      if (char === "&" && next !== "&") return false;
+      if (!isReadOnlyUtility(words, allowCompound)) return false;
+      sawCommand = true;
+      words = [];
+      hasInputRedirect = false;
+      needsCommand = char === "&" || char === "|";
+      if (char === "&" || (char === "|" && (next === "|" || next === "&"))) index += 1;
+      continue;
+    }
+    // Reject unquoted expansion, grouping, and every form of output redirect.
+    if ('$`*?[]{}~!()>'.includes(char)) return false;
     word += char;
     started = true;
   }
-  if (quote !== null || escaped) return null;
-  if (started) words.push(word);
-  return words;
+  if (quote !== null || !finishWord() || needsInputPath) return false;
+  if (words.length > 0) return isReadOnlyUtility(words, allowCompound);
+  return sawCommand && !needsCommand && !hasInputRedirect;
 }
 
 /** `find` actions that delete, write a report, or execute another program. */
@@ -257,10 +280,17 @@ function readOnlyFind(args) {
   return !args.some((arg) => FIND_MUTATING_ACTIONS.has(arg));
 }
 
+// An option that takes a separate value can consume `--` instead of ending
+// option parsing. Keep looking for unsafe flags when that is ambiguous.
+function endsOptions(arg, previous) {
+  return arg === "--" && (!previous?.startsWith("-") || previous === "-" ||
+    (previous.startsWith("--") && previous.includes("=")));
+}
+
 /** ripgrep's preprocessor is an arbitrary command, even when its name is benign. */
 function readOnlyRg(args) {
-  for (const arg of args) {
-    if (arg === "--") return true;
+  for (const [index, arg] of args.entries()) {
+    if (endsOptions(arg, args[index - 1])) return true;
     if (arg === "--pre" || arg.startsWith("--pre=")) return false;
     if (arg === "--hostname-bin" || arg.startsWith("--hostname-bin=")) return false;
   }
@@ -269,8 +299,8 @@ function readOnlyRg(args) {
 
 /** fd's immediate and batch exec forms, including bundled short flags. */
 function readOnlyFd(args) {
-  for (const arg of args) {
-    if (arg === "--") return true;
+  for (const [index, arg] of args.entries()) {
+    if (endsOptions(arg, args[index - 1])) return true;
     if (/^--exec(?:-batch)?(?:=|$)/.test(arg)) return false;
     if (/^-[^-]+/.test(arg) && /[xX]/.test(arg.slice(1))) return false;
   }
@@ -311,21 +341,10 @@ function readOnlyEnv(args) {
   return true;
 }
 
-/** Whether a GNU long option (including an unambiguous abbreviation) appears. */
-function hasLongOption(args, longName) {
-  for (const arg of args) {
-    if (arg === "--") return false;
-    if (!arg.startsWith("--")) continue;
-    const option = arg.slice(2).split("=", 1)[0];
-    if (option !== "" && longName.startsWith(option)) return true;
-  }
-  return false;
-}
-
-/** Whether an output option appears before `--` ends option parsing. */
-function hasOutputOption(args, longName, shortName) {
-  for (const arg of args) {
-    if (arg === "--") return false;
+/** Look for long options (including GNU abbreviations) and bundled short flags. */
+function hasOption(args, longName, shortName) {
+  for (const [index, arg] of args.entries()) {
+    if (endsOptions(arg, args[index - 1])) return false;
     if (arg.startsWith("--")) {
       const option = arg.slice(2).split("=", 1)[0];
       // GNU long options may be abbreviated when unambiguous (`--out`).
@@ -423,18 +442,20 @@ function readOnlyGitRemote(args) {
 }
 
 function readOnlyGit(args) {
-  const [rawSubcommand, ...rest] = args;
-  const subcommand = rawSubcommand?.toLowerCase();
+  const [subcommand, ...rest] = args;
   if (subcommand === "branch") return readOnlyGitBranch(rest);
   if (subcommand === "remote") return readOnlyGitRemote(rest);
+  if (subcommand === "config") {
+    return rest[0] === "--get" && (rest.length === 2 || rest.length === 3) &&
+      rest.slice(1).every((arg) => arg && !arg.startsWith("-"));
+  }
+  if (!GIT_READ_SUBCOMMANDS.has(subcommand)) return false;
   // Diff output files and external diff programs are not read-only.
-  return !rest.some(
-    (arg) =>
-      arg === "--output" ||
-      arg.startsWith("--output=") ||
-      arg === "--ext-diff" ||
-      arg === "--textconv",
-  );
+  return !rest.some((arg) => {
+    if (!arg.startsWith("--")) return false;
+    const option = arg.slice(2).split("=", 1)[0];
+    return option !== "" && ["output", "ext-diff", "textconv"].some((name) => name.startsWith(option));
+  });
 }
 
 function readOnlyNpm(args) {
@@ -445,40 +466,73 @@ function readOnlyNpm(args) {
   });
 }
 
-/**
- * Whether a bash command is safe under plan/ask mode.
- *
- * Rejects compound commands (`;`, `&&`, `||`, `|`), redirects (`>`, `<`),
- * command substitution (`$(`, backticks), subshells, and newlines outright —
- * a false *allow* is worse than a false block. The command must then match the
- * read-only allowlist, no destructive pattern, and the parsed per-utility
- * policy. The last step catches write/execute options and subcommands that a
- * broad command-name allowlist cannot (`rg --pre`, `fd -x`, `env sh`,
- * `find -exec`, `sort -o`, `npm audit fix`).
- */
-export function isSafeCommand(command) {
-  const cmd = String(command ?? "");
-  if (cmd.trim() === "") return false;
-  if (/[;&|`<>\n]|\$\(|[()]/.test(cmd)) return false;
-  // ANSI-C and locale-aware quotes can hide option bytes from the parser.
-  if (cmd.includes("$'") || cmd.includes('$"')) return false;
-  if (DESTRUCTIVE_PATTERNS.some((re) => re.test(cmd))) return false;
-  if (!SAFE_PATTERNS.some((re) => re.test(cmd))) return false;
-  const words = shellWords(cmd);
-  if (!words || words.length === 0) return false;
-  const [rawUtility, ...args] = words;
-  const utility = rawUtility.toLowerCase();
+function readOnlyDate(args) {
+  // Portable display forms and GNU options with an explicit read-only value.
+  const options = args.at(-1)?.startsWith("+") ? args.slice(0, -1) : args;
+  return options.every((arg) => /^-[ujR]+$/.test(arg) ||
+    /^--(?:utc|universal|rfc-email|(?:date|file|reference)=.*)$/.test(arg));
+}
+
+function readOnlyUniq(args) {
+  let operands = 0;
+  let options = true;
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    if (options && arg === "--") {
+      options = false;
+    } else if (options && arg !== "-" && arg.startsWith("-")) {
+      if (/^-(?:[cduiz]+|[cduiz]*[fsw][0-9]+)$/.test(arg) ||
+          /^--(?:count|repeated|unique|ignore-case|zero-terminated|(?:skip-fields|skip-chars|check-chars)=[0-9]+)$/.test(arg)) continue;
+      if (!/^-[cduiz]*[fsw]$|^--(?:skip-fields|skip-chars|check-chars)$/.test(arg) ||
+          !/^[0-9]+$/.test(args[index + 1] ?? "")) return false;
+      index += 1;
+    } else {
+      // BSD option parsing stops at the first operand. A later token can
+      // name an output file even when it starts with a dash.
+      options = false;
+      if (++operands > 1) return false;
+    }
+  }
+  return true;
+}
+
+function isReadOnlyUtility(words, allowCompound) {
+  const [utility, ...args] = words;
+  if (utility === "cd" && allowCompound) {
+    const explicitPath = args[0] === "--";
+    const path = args[explicitPath ? 1 : 0];
+    return args.length === (explicitPath ? 2 : 1) && !!path && path !== "-" &&
+      (explicitPath || !path.startsWith("-"));
+  }
+  if (utility === "git") return readOnlyGit(args);
+  if (utility === "npm") return NPM_READ_SUBCOMMANDS.has(args[0]) && readOnlyNpm(args);
+  if (utility === "yarn") return YARN_READ_SUBCOMMANDS.has(args[0]);
+  if (utility === "node" || /^python\d?$/.test(utility ?? "")) {
+    return args.length === 1 && args[0] === "--version";
+  }
+  if (!READ_ONLY_UTILITIES.has(utility)) return false;
+  // A bare date operand can set the clock, and uniq accepts an output file
+  // as its second operand. Keep these forms inside the read-only subset.
+  if (utility === "date") return readOnlyDate(args);
+  if (utility === "uniq") return readOnlyUniq(args);
   if (utility === "find") return readOnlyFind(args);
   if (utility === "rg") return readOnlyRg(args);
   if (utility === "fd") return readOnlyFd(args);
   if (utility === "env") return readOnlyEnv(args);
   if (utility === "sort") {
-    return !hasOutputOption(args, "output", "o") && !hasLongOption(args, "compress-program");
+    return !hasOption(args, "output", "o") && !hasOption(args, "compress-program");
   }
-  if (utility === "tree") return !hasOutputOption(args, "output", "o");
-  if (utility === "git") return readOnlyGit(args);
-  if (utility === "npm") return readOnlyNpm(args);
+  if (utility === "tree") return !hasOption(args, "output", "o");
   return true;
+}
+
+/** Whether every segment of a static command passes the Plan/Ask allowlist. */
+export function isSafeCommand(command, allowCompound = true) {
+  if (typeof command !== "string" || /[\0\r]/.test(command)) return false;
+  // Other exec tool names do not promise Bash syntax. Keep the simple-command
+  // boundary for them, even when metacharacters appear inside quoted strings.
+  if (!allowCompound && /[;&|`<>\n()$#]/.test(command)) return false;
+  return assessShellList(command, allowCompound);
 }
 
 /**
@@ -496,7 +550,7 @@ export function blockReason(mode, toolName, input) {
   }
   if (EXEC_TOOLS.has(name)) {
     const command = input?.command ?? input?.cmd ?? "";
-    if (!isSafeCommand(command)) {
+    if (!isSafeCommand(command, name === "bash")) {
       return `${label(resolved)} mode: command blocked (not on the read-only allowlist). Switch to Build to run it.`;
     }
     return undefined;

@@ -1403,8 +1403,8 @@ pub enum QueueLane {
     FollowUp,
 }
 
-/// The pending steering / follow-up queue from a `queue_update` event or a
-/// `clear_queue` response.
+/// Text-only snapshot shared by two different wire messages: `queue_update`
+/// describes active rows; `clear_queue` returns the rows it removed.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PendingQueue {
     pub steering: Vec<String>,
@@ -1412,6 +1412,19 @@ pub struct PendingQueue {
 }
 
 impl PendingQueue {
+    /// Require both lanes and every row when using a snapshot to reconcile
+    /// payloads or authorize a destructive rebuild. A malformed reply is not
+    /// proof that pi removed an empty queue.
+    pub fn try_from_value(value: &Value) -> Option<Self> {
+        fn lane(value: &Value) -> Option<Vec<String>> {
+            value.as_array()?.iter().map(|row| Some(row.as_str()?.to_owned())).collect()
+        }
+        Some(Self {
+            steering: lane(value.get("steering")?)?,
+            follow_up: lane(value.get("followUp")?)?,
+        })
+    }
+
     pub fn from_value(value: &Value) -> Self {
         Self {
             steering: string_list(value.get("steering")),

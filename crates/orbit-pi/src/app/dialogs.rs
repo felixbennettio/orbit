@@ -53,7 +53,14 @@ impl OrbitApp {
                 }
             }
             "setStatus" => {
-                if let Some(text) = value.get("statusText").and_then(Value::as_str) {
+                if let Some(title) = ApprovalRequest::cancelled_title(value) {
+                    if self.approval.as_ref().is_some_and(|request| request.matches_title(title)) {
+                        self.approval = None;
+                        self.approval_focus_pending = true;
+                        self.approval_highlight = 0;
+                        cx.notify();
+                    }
+                } else if let Some(text) = value.get("statusText").and_then(Value::as_str) {
                     self.set_status(text.to_owned());
                 }
             }

@@ -164,10 +164,10 @@ export function extractPlanSteps(text) { /* numbered steps under a `Plan:` heade
 export function markCompletedSteps(text, todos) { /* apply [DONE:n] tags */ }
 ```
 
-- `isSafeCommand` must reject compound commands. Block if **any** segment split
-  on `;`, `&&`, `||`, `|` is not allowlisted, and reject redirects (`>`, `>>`)
-  and command substitution (`$(`, backticks). Adapt the conservative patterns
-  from pi's `examples/extensions/plan-mode/utils.ts`; do not vendor the file.
+- `isSafeCommand` checks each simple command in a static Bash list or pipeline.
+  Quoted and escaped operators stay in their arguments. File input redirection
+  and literal `cd` paths are supported. Runtime expansion, write redirection,
+  and unsupported shell syntax block the entire call.
 - Allowlist (read-only): `cat head tail less more grep rg find fd ls pwd tree
   wc file stat du df sort uniq diff which whereis uname whoami id date uptime ps
   jq bat eza`, `git status|log|diff|show|branch|remote|ls-*`, `npm list|outdated`,

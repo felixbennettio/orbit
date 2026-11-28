@@ -82,6 +82,7 @@ mod main_window;
 mod mcp;
 mod mentions;
 mod mermaid;
+mod markdown_links;
 mod message_scroller;
 mod model_selector;
 mod model_selector_match;

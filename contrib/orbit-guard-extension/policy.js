@@ -416,13 +416,17 @@ export function ceilingBlockReason(ceiling, toolName, agent = "") {
 /** The path Orbit writes the active mode to. */
 export function modeFilePath() {
   const home = process.env.HOME || process.env.USERPROFILE || os.homedir() || ".";
-  return path.join(home, ".orbit-pi", "access.json");
+  return path.join(home, ".orbit-pi", "access-sessions");
 }
 
 /** The path the "always allow" decisions live in. */
-export function allowlistPath() {
-  const home = process.env.HOME || process.env.USERPROFILE || os.homedir() || ".";
-  return path.join(home, ".orbit-pi", "access-allow.json");
+/// Resolve the remembered grants for one session, grouped by access mode.
+export function allowlistPath(sessionId) {
+  return validSessionId(sessionId) ? path.join(modeFilePath(), `${sessionId}.allow.json`) : null;
+}
+
+function validSessionId(sessionId) {
+  return typeof sessionId === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(sessionId);
 }
 
 /** The path Settings → Permissions writes the rules to. */
@@ -436,9 +440,10 @@ export function rulesFilePath() {
  * app applies to a running session; any failure degrades to
  * [`DEFAULT_MODE`].
  */
-export function readMode(filePath = modeFilePath()) {
+export function readMode(sessionId, directory = modeFilePath()) {
+  if (!validSessionId(sessionId)) return DEFAULT_MODE;
   try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
+    const parsed = JSON.parse(fs.readFileSync(path.join(directory, `${sessionId}.json`), "utf8"));
     return normalizeMode(parsed?.mode);
   } catch {
     return DEFAULT_MODE;
@@ -446,7 +451,7 @@ export function readMode(filePath = modeFilePath()) {
 }
 
 /** Tool names the user chose "Always allow" for under `mode`. */
-export function readAllowlist(mode, filePath = allowlistPath()) {
+export function readAllowlist(mode, filePath) {
   try {
     const parsed = JSON.parse(fs.readFileSync(filePath, "utf8"));
     const list = parsed?.[normalizeMode(mode)];
@@ -459,10 +464,10 @@ export function readAllowlist(mode, filePath = allowlistPath()) {
 /** Record `toolName` as always-allowed under `mode`. Best-effort and atomic:
  * the file is written beside the target and renamed into place, so a crash
  * cannot leave half a JSON document for the guard to trip over. */
-export function addToAllowlist(mode, toolName, filePath = allowlistPath()) {
+export function addToAllowlist(mode, toolName, filePath) {
   // Refuse to record a grant the decision table would never honour (an `exec`
   // tool, or an extension's custom tool) — writing it would only be misleading.
-  if (!grantable(toolName)) return false;
+  if (!filePath || !grantable(toolName)) return false;
   const resolved = normalizeMode(mode);
   let all = {};
   try {

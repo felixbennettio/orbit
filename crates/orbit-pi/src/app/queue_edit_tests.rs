@@ -13,6 +13,7 @@
 
 use super::*;
 use crate::theme::{Theme, ThemeId};
+use orbit_rpc::PendingQueue;
 use std::os::unix::fs::PermissionsExt as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -101,11 +102,34 @@ fn app_with_logging_pi(cx: &mut gpui::TestAppContext, tag: &str) -> (Entity<Orbi
     (app, fake)
 }
 
-fn queue(steering: &[&str], follow_up: &[&str]) -> PendingQueue {
-    PendingQueue {
+fn queue(steering: &[&str], follow_up: &[&str]) -> QueueState {
+    QueueState::seed(PendingQueue {
         steering: steering.iter().map(|s| (*s).to_owned()).collect(),
         follow_up: follow_up.iter().map(|s| (*s).to_owned()).collect(),
+    })
+}
+
+fn acknowledge(
+    app: &mut OrbitApp,
+    fake: &LoggingPi,
+    count: usize,
+    steering: &[&str],
+    follow_up: &[&str],
+    cx: &mut Context<OrbitApp>,
+) {
+    let commands = fake.wait_for(count);
+    let command = &commands[count - 1];
+    let kind = command["type"].as_str().unwrap();
+    let id = command["id"].as_str().unwrap();
+    let snapshot = serde_json::json!({"steering": steering, "followUp": follow_up});
+    if kind == "clear_queue" {
+        app.queue.update(&serde_json::json!({"steering": [], "followUp": []}));
+        app.queue.reply(kind, id, true, Some(&snapshot));
+    } else {
+        app.queue.update(&snapshot);
+        app.queue.reply(kind, id, true, None);
     }
+    app.pump_queue(cx);
 }
 
 fn steer(index: usize) -> QueuedMessage {
@@ -167,8 +191,10 @@ fn an_image_only_paste_reaches_pi_in_each_send_lane(cx: &mut gpui::TestAppContex
                     assert_eq!(app.transcript.user_turn_images(0).len(), 1);
                 }
             }
-            assert_eq!(app.queue.follow_up, [""]);
-            assert_eq!(app.queue.steering, [""]);
+            acknowledge(app, &fake, 2, &[], &[""], cx);
+            acknowledge(app, &fake, 3, &[""], &[""], cx);
+            assert_eq!(app.queue.texts(QueueLane::FollowUp), [""]);
+            assert_eq!(app.queue.texts(QueueLane::Steer), [""]);
         });
     });
     let commands = fake.wait_for(3);
@@ -193,6 +219,9 @@ fn quotes_reach_pi_in_each_send_lane(cx: &mut gpui::TestAppContext) {
                 app.submit_as("explain this".into(), mode, cx);
                 assert!(app.pasted_texts.is_empty());
             }
+            let text = "explain this\n\n> first\n>\n> second\n\n> third";
+            acknowledge(app, &fake, 2, &[], &[text], cx);
+            acknowledge(app, &fake, 3, &[text], &[text], cx);
         });
     });
     let commands = fake.wait_for(3);
@@ -224,8 +253,11 @@ fn editing_a_queued_message_requeues_the_survivors_in_order(cx: &mut gpui::TestA
                 .update(cx, |input, cx| input.set_text("tighten the hero copy", cx));
             app.commit_queue_edit(window, cx);
 
-            assert_eq!(app.queue.steering, vec!["tighten the hero copy"]);
-            assert_eq!(app.queue.follow_up, vec!["then add tests"]);
+            acknowledge(app, &fake, 1, &["tighten the hero"], &["then add tests"], cx);
+            acknowledge(app, &fake, 2, &["tighten the hero copy"], &[], cx);
+            acknowledge(app, &fake, 3, &["tighten the hero copy"], &["then add tests"], cx);
+            assert_eq!(app.queue.texts(QueueLane::Steer), ["tighten the hero copy"]);
+            assert_eq!(app.queue.texts(QueueLane::FollowUp), ["then add tests"]);
             assert!(app.queue_edit.is_none(), "the field closes on save");
         });
     });
@@ -277,8 +309,8 @@ fn enter_during_an_ime_composition_does_not_save_the_queue_edit(cx: &mut gpui::T
                 "the composition keeps the field open"
             );
             assert_eq!(
-                app.queue.steering,
-                vec!["tighten the hero"],
+                app.queue.texts(QueueLane::Steer),
+                ["tighten the hero"],
                 "nothing saved"
             );
         });
@@ -302,8 +334,12 @@ fn send_now_promotes_a_follow_up_into_the_steer_lane(cx: &mut gpui::TestAppConte
 
             app.send_queued_now(follow_up(1), cx);
 
-            assert_eq!(app.queue.steering, vec!["send me first", "keep going"]);
-            assert_eq!(app.queue.follow_up, vec!["first"]);
+            acknowledge(app, &fake, 1, &["keep going"], &["first", "send me first"], cx);
+            acknowledge(app, &fake, 2, &["send me first"], &[], cx);
+            acknowledge(app, &fake, 3, &["send me first", "keep going"], &[], cx);
+            acknowledge(app, &fake, 4, &["send me first", "keep going"], &["first"], cx);
+            assert_eq!(app.queue.texts(QueueLane::Steer), ["send me first", "keep going"]);
+            assert_eq!(app.queue.texts(QueueLane::FollowUp), ["first"]);
         });
     });
 
@@ -329,8 +365,9 @@ fn send_now_is_a_no_op_for_the_message_pi_delivers_next(cx: &mut gpui::TestAppCo
 
             app.send_queued_now(steer(0), cx);
 
-            assert_eq!(app.queue, queue(&["already first"], &["later"]));
-            assert!(!app.queue_replaced, "nothing was sent");
+            assert_eq!(app.queue.texts(QueueLane::Steer), ["already first"]);
+            assert_eq!(app.queue.texts(QueueLane::FollowUp), ["later"]);
+            assert!(!app.queue.working(), "nothing was sent");
         });
     });
 
@@ -362,7 +399,7 @@ fn an_empty_draft_keeps_the_field_open(cx: &mut gpui::TestAppContext) {
             app.commit_queue_edit(window, cx);
 
             assert!(app.queue_edit.is_some(), "the field stays open");
-            assert_eq!(app.queue.follow_up, vec!["do not lose me"]);
+            assert_eq!(app.queue.texts(QueueLane::FollowUp), ["do not lose me"]);
         });
     });
 
@@ -378,32 +415,17 @@ fn an_empty_draft_keeps_the_field_open(cx: &mut gpui::TestAppContext) {
 /// until the next `queue_update`).
 #[gpui::test]
 fn the_clear_queue_echo_does_not_resurrect_the_replaced_queue(cx: &mut gpui::TestAppContext) {
-    let (app, _fake) = app_with_logging_pi(cx, "echo");
+    let (app, fake) = app_with_logging_pi(cx, "echo");
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.queue = queue(&[], &["old text"]);
             app.send_queued_now(follow_up(0), cx);
-            assert_eq!(app.queue.steering, vec!["old text"]);
-
-            let echo = serde_json::json!({"steering": [], "followUp": ["old text"]});
-            let mut refresh = false;
-            app.on_response(
-                "clear_queue",
-                true,
-                Some(&echo),
-                None,
-                "1",
-                &mut refresh,
-                cx,
-            );
-
-            assert_eq!(
-                app.queue.steering,
-                vec!["old text"],
-                "the rebuilt queue stands until pi reports a new one"
-            );
-            assert!(app.queue.follow_up.is_empty());
-            assert!(!app.queue_replaced, "the echo consumed the flag");
+            assert_eq!(app.queue.texts(QueueLane::FollowUp), ["old text"]);
+            acknowledge(app, &fake, 1, &[], &["old text"], cx);
+            assert!(app.queue.is_empty(), "the removed rows are gone");
+            acknowledge(app, &fake, 2, &["old text"], &[], cx);
+            assert_eq!(app.queue.texts(QueueLane::Steer), ["old text"]);
+            assert!(app.queue.active.follow_up.is_empty());
         });
     });
 }
@@ -412,24 +434,15 @@ fn the_clear_queue_echo_does_not_resurrect_the_replaced_queue(cx: &mut gpui::Tes
 /// draft the user started writing while it waited.
 #[gpui::test]
 fn stopping_restores_queued_quotes_alongside_the_current_draft(cx: &mut gpui::TestAppContext) {
-    let (app, _fake) = app_with_logging_pi(cx, "stop-quote");
+    let (app, fake) = app_with_logging_pi(cx, "stop-quote");
     cx.update(|cx| {
         app.update(cx, |app, cx| {
             app.input
                 .update(cx, |input, cx| input.set_text("new draft", cx));
             app.attach_transcript_quote("new quote".into(), cx);
-            app.restore_queue_on_clear = true;
-            let echo = serde_json::json!({"steering": [], "followUp": ["queued\n\n> old quote"]});
-            let mut refresh = false;
-            app.on_response(
-                "clear_queue",
-                true,
-                Some(&echo),
-                None,
-                "1",
-                &mut refresh,
-                cx,
-            );
+            app.queue = queue(&[], &["queued\n\n> old quote"]);
+            app.request_abort(cx);
+            acknowledge(app, &fake, 1, &[], &["queued\n\n> old quote"], cx);
 
             assert_eq!(
                 app.input.read(cx).text(),
@@ -454,8 +467,7 @@ fn a_delivered_message_closes_its_editor(cx: &mut gpui::TestAppContext) {
             app.begin_queue_edit(follow_up(0), window, cx);
 
             // pi delivered the first follow-up: only the survivor remains.
-            app.queue = queue(&[], &["still queued"]);
-            app.reanchor_queue_edit(cx);
+            app.queue.update(&serde_json::json!({"steering": [], "followUp": ["still queued"]}));
 
             assert!(
                 app.queue_edit.is_none(),
@@ -473,16 +485,16 @@ fn a_shifted_message_reanchors_instead_of_closing(cx: &mut gpui::TestAppContext)
     let cx = cx.add_empty_window();
     cx.update(|window, cx| {
         app.update(cx, |app, cx| {
-            app.queue = queue(&[], &["still queued"]);
-            app.begin_queue_edit(follow_up(0), window, cx);
+            app.queue = queue(&[], &["ahead", "still queued"]);
+            app.begin_queue_edit(follow_up(1), window, cx);
 
-            // A steer landed ahead of it; the text is now second in its lane.
-            app.queue = queue(&[], &["ahead now", "still queued"]);
+            // Pi delivered the first message while the second was being edited.
+            app.queue.update(&serde_json::json!({"steering": [], "followUp": ["still queued"]}));
             app.reanchor_queue_edit(cx);
 
             let edit = app.queue_edit.as_ref().expect("the field is still open");
             assert_eq!(edit.target.lane, QueueLane::FollowUp);
-            assert_eq!(edit.target.index, 1);
+            assert_eq!(edit.target.index, 0);
         });
     });
 }

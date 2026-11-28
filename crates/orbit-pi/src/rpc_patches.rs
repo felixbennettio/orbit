@@ -35,6 +35,7 @@ use serde::{Deserialize, Serialize};
 const CUSTOM_UI_APPLY: &str = include_str!("../../../contrib/pi-custom-ui-rpc/apply.mjs");
 const CUSTOM_UI_HANDLER: &str =
     include_str!("../../../contrib/pi-custom-ui-rpc/custom-ui-handler.js");
+const CUSTOM_UI_RUN_PHASE: &str = include_str!("../../../contrib/pi-custom-ui-rpc/run-phase.js");
 const QUOTA_APPLY: &str = include_str!("../../../contrib/pi-quota-rpc/apply.mjs");
 const QUOTA_HANDLER: &str = include_str!("../../../contrib/pi-quota-rpc/quota-handler.js");
 const AUTH_APPLY: &str = include_str!("../../../contrib/pi-auth-rpc/apply.mjs");
@@ -74,6 +75,7 @@ const PATCHES: &[Patch] = &[
         files: &[
             ("apply.mjs", CUSTOM_UI_APPLY),
             ("custom-ui-handler.js", CUSTOM_UI_HANDLER),
+            ("run-phase.js", CUSTOM_UI_RUN_PHASE),
         ],
     },
     Patch {

@@ -2484,7 +2484,10 @@ impl Transcript {
                 else {
                     return false;
                 };
-                let result = value.get("result").or_else(|| value.get("partialResult"));
+                let result = value
+                    .get("result")
+                    .filter(|result| !result.is_null())
+                    .or_else(|| value.get("partialResult").filter(|result| !result.is_null()));
                 let before = (
                     tool.output.clone(),
                     tool.failed,
@@ -2603,7 +2606,7 @@ impl Transcript {
         let Some(id) = value.get("toolCallId").and_then(Value::as_str) else {
             return false;
         };
-        let Some(partial) = value.get("partialResult") else {
+        let Some(partial) = value.get("partialResult").filter(|result| !result.is_null()) else {
             return false;
         };
         let Some(&(mix, step_ix, tool_ix)) = self.tool_positions.borrow().get(id) else {
@@ -5878,6 +5881,30 @@ mod tests {
             tool.output.as_ref().and_then(Value::as_str),
             Some("running 1 test\nrunning 2 tests\n")
         );
+    }
+
+    #[test]
+    fn null_edit_result_leaves_room_for_the_tool_message() {
+        let mut transcript = Transcript::new();
+        transcript.apply_event(&Event::MessageStart {
+            value: json!({"role": "assistant", "content": ""}),
+        });
+        transcript.apply_event(&Event::ToolExecutionStart {
+            value: json!({"toolCallId": "edit-1", "toolName": "edit", "args": {"path": "a"}}),
+        });
+        transcript.apply_event(&Event::ToolExecutionUpdate {
+            value: json!({"toolCallId": "edit-1", "partialResult": null}),
+        });
+        assert!(transcript.messages.borrow()[0].tools().next().unwrap().output.is_none());
+        transcript.apply_event(&Event::ToolExecutionEnd {
+            value: json!({"toolCallId": "edit-1", "result": null, "isError": false}),
+        });
+        assert!(transcript.messages.borrow()[0].tools().next().unwrap().output.is_none());
+        transcript.apply_event(&Event::MessageEnd {
+            value: json!({"message": {"role": "toolResult", "toolCallId": "edit-1", "content": [{"type": "text", "text": "Applied edit"}]}}),
+        });
+        let messages = transcript.messages.borrow();
+        assert_eq!(messages[0].tools().next().unwrap().output.as_ref().and_then(Value::as_str), Some("Applied edit"));
     }
 
     #[test]

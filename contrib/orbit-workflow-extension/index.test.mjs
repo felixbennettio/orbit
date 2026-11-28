@@ -182,10 +182,16 @@ test("tool_call blocks writes in read-only modes and passes in build", async () 
   assert.equal(unsafe.block, true);
   const safe = await pi.fire(
     "tool_call",
-    { toolName: "bash", input: { command: "git status" } },
+    { toolName: "bash", input: { command: "cd ./repo && git status --short && rg -n TODO src | head" } },
     fakeCtx(),
   );
   assert.equal(safe, undefined);
+  const unsafePipeline = await pi.fire(
+    "tool_call",
+    { toolName: "bash", input: { command: "git status | sort -o status.txt" } },
+    fakeCtx(),
+  );
+  assert.equal(unsafePipeline.block, true);
 
   writeStore({ s1: "build" });
   assert.equal(await pi.fire("tool_call", { toolName: "edit", input: {} }, fakeCtx()), undefined);

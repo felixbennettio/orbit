@@ -816,33 +816,36 @@ pub fn open_path_in_app(path: &Path, app: &ExternalApp) {
 #[cfg(not(any(target_os = "macos", windows)))]
 pub fn open_path_in_app(_: &Path, _: &ExternalApp) {}
 
-/// Reveal `path` in the OS file manager, selecting it. Used by the skills
-/// page to open a skill's directory.
-#[cfg(target_os = "macos")]
+/// Reveal `path` in the OS file manager, selecting it.
 pub fn reveal_in_file_manager(path: &Path) {
-    let _ = std::process::Command::new("/usr/bin/open")
-        .arg("-R")
-        .arg(path)
-        .spawn();
+    let _ = try_reveal_in_file_manager(path);
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn reveal_in_file_manager(path: &Path) {
-    #[cfg(target_os = "windows")]
-    {
-        // `explorer /select,<path>` needs the comma but no separating space;
-        // it is also the only way Explorer highlights the file itself.
-        let _ = std::process::Command::new("explorer")
-            .arg(format!("/select,{}", path.display()))
-            .spawn();
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        // Most Linux desktops have no "select" verb; open the containing
-        // folder.
-        let target = path.parent().unwrap_or(path);
-        let _ = std::process::Command::new("xdg-open").arg(target).spawn();
-    }
+pub(crate) fn try_reveal_in_file_manager(path: &Path) -> std::io::Result<()> {
+    use std::process::Command;
+
+    #[cfg(target_os = "macos")]
+    let mut command = {
+        let mut command = Command::new("/usr/bin/open");
+        command.arg("-R").arg(path);
+        command
+    };
+    #[cfg(windows)]
+    let mut command = {
+        let mut command = Command::new("explorer.exe");
+        let mut selection = std::ffi::OsString::from("/select,");
+        selection.push(path);
+        command.arg(selection);
+        command
+    };
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let mut command = {
+        // Most Linux desktops have no select verb. Open the containing folder.
+        let mut command = Command::new("xdg-open");
+        command.arg(path.parent().unwrap_or(path));
+        command
+    };
+    command.spawn().map(|_| ())
 }
 
 /// Whether [`trash_path`] moves a file to the OS trash (recoverable) or
@@ -875,22 +878,119 @@ pub fn trash_path(path: &Path) -> std::io::Result<()> {
     }
 }
 
-/// Open `path` in the OS default application (the user's editor for a
-/// `SKILL.md`). Used by the skills page's **Open SKILL.md** action.
-#[cfg(target_os = "macos")]
+/// Open `path` in the OS default application.
 pub fn open_path_default(path: &Path) {
-    let _ = std::process::Command::new("/usr/bin/open")
-        .arg(path)
-        .spawn();
+    let _ = try_open_path_default(path);
 }
 
-#[cfg(not(target_os = "macos"))]
-pub fn open_path_default(path: &Path) {
-    // Windows has no `xdg-open`; the shell's default verb is the equivalent.
-    #[cfg(target_os = "windows")]
-    let _ = shell_open(path.as_os_str());
-    #[cfg(not(target_os = "windows"))]
-    let _ = std::process::Command::new("xdg-open").arg(path).spawn();
+fn try_open_path_default(path: &Path) -> std::io::Result<()> {
+    #[cfg(target_os = "macos")]
+    return std::process::Command::new("/usr/bin/open").arg(path).spawn().map(|_| ());
+    #[cfg(windows)]
+    return shell_open(path.as_os_str());
+    #[cfg(not(any(target_os = "macos", windows)))]
+    return std::process::Command::new("xdg-open").arg(path).spawn().map(|_| ());
+}
+
+fn is_external_editor(id: &str) -> bool {
+    matches!(id, "vscode" | "cursor" | "zed" | "rider" | "android-studio" | "xcode")
+}
+
+/// The path and optional position are passed directly as argv, including
+/// spaces and punctuation. Unsupported editors still open the file itself.
+#[cfg(any(target_os = "macos", windows, test))]
+fn editor_file_args(
+    id: &str,
+    path: &Path,
+    location: crate::markdown_links::FileLocation,
+) -> Vec<std::ffi::OsString> {
+    let mut positioned = path.as_os_str().to_os_string();
+    match id {
+        "vscode" | "cursor" | "zed" => {
+            positioned.push(format!(":{}", location.line));
+            if let Some(column) = location.column {
+                positioned.push(format!(":{column}"));
+            }
+            if id == "zed" {
+                vec![positioned]
+            } else {
+                vec!["--goto".into(), positioned]
+            }
+        }
+        "rider" | "android-studio" => {
+            let mut args = vec!["--line".into(), location.line.to_string().into()];
+            if let Some(column) = location.column {
+                args.extend([std::ffi::OsString::from("--column"), column.to_string().into()]);
+            }
+            args.push(positioned);
+            args
+        }
+        _ => vec![positioned],
+    }
+}
+
+/// Use the same detected apps and preferences as the workspace Open In
+/// control. A directory goes to the file manager, including Finder packages.
+pub(crate) fn open_resolved_file_link(
+    link: &crate::markdown_links::ResolvedFileLink,
+    editor: Option<&ExternalApp>,
+) -> std::io::Result<()> {
+    let path = &link.path;
+    if link.directory {
+        #[cfg(target_os = "macos")]
+        return std::process::Command::new("/usr/bin/open")
+            .args(["-b", "com.apple.finder"])
+            .arg(path)
+            .spawn()
+            .map(|_| ());
+        #[cfg(windows)]
+        return std::process::Command::new("explorer.exe").arg(path).spawn().map(|_| ());
+        #[cfg(not(any(target_os = "macos", windows)))]
+        return try_open_path_default(path);
+    }
+    #[cfg(target_os = "macos")]
+    if let Some(app) = editor {
+        use objc2_app_kit::NSWorkspace;
+        use objc2_foundation::NSString;
+        use std::process::Command;
+
+        let cli = match app.id {
+            "vscode" => Some("Contents/Resources/app/bin/code"),
+            "cursor" => Some("Contents/Resources/app/bin/cursor"),
+            "zed" => Some("Contents/MacOS/cli"),
+            _ => None,
+        };
+        if let (Some(cli), Some(location)) = (cli, link.location) {
+            let bundle = NSWorkspace::sharedWorkspace()
+                .URLForApplicationWithBundleIdentifier(&NSString::from_str(&app.target))
+                .and_then(|url| url.path());
+            if let Some(bundle) = bundle {
+                let executable = Path::new(&bundle.to_string()).join(cli);
+                if Command::new(executable).args(editor_file_args(app.id, path, location)).spawn().is_ok() {
+                    return Ok(());
+                }
+            }
+        }
+        return Command::new("/usr/bin/open")
+            .arg("-b")
+            .arg(&app.target)
+            .arg(path)
+            .spawn()
+            .map(|_| ());
+    }
+    #[cfg(windows)]
+    if let Some(app) = editor {
+        let mut command = std::process::Command::new(&app.target);
+        if let Some(location) = link.location {
+            command.args(editor_file_args(app.id, path, location));
+        } else {
+            command.arg(path);
+        }
+        return command.spawn().map(|_| ());
+    }
+    #[cfg(not(any(target_os = "macos", windows)))]
+    let _ = (editor, link.location);
+    try_open_path_default(path)
 }
 
 /// Orbit's own scratch folder, `<system temp>/orbit-pi`, created on demand.
@@ -1219,16 +1319,36 @@ impl OpenInPrefs {
         workspace: Option<&Path>,
         apps: &'a [ExternalApp],
     ) -> Option<&'a ExternalApp> {
-        let workspace_app = workspace.and_then(|path| self.workspaces.get(path));
-        [workspace_app, self.open_in_app.as_ref()]
-            .into_iter()
-            .flatten()
-            .find_map(|id| apps.iter().find(|app| app.id == id))
+        self.saved_apps(workspace, apps)
+            .next()
             .or_else(|| {
                 apps.iter()
                     .find(|app| app.id == DEFAULT_OPEN_IN_FILE_MANAGER)
             })
             .or_else(|| apps.first())
+    }
+
+    /// Use a saved editor choice with the same workspace/global precedence.
+    /// Terminal and file manager choices are useful for folders only.
+    pub(crate) fn preferred_editor<'a>(
+        &self,
+        workspace: Option<&Path>,
+        apps: &'a [ExternalApp],
+    ) -> Option<&'a ExternalApp> {
+        self.saved_apps(workspace, apps).find(|app| is_external_editor(app.id))
+    }
+
+    fn saved_apps<'a>(
+        &self,
+        workspace: Option<&Path>,
+        apps: &'a [ExternalApp],
+    ) -> impl Iterator<Item = &'a ExternalApp> + use<'a> {
+        let workspace_app = workspace.and_then(|path| self.workspaces.get(path));
+        // The returned iterator only borrows the catalog.
+        [workspace_app, self.open_in_app.as_ref()]
+            .map(|choice| choice.and_then(|id| apps.iter().find(|app| app.id == id)))
+            .into_iter()
+            .flatten()
     }
 
     pub fn remember(&mut self, workspace: &Path, app_id: &str) {
@@ -2483,6 +2603,33 @@ mod tests {
         let icon = image::load_from_memory(&png).expect("the rasterizer emits a decodable PNG");
         assert_eq!(icon.width(), APP_ICON_PX as u32);
         assert_eq!(icon.height(), APP_ICON_PX as u32);
+    }
+
+    #[test]
+    fn editor_file_args_keep_locations_and_path_in_argv() {
+        use crate::markdown_links::FileLocation;
+        use std::ffi::OsString;
+
+        let path = Path::new("/tmp/文档 (draft) #100% & '$.rs");
+        let location = FileLocation { line: 12, column: Some(3) };
+        let positioned = OsString::from("/tmp/文档 (draft) #100% & '$.rs:12:3");
+        assert_eq!(editor_file_args("vscode", path, location), vec![OsString::from("--goto"), positioned.clone()]);
+        assert_eq!(editor_file_args("cursor", path, location), vec![OsString::from("--goto"), positioned.clone()]);
+        assert_eq!(editor_file_args("zed", path, location), vec![positioned]);
+        assert_eq!(editor_file_args("rider", path, location), ["--line", "12", "--column", "3"].map(OsString::from).into_iter().chain([path.as_os_str().to_os_string()]).collect::<Vec<_>>());
+        assert_eq!(editor_file_args("zed", path, FileLocation { line: 12, column: None }), vec![OsString::from("/tmp/文档 (draft) #100% & '$.rs:12")]);
+    }
+
+    #[test]
+    fn preferred_file_editor_reuses_open_in_workspace_choice() {
+        let mut prefs: OpenInPrefs = serde_json::from_str(r#"{"open_in_app":"vscode"}"#).unwrap();
+        let apps = open_in_test_apps();
+        let workspace = Path::new("/worktree");
+        prefs.remember(workspace, "rider");
+        assert_eq!(prefs.preferred_editor(Some(workspace), &apps).unwrap().id, "rider");
+        prefs.remember(workspace, DEFAULT_OPEN_IN_FILE_MANAGER);
+        assert_eq!(prefs.preferred_editor(Some(workspace), &apps).unwrap().id, "vscode");
+        assert!(OpenInPrefs::default().preferred_editor(Some(workspace), &apps).is_none());
     }
 
     #[test]

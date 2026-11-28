@@ -140,7 +140,7 @@ impl OrbitApp {
     }
 
     fn submit_composer_as(&mut self, mode: SendMode, window: &mut Window, cx: &mut Context<Self>) {
-        if self.approval.is_some() {
+        if self.approval.is_some() || self.stop_recovery.is_some() || self.stop_reattach.is_some() {
             return;
         }
         // Enter can be the key that confirms an IME candidate; never submit a
@@ -237,7 +237,7 @@ impl OrbitApp {
     }
 
     /// The image payload pi expects on `prompt` / `follow_up` / `steer`.
-    fn prompt_images(attachments: &[Attachment]) -> Option<Vec<Value>> {
+    pub(super) fn prompt_images(attachments: &[Attachment]) -> Option<Vec<Value>> {
         if attachments.is_empty() {
             None
         } else {
@@ -252,7 +252,13 @@ impl OrbitApp {
 
     pub(super) fn submit_as(&mut self, text: String, mode: SendMode, cx: &mut Context<Self>) {
         // Hold the entire draft while pi is waiting for approval.
-        if self.approval.is_some() || self.rewind_transition_pending(cx) {
+        if self.approval.is_some() || self.stop_recovery.is_some() || self.stop_reattach.is_some()
+            || self.rewind_transition_pending(cx) || self.is_stopping() {
+            return;
+        }
+        if !self.queue.can_submit() {
+            self.toast_warning(tr!("view.queue_reconciling"));
+            cx.notify();
             return;
         }
         // A manual send supersedes a regenerate still waiting for its branch
@@ -288,8 +294,20 @@ impl OrbitApp {
         // follow-up waits for it to settle. pi emits the user message into the
         // transcript when it is actually delivered; until then the queue bar
         // above the composer mirrors it.
-        let running = self.is_running();
-        let (body, label) = mode.command(running, text.clone(), Self::prompt_images(&attachments));
+        if self.is_running() {
+            let lane = match mode {
+                SendMode::Steer => QueueLane::Steer,
+                SendMode::FollowUp => QueueLane::FollowUp,
+            };
+            self.composer_is_new_task = false;
+            self.prompt_history.borrow_mut().record(&text);
+            self.input.update(cx, |input, cx| input.clear(cx));
+            self.queue.stage(lane, text, attachments);
+            self.pump_queue(cx);
+            cx.notify();
+            return;
+        }
+        let (body, label) = mode.command(false, text.clone(), Self::prompt_images(&attachments));
         let Some(id) = self.send_tracked(body, label) else {
             // Keep the prompt and attachments so nothing is lost.
             self.attachments = attachments;
@@ -302,19 +320,6 @@ impl OrbitApp {
         self.composer_is_new_task = false;
         // Sent, so the prompt joins the ↑/↓ recall log.
         self.prompt_history.borrow_mut().record(&text);
-        if running {
-            // Show it immediately; the next `queue_update` reconciles the list.
-            match mode {
-                SendMode::Steer => self.queue.steering.push(text),
-                SendMode::FollowUp => {
-                    self.queue.follow_up.push(text.clone());
-                    self.pending_follow_up = Some(text);
-                }
-            }
-            self.input.update(cx, |input, cx| input.clear(cx));
-            cx.notify();
-            return;
-        }
         // Not running: a normal prompt starts a new turn. Sending it commits
         // the user to a folder, so make sure it is in Orbit's own sidebar
         // list — the launch-cwd path never picked one explicitly.
@@ -601,59 +606,72 @@ impl OrbitApp {
     /// Forget the queued-message mirror — the queue belongs to the previous
     /// session/process. The next `queue_update`/`get_state` re-establishes it.
     pub(super) fn reset_queue(&mut self) {
-        self.queue = PendingQueue::default();
-        self.restore_queue_on_clear = false;
-        self.queue_replaced = false;
-        self.queue_edit = None;
+        self.queue = QueueState::default();
+        self.close_queue_edit();
     }
 
-    /// One queued message, if the mirror still holds it. A target goes stale
-    /// the moment pi delivers something ahead of it, so every action re-reads
-    /// the text through here instead of trusting the index it was drawn on.
-    pub(super) fn queued_message(&self, target: QueuedMessage) -> Option<&str> {
-        self.queue
-            .lane(target.lane)
-            .get(target.index)
-            .map(String::as_str)
+    pub(super) fn close_queue_edit(&mut self) {
+        if let Some(edit) = self.queue_edit.take() {
+            self.queue_edit_return_focus = Some(edit.focus);
+        }
     }
 
-    /// Replace pi's whole pending queue.
-    ///
-    /// pi exposes no per-message queue command: `clear_queue` drops every
-    /// steering and follow-up message at once. Editing or promoting one queued
-    /// message is therefore a rebuild — clear, then re-queue the survivors in
-    /// their original lanes and order. The commands ride one writer in order,
-    /// so pi applies the swap as a single step; the mirror is set here so the
-    /// bar never blinks through the empty state.
-    fn replace_queue(&mut self, queue: PendingQueue) {
-        // Escape's restore-to-composer behavior belongs to Escape only.
-        self.restore_queue_on_clear = false;
-        self.queue_edit = None;
-        // The text the optimistic follow-up named is being re-queued under a
-        // new command id, so its own tracking is over.
-        self.pending_follow_up = None;
-        if !self.send(CommandBody::ClearQueue, "clear_queue") {
-            return;
+    pub(super) fn queued_message(&self, target: QueuedMessage) -> Option<&QueueEntry> {
+        self.queue.active.lane(target.lane).get(target.index)
+    }
+
+    fn replace_queue(&mut self, desired: queue::QueueRows, cx: &mut Context<Self>) {
+        self.queue.clear(QueueClear::Replace {
+            original: self.queue.active.clone(),
+            desired,
+        });
+        self.pump_queue(cx);
+    }
+
+    pub(super) fn pump_queue(&mut self, cx: &mut Context<Self>) {
+        let mut queue = std::mem::take(&mut self.queue);
+        queue.pump(|body, label| self.send_tracked(body, label));
+        self.queue = queue;
+        self.reanchor_queue_edit(cx);
+        self.recover_queue_drafts(cx);
+    }
+
+    pub(super) fn recover_queue_drafts(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.queue.warning) {
+            self.set_error_from("queue", tr!("view.queue_recovery_error"));
+            cx.notify();
         }
-        self.queue = queue.clone();
-        self.queue_replaced = true;
-        for message in queue.steering {
-            self.send(
-                CommandBody::Steer {
-                    message,
-                    images: None,
-                },
-                "steer",
-            );
+        let recovered = self.queue.take_recovery();
+        if !recovered.text.is_empty() {
+            self.restore_queued_text(recovered.text, cx);
         }
-        for message in queue.follow_up {
-            self.send(
-                CommandBody::FollowUp {
-                    message,
-                    images: None,
-                },
-                "follow_up",
-            );
+        if !recovered.attachments.is_empty() {
+            // Recovery can exceed the normal attachment tray limit.
+            self.attachments.splice(..0, recovered.attachments);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn stash_interrupted_queue(&mut self, path: Option<PathBuf>, mut queue: QueueState) {
+        queue.interrupted();
+        let mut recovered = queue.take_recovery();
+        if !recovered.is_empty() {
+            let draft = match path {
+                Some(path) => self.drafts.entry(path).or_default(),
+                None => self.new_task_draft.get_or_insert_with(ComposerDraft::default),
+            };
+            if !recovered.text.is_empty() {
+                if !draft.text.is_empty() {
+                    recovered.text.push_str("\n\n");
+                    recovered.text.push_str(&draft.text);
+                }
+                draft.text = recovered.text;
+            }
+            draft.attachments.splice(..0, recovered.attachments);
+            queue.warning = true;
+        }
+        if queue.warning {
+            self.toast_warning(tr!("view.queue_recovery_error"));
         }
     }
 
@@ -664,9 +682,14 @@ impl OrbitApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(text) = self.queued_message(target).map(str::to_owned) else {
+        if !self.queue.can_rebuild() || self.is_stopping() || self.queue_edit.is_some() {
+            return;
+        }
+        let Some(entry) = self.queued_message(target) else {
             return;
         };
+        let text = entry.text.clone();
+        let entry_id = entry.id;
         let input = cx.new(|cx| {
             ComposerInput::new(cx)
                 .with_element_id("queue-edit-input")
@@ -679,7 +702,8 @@ impl OrbitApp {
         let sub = cx.observe(&input, |_, _, cx| cx.notify());
         self.queue_edit = Some(QueueEdit {
             target,
-            original: text,
+            entry_id,
+            focus: input.read(cx).focus_handle(cx),
             input: input.clone(),
             _sub: sub,
         });
@@ -696,27 +720,25 @@ impl OrbitApp {
         // field; the preedit is still in the buffer and must not become the
         // queued message. Save (⏎ or the button) waits for the composition to
         // end, the same rule the chat composer follows (issue #100).
-        if edit.input.read(cx).is_composing() {
+        if edit.input.read(cx).is_composing() || !self.queue.can_rebuild() || self.is_stopping() {
             return;
         }
         let target = edit.target;
         let text = edit.input.read(cx).text().trim().to_owned();
-        if text.is_empty() {
-            // A blank message pi should not deliver; keep the field open so the
-            // draft is never silently thrown away.
-            return;
-        }
-        let mut queue = self.queue.clone();
+        let mut queue = self.queue.active.clone();
         let Some(slot) = queue.lane_mut(target.lane).get_mut(target.index) else {
             return;
         };
-        if *slot == text {
-            // Nothing changed: closing the field is the whole edit.
+        if slot.id != edit.entry_id || (text.is_empty() && slot.images.is_empty()) {
+            return;
+        }
+        if slot.text == text {
             self.cancel_queue_edit(window, cx);
             return;
         }
-        *slot = text;
-        self.replace_queue(queue);
+        slot.text = text;
+        self.queue_edit = None;
+        self.replace_queue(queue, cx);
         self.input.read(cx).focus(window);
         cx.notify();
     }
@@ -740,28 +762,39 @@ impl OrbitApp {
         if target.lane == QueueLane::Steer && target.index == 0 {
             return;
         }
-        let Some(text) = self.queued_message(target).map(str::to_owned) else {
+        if !self.queue.can_rebuild() || self.queued_message(target).is_none() {
             return;
-        };
-        let mut queue = self.queue.clone();
-        queue.lane_mut(target.lane).remove(target.index);
-        queue.steering.insert(0, text);
-        self.replace_queue(queue);
+        }
+        let mut queue = self.queue.active.clone();
+        let entry = queue.lane_mut(target.lane).remove(target.index);
+        queue.steering.insert(0, entry);
+        self.replace_queue(queue, cx);
         cx.notify();
     }
 
-    /// Re-point an open editor after pi reported a new queue: the message keeps
-    /// its text, so find it again by text. Nothing found means pi delivered or
-    /// dropped it — the field was editing a message that is no longer queued.
+    pub(super) fn delete_queued_steer(&mut self, id: u64, cx: &mut Context<Self>) {
+        if !self.queue.can_rebuild() || self.queue_edit.is_some() {
+            return;
+        }
+        let mut queue = self.queue.active.clone();
+        let Some(index) = queue.steering.iter().position(|entry| entry.id == id) else {
+            return;
+        };
+        queue.steering.remove(index);
+        self.replace_queue(queue, cx);
+        cx.notify();
+    }
+
+    /// Follow the same local row as Pi delivers other entries in the lane.
     pub(super) fn reanchor_queue_edit(&mut self, cx: &mut Context<Self>) {
         let Some(edit) = self.queue_edit.as_mut() else {
             return;
         };
-        let lane = self.queue.lane(edit.target.lane);
-        match lane.iter().position(|message| *message == edit.original) {
+        let lane = self.queue.active.lane(edit.target.lane);
+        match lane.iter().position(|message| message.id == edit.entry_id) {
             Some(index) => edit.target.index = index,
             None => {
-                self.queue_edit = None;
+                self.close_queue_edit();
                 cx.notify();
             }
         }
@@ -785,6 +818,8 @@ impl OrbitApp {
         if let Some(host) = self.remote.take() {
             if self.client.is_some() {
                 self.drop_client();
+                let queue = std::mem::take(&mut self.queue);
+                self.stash_interrupted_queue(self.current_session_path.clone(), queue);
                 self.toast_info(tr!("remote.session_stopped", host = host.name));
             }
             return;
@@ -803,7 +838,8 @@ impl OrbitApp {
         if let Some(path) = &self.current_session_path {
             self.remember_session_outcome(path.clone(), self.execution.status());
         }
-        let execution = std::mem::take(&mut self.execution);
+        let mut execution = std::mem::take(&mut self.execution);
+        execution.parked_stop_at = self.abort_sent_at.take();
         let interaction = ParkedInteraction {
             dialog: self.dialog.take(),
             approval: self.approval.take(),
@@ -832,7 +868,7 @@ impl OrbitApp {
             removed: self.removed,
             mcp_stamp: self.mcp_stamp,
             widgets,
-            queue: self.queue.clone(),
+            queue: std::mem::take(&mut self.queue),
             parked_at: Instant::now(),
             turns: std::mem::take(&mut self.turns),
         };
@@ -1130,16 +1166,13 @@ impl OrbitApp {
 
     /// Ask pi to stop the current run.
     ///
-    /// The request is recorded, not just sent: pi answers a cancelled automatic
-    /// retry with `auto_retry_end { success: false }`, and only this record tells
-    /// that apart from a retry that genuinely ran out (issue #76).
-    ///
-    /// It is also timestamped, because asking is all this can do and asking is
-    /// not cancelling. A pi whose event loop is stuck never reads the line, so
-    /// waiting for `agent_settled` can mean waiting forever while Stop looks
-    /// like a dead button — [`Self::check_stalled_stop`] turns a stop pi never
-    /// answered into an action Orbit takes itself.
+    /// Bound the time spent waiting for pi to answer the stop. The budget
+    /// starts at the user's request because queue reconciliation can delay
+    /// sending the abort itself.
     pub(super) fn request_abort(&mut self, cx: &mut Context<Self>) {
+        if self.stop_recovery.is_some() || self.stop_reattach.is_some() {
+            return;
+        }
         // A second press is the user saying "now" — once it reads as a second
         // press. Stop and Esc share this path and a double-tapped Esc is common,
         // so inside the retry window the first request stands: a healthy pi is
@@ -1151,20 +1184,11 @@ impl OrbitApp {
             }
             return;
         }
-        if !self.queue.is_empty() {
-            self.restore_queue_on_clear = true;
-            self.send(CommandBody::ClearQueue, "clear_queue");
-        }
-        // Only a request with a run behind it may claim pi's cancelled-retry
-        // report: an Esc pressed on an idle composer must not swallow the
-        // failure of a retry that really does run out later. The request is
-        // deliberately not cleared by `AgentStart` — a prompt sent moments
-        // before the Esc still starts its run after the abort is written.
-        if self.is_running() {
-            self.abort_requested = true;
+        if self.is_running() || self.execution.status().is_in_progress() {
             self.abort_sent_at = Some(Instant::now());
         }
-        self.send(CommandBody::Abort, "abort");
+        self.queue.stop();
+        self.pump_queue(cx);
     }
 
     /// Whether a stop has gone out that pi has not answered yet. The composer
@@ -1179,6 +1203,10 @@ impl OrbitApp {
     /// Runs on the heartbeat. Every way a run can end clears the timestamp, so a
     /// turn that settles normally never reaches this.
     pub(super) fn check_stalled_stop(&mut self, cx: &mut Context<Self>) {
+        if self.stop_reattach.as_ref().is_some_and(|(_, sent)| sent.elapsed() >= ABORT_GRACE) {
+            self.reap_active_client(false, cx);
+            return;
+        }
         let Some(sent_at) = self.abort_sent_at else {
             return;
         };
@@ -1186,7 +1214,7 @@ impl OrbitApp {
             return;
         }
         self.abort_sent_at = None;
-        if !self.is_running() {
+        if !self.is_running() && !self.execution.status().is_in_progress() {
             return;
         }
         self.force_stop_run(cx);
@@ -1202,6 +1230,7 @@ impl OrbitApp {
         };
         self.input
             .update(cx, |input, cx| input.set_text(restored, cx));
+        cx.notify();
     }
 
     /// End the run by taking down the process that owns it, then bring a fresh
@@ -1218,35 +1247,10 @@ impl OrbitApp {
     /// never clear it at all.
     pub(super) fn force_stop_run(&mut self, cx: &mut Context<Self>) {
         self.abort_sent_at = None;
-        // Nothing pi never acknowledged can still be delivered, so hand the
-        // queued text back before the drop resets the queue: a stop must not eat
-        // what the user typed while they waited.
-        if let Some(queued) = self.queue.restore_text() {
-            self.restore_queued_text(queued, cx);
-        }
-        self.restore_queue_on_clear = false;
-        self.busy = false;
-        self.execution.stop();
-        // `abandon_reply` alone leaves a streaming row live; the process this
-        // turn belonged to is going, so close the turn the way its exit does.
-        self.transcript.apply_event(&Event::ProcessExited);
-        self.finish_turn(cx);
         // The deferred MCP apply was waiting for a settle that will never come.
-        // The process about to start reads the current configuration itself.
         self.mcp_apply_pending = false;
         self.mcp_apply_forced = false;
-        self.drop_client();
-        self.toast_warning(tr!("runtime.pi_unresponsive_restart"));
-        // A session pi never claimed has nothing to re-attach, and a fresh
-        // process would open an empty one: the honest end is to stay stopped.
-        if self.current_session_path.is_none() {
-            self.transcript.abandon_reply();
-        } else {
-            // Quietly: the toast above says what happened, and pi's own
-            // "process started" line on top of it would be noise.
-            self.respawn_into_session(cx);
-        }
-        cx.notify();
+        self.reap_active_client(true, cx);
     }
 
     pub(super) fn on_abort_mouse(
@@ -1255,7 +1259,10 @@ impl OrbitApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.on_abort(&crate::AbortRun, window, cx);
+        if self.approval.is_some() {
+            self.respond_to_approval(None, window, cx);
+        }
+        self.request_abort(cx);
     }
 
     /// A navigation away from the starting task must not replay its dock on
@@ -1325,7 +1332,10 @@ impl OrbitApp {
         self.close_surfaces_for_new_task(cx);
         self.swap_to_new_task_draft(cx);
         self.current_session_path = None;
-        self.send(CommandBody::NewSession, "new_session");
+        if self.send(CommandBody::NewSession, "new_session") {
+            self.session_id = None;
+            self.reset_session_access();
+        }
         self.input.read(cx).focus(window);
         cx.notify();
     }
@@ -1390,6 +1400,8 @@ impl OrbitApp {
         }
         if self.send(CommandBody::CloneSession, "clone") {
             self.account_clone_pending = true;
+            self.session_id = None;
+            self.reset_session_access();
             // The process is moving to a new file. If navigation wins the
             // reply race, park it as pending rather than under its source.
             self.current_session_path = None;
@@ -1420,7 +1432,10 @@ impl OrbitApp {
             self.close_surfaces_for_new_task(cx);
             self.swap_to_new_task_draft(cx);
             self.current_session_path = None;
-            self.send(CommandBody::NewSession, "new_session");
+            if self.send(CommandBody::NewSession, "new_session") {
+                self.session_id = None;
+                self.reset_session_access();
+            }
             self.input.read(cx).focus(window);
             cx.notify();
             return;
@@ -1461,6 +1476,8 @@ impl OrbitApp {
         } else {
             self.cancel_open_dialog(cx);
             self.drop_client();
+            let queue = std::mem::take(&mut self.queue);
+            self.stash_interrupted_queue(self.current_session_path.clone(), queue);
         }
 
         self.execution = SessionExecution::default();
@@ -1478,6 +1495,7 @@ impl OrbitApp {
         // clearing the id keeps a mode chosen on the New Task page pending
         // instead of writing it to the session we just parked.
         self.session_id = None;
+        self.reset_session_access();
         self.workflow_pending = None;
         self.workflow_mode = WorkflowMode::default();
         self.add_workspace(cwd.clone(), cx);
@@ -1624,6 +1642,9 @@ impl OrbitApp {
         if self.rewind_transition_pending(cx) {
             return;
         }
+        if self.reaping_parked.contains(&session.path) {
+            return;
+        }
         if self.account_switching {
             self.toast_warning(tr!("accounts.switch_in_progress"));
             cx.notify();
@@ -1696,6 +1717,8 @@ impl OrbitApp {
         // worktree read against that session's checkpoints, and the
         // changed-files card listed its files.
         self.session_id = None;
+        self.reset_session_access();
+        self.access_mode = AccessMode::load_for(&session.id);
         self.push_turn_records(cx);
         // The queue belongs to the session we just left; the target's state
         // re-establishes it from `get_state`/`queue_update`.
@@ -1765,6 +1788,7 @@ impl OrbitApp {
             self.push_turn_records(cx);
             self.busy = parked.busy;
             self.execution = parked.execution;
+            self.abort_sent_at = self.execution.parked_stop_at.take();
             self.prompt_in_flight = self.execution.prompt_id.clone();
             self.retrying = self.execution.retrying;
             self.is_compacting = self.execution.compacting;
@@ -1857,6 +1881,7 @@ impl OrbitApp {
         // The incoming session's own draft (if any) lands in the composer —
         // never the previous session's half-written text.
         self.restore_composer_draft(Some(&session.path.clone()), cx);
+        self.recover_queue_drafts(cx);
         if push {
             self.session_history.truncate(self.history_index + 1);
             let new_entry = self

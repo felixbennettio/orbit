@@ -1,7 +1,10 @@
 //! Execution state shared by the foreground and parked event pumps. Read/unread
 //! state is deliberately separate: reading a result does not undo completion.
 
-use orbit_rpc::{Event, SessionState};
+use std::collections::HashSet;
+use std::time::{Duration, Instant};
+
+use orbit_rpc::{Event, SessionState, StatePulse};
 use serde_json::Value;
 
 use crate::dialog::{ApprovalRequest, DialogRequest};
@@ -11,6 +14,9 @@ pub(crate) enum SessionStatus {
     #[default]
     Idle,
     Running,
+    Finalizing,
+    Stalled,
+    Unresponsive,
     WaitingApproval,
     WaitingInput,
     Retrying,
@@ -26,6 +32,9 @@ impl SessionStatus {
         matches!(
             self,
             Self::Running
+                | Self::Finalizing
+                | Self::Stalled
+                | Self::Unresponsive
                 | Self::WaitingApproval
                 | Self::WaitingInput
                 | Self::Retrying
@@ -37,6 +46,9 @@ impl SessionStatus {
         match self {
             Self::Idle => tr!("sidebar.status_idle"),
             Self::Running => tr!("sidebar.status_running"),
+            Self::Finalizing => tr!("sidebar.status_finalizing"),
+            Self::Stalled => tr!("sidebar.status_stalled"),
+            Self::Unresponsive => tr!("sidebar.status_unresponsive"),
             Self::WaitingApproval => tr!("sidebar.status_approval"),
             Self::WaitingInput => tr!("sidebar.status_input"),
             Self::Retrying => tr!("sidebar.status_retrying"),
@@ -65,6 +77,15 @@ pub(super) struct SessionExecution {
     outcome: SessionStatus,
     pub pending_request: Option<PendingSessionRequest>,
     pub prompt_id: Option<String>,
+    pub parked_stop_at: Option<Instant>,
+    last_progress: Option<Instant>,
+    last_snapshot: Option<Instant>,
+    phase_finalizing: bool,
+    terminal_message: bool,
+    terminal_end: bool,
+    tools: HashSet<String>,
+    unidentified_tool: bool,
+    health: Option<SessionStatus>,
 }
 
 impl SessionExecution {
@@ -76,7 +97,9 @@ impl SessionExecution {
     }
 
     pub fn status(&self) -> SessionStatus {
-        if let Some(request) = &self.pending_request {
+        if self.health == Some(SessionStatus::Unresponsive) {
+            SessionStatus::Unresponsive
+        } else if let Some(request) = &self.pending_request {
             if request.approval {
                 SessionStatus::WaitingApproval
             } else {
@@ -87,7 +110,7 @@ impl SessionExecution {
         } else if self.compacting {
             SessionStatus::Compacting
         } else if self.running {
-            SessionStatus::Running
+            self.health.unwrap_or(SessionStatus::Running)
         } else {
             self.outcome
         }
@@ -97,7 +120,91 @@ impl SessionExecution {
         if !self.running {
             self.running = true;
             self.outcome = SessionStatus::Idle;
+            self.progress();
         }
+    }
+
+    fn progress(&mut self) {
+        self.last_progress = Some(Instant::now());
+        self.health = None;
+    }
+
+    /// This runs after the entire event batch. A real settle, later turn, or
+    /// newly blocked tool observed in that batch takes precedence over a probe.
+    pub fn observe_pulse(
+        &mut self,
+        pulse: StatePulse,
+        queue_pending: bool,
+        other_wait: bool,
+        matches_session: impl FnOnce(&Value) -> bool,
+    ) -> Option<Event> {
+        if pulse.resumed {
+            if let Some(sent) = &mut self.parked_stop_at {
+                *sent = Instant::now();
+            }
+            self.last_snapshot = None;
+            if self.status().is_in_progress() {
+                self.progress();
+            }
+        }
+        self.health = None;
+        if !self.status().is_in_progress() {
+            return None;
+        }
+        if let Some((sent, snapshot)) = pulse.snapshot.filter(|(_, data)| matches_session(data)) {
+            self.last_snapshot = Some(Instant::now());
+            self.phase_finalizing =
+                snapshot.get("orbitRunPhaseV1").and_then(Value::as_str) == Some("finalizing");
+            if let Some(event) = self.missed_settle(sent, &snapshot, queue_pending || other_wait) {
+                return Some(event);
+            }
+        }
+        let quiet = self.last_progress.map_or(Duration::ZERO, |at| at.elapsed());
+        if pulse.unresponsive && quiet >= Duration::from_secs(8) {
+            self.health = Some(SessionStatus::Unresponsive);
+        } else if self
+            .last_snapshot
+            .is_some_and(|at| at.elapsed() < Duration::from_secs(16))
+            && self.running
+            && !queue_pending
+            && !other_wait
+            && self.pending_request.is_none()
+            && !self.retrying
+            && !self.compacting
+        {
+            if self.phase_finalizing && quiet >= Duration::from_secs(15) {
+                self.health = Some(SessionStatus::Finalizing);
+            } else if (self.terminal_end && quiet >= Duration::from_secs(15))
+                || quiet >= Duration::from_secs(120)
+            {
+                self.health = Some(SessionStatus::Stalled);
+            }
+        }
+        None
+    }
+
+    fn missed_settle(&self, sent: Instant, snapshot: &Value, blocked: bool) -> Option<Event> {
+        // Pi 1.6.1 sets isIdle (and clears isStreaming) *before* awaiting
+        // agent_settled hooks. Only the explicit, versioned probe capability
+        // asserts that those hooks and the RPC prompt have finished.
+        (self.running
+            && self.terminal_message
+            && self.terminal_end
+            && self.last_progress.is_some_and(|at| sent > at)
+            && self.prompt_id.is_none()
+            && self.pending_request.is_none()
+            && !self.retrying
+            && !self.compacting
+            && self.tools.is_empty()
+            && !self.unidentified_tool
+            && !blocked
+            && snapshot.get("orbitRunPhaseV1").and_then(Value::as_str) == Some("settled")
+            && snapshot.get("isStreaming").and_then(Value::as_bool) == Some(false)
+            && snapshot.get("isCompacting").and_then(Value::as_bool) == Some(false)
+            && snapshot.get("pendingMessageCount").and_then(Value::as_u64) == Some(0))
+        .then_some(Event::AgentSettled {
+            aborted: self.outcome == SessionStatus::Stopped,
+        })
     }
 
     pub fn respond(&mut self, id: &str) {
@@ -107,6 +214,7 @@ impl SessionExecution {
             .is_some_and(|request| request.id == id)
         {
             self.pending_request = None;
+            self.progress();
         }
     }
 
@@ -128,8 +236,45 @@ impl SessionExecution {
     }
 
     pub fn apply_event(&mut self, event: &Event) {
+        if matches!(
+            event,
+            Event::AgentStart
+                | Event::AgentEnd { .. }
+                | Event::TurnStart
+                | Event::MessageStart { .. }
+                | Event::MessageUpdate { .. }
+                | Event::MessageEnd { .. }
+                | Event::ToolExecutionStart { .. }
+                | Event::ToolExecutionUpdate { .. }
+                | Event::ToolExecutionEnd { .. }
+                | Event::QueueUpdate { .. }
+                | Event::AutoRetryStart { .. }
+                | Event::AutoRetryEnd { .. }
+                | Event::CompactionStart { .. }
+                | Event::CompactionEnd { .. }
+        ) {
+            self.progress();
+        }
         match event {
-            Event::AgentStart => self.start(),
+            Event::AgentStart => {
+                self.start();
+                self.terminal_message = false;
+                self.terminal_end = false;
+            }
+            Event::AgentEnd { will_retry } => self.terminal_end = !will_retry,
+            Event::ToolExecutionStart { value } => {
+                self.terminal_message = false;
+                if let Some(id) = value.get("toolCallId").and_then(Value::as_str) {
+                    self.tools.insert(id.to_owned());
+                } else {
+                    self.unidentified_tool = true;
+                }
+            }
+            Event::ToolExecutionEnd { value } => {
+                if let Some(id) = value.get("toolCallId").and_then(Value::as_str) {
+                    self.tools.remove(id);
+                }
+            }
             Event::Response {
                 id,
                 command,
@@ -152,7 +297,10 @@ impl SessionExecution {
             Event::MessageEnd { value } => {
                 let message = value.get("message").unwrap_or(value);
                 if message.get("role").and_then(Value::as_str) == Some("assistant") {
-                    self.outcome = match message.get("stopReason").and_then(Value::as_str) {
+                    let reason = message.get("stopReason").and_then(Value::as_str);
+                    self.terminal_message =
+                        matches!(reason, Some("stop" | "length" | "aborted" | "error"));
+                    self.outcome = match reason {
                         Some("error") => SessionStatus::Failed,
                         Some("aborted") => SessionStatus::Stopped,
                         Some("stop" | "length" | "toolUse") => SessionStatus::Completed,
@@ -173,11 +321,19 @@ impl SessionExecution {
                 };
                 *self = Self::from_status(outcome);
             }
-            Event::AutoRetryStart { .. } => self.retrying = true,
+            Event::AutoRetryStart { .. } => {
+                self.retrying = true;
+                self.terminal_end = false;
+                self.terminal_message = false;
+            }
             Event::AutoRetryEnd { value } => {
                 self.retrying = false;
                 if value.get("success").and_then(Value::as_bool) == Some(false) {
-                    self.outcome = SessionStatus::Failed;
+                    self.outcome = if retry_cancelled(value) {
+                        SessionStatus::Stopped
+                    } else {
+                        SessionStatus::Failed
+                    };
                 }
             }
             Event::CompactionStart { .. } => self.compacting = true,
@@ -188,9 +344,20 @@ impl SessionExecution {
                 }
             }
             Event::ExtensionUiRequest { id, method, value } => {
+                if method == "setStatus" {
+                    if let Some(title) = ApprovalRequest::cancelled_title(value) {
+                        if self.pending_request.as_ref().is_some_and(|request| {
+                            request.approval
+                                && request.value.get("title").and_then(Value::as_str) == Some(title)
+                        }) {
+                            self.pending_request = None;
+                        }
+                    }
+                }
                 if self.pending_request.is_none()
                     && DialogRequest::from_event(id.clone(), method, value).is_some()
                 {
+                    self.progress();
                     self.pending_request = Some(PendingSessionRequest {
                         id: id.clone(),
                         method: method.clone(),
@@ -201,7 +368,11 @@ impl SessionExecution {
             }
             // A timed-out question has resumed on pi's side. Its next
             // assistant turn retires the request even without a UI reply.
-            Event::TurnStart => self.pending_request = None,
+            Event::TurnStart => {
+                self.pending_request = None;
+                self.terminal_message = false;
+                self.terminal_end = false;
+            }
             Event::ProcessExited => {
                 let status = self.status();
                 *self = Self::from_status(
@@ -215,6 +386,13 @@ impl SessionExecution {
             _ => {}
         }
     }
+}
+
+/// Pi 1.6.1 identifies intentional retry cancellation on the wire. A Stop
+/// request can race a genuine retry failure, so a local stop flag is not proof.
+pub(super) fn retry_cancelled(value: &Value) -> bool {
+    value.get("success").and_then(Value::as_bool) == Some(false)
+        && value.get("finalError").and_then(Value::as_str) == Some("Retry cancelled")
 }
 
 impl super::OrbitApp {
@@ -246,6 +424,103 @@ impl super::OrbitApp {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn missed_settle_requires_a_fresh_authoritative_idle_after_terminal_evidence() {
+        let mut execution = SessionExecution::default();
+        execution.start();
+        let before_terminal = Instant::now();
+        execution.apply_event(&Event::MessageEnd {
+            value: json!({"message": {"role": "assistant", "stopReason": "stop"}}),
+        });
+        execution.apply_event(&Event::AgentEnd { will_retry: false });
+        let after_terminal = Instant::now() + Duration::from_millis(1);
+        let mut snapshot = json!({"isStreaming": false, "isCompacting": false,
+            "pendingMessageCount": 0, "isIdle": true});
+        assert!(execution
+            .missed_settle(after_terminal, &snapshot, false)
+            .is_none());
+        snapshot["orbitRunPhaseV1"] = json!("finalizing");
+        assert!(execution
+            .missed_settle(after_terminal, &snapshot, false)
+            .is_none());
+        snapshot["orbitRunPhaseV1"] = json!("settled");
+        assert!(execution
+            .missed_settle(before_terminal, &snapshot, false)
+            .is_none());
+        assert!(execution
+            .missed_settle(after_terminal, &snapshot, true)
+            .is_none());
+        assert!(matches!(
+            execution.missed_settle(after_terminal, &snapshot, false),
+            Some(Event::AgentSettled { aborted: false })
+        ));
+        execution.apply_event(&Event::TurnStart);
+        assert!(execution
+            .missed_settle(after_terminal, &snapshot, false)
+            .is_none());
+    }
+
+    #[test]
+    fn tool_waits_and_retry_cancel_block_a_false_completion() {
+        let mut execution = SessionExecution::default();
+        execution.start();
+        execution.apply_event(&Event::ToolExecutionStart {
+            value: json!({"toolCallId": "a"}),
+        });
+        execution.apply_event(&Event::MessageEnd {
+            value: json!({"message": {"role": "assistant", "stopReason": "aborted"}}),
+        });
+        execution.apply_event(&Event::AgentEnd { will_retry: false });
+        let sent = Instant::now() + Duration::from_millis(1);
+        let snapshot = json!({"orbitRunPhaseV1": "settled", "isStreaming": false,
+            "isCompacting": false, "pendingMessageCount": 0});
+        assert!(execution.missed_settle(sent, &snapshot, false).is_none());
+        execution.apply_event(&Event::ToolExecutionEnd {
+            value: json!({"toolCallId": "a"}),
+        });
+        execution.apply_event(&Event::AutoRetryStart { value: json!({}) });
+        execution.apply_event(&Event::AutoRetryEnd {
+            value: json!({"success": false, "finalError": "Retry cancelled"}),
+        });
+        execution.apply_event(&Event::AgentSettled { aborted: false });
+        assert_eq!(execution.status(), SessionStatus::Stopped);
+    }
+
+    #[test]
+    fn fresh_phase_distinguishes_finalizing_from_stall_and_wake_clears_both() {
+        let mut execution = SessionExecution::default();
+        execution.start();
+        execution.last_progress = Some(Instant::now() - Duration::from_secs(130));
+        let phase = |phase| StatePulse {
+            snapshot: Some((Instant::now(), json!({"orbitRunPhaseV1": phase}))),
+            ..StatePulse::default()
+        };
+        execution.observe_pulse(phase("finalizing"), false, false, |_| true);
+        assert_eq!(execution.status(), SessionStatus::Finalizing);
+        execution.observe_pulse(phase("busy"), false, false, |_| true);
+        assert_eq!(execution.status(), SessionStatus::Stalled);
+        execution.observe_pulse(
+            StatePulse {
+                unresponsive: true,
+                ..StatePulse::default()
+            },
+            false,
+            false,
+            |_| true,
+        );
+        assert_eq!(execution.status(), SessionStatus::Unresponsive);
+        execution.observe_pulse(
+            StatePulse {
+                resumed: true,
+                ..StatePulse::default()
+            },
+            false,
+            false,
+            |_| true,
+        );
+        assert_eq!(execution.status(), SessionStatus::Running);
+    }
 
     #[test]
     fn agent_end_does_not_complete_queued_or_retrying_work() {

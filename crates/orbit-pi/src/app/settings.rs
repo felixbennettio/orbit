@@ -5898,7 +5898,8 @@ impl OrbitApp {
     /// extension writes them and Orbit never needs to read them for anything but
     /// this row, so it is the only place a user can see or undo one.
     fn remembered_approvals_section(&self, theme: Theme, this: Entity<OrbitApp>) -> AnyElement {
-        let remembered = crate::access::remembered_approvals();
+        let session_id = self.remote.is_none().then_some(self.session_id.as_deref()).flatten();
+        let remembered = crate::access::remembered_approvals(session_id);
         let detail = if remembered.is_empty() {
             tr!("settings.remembered_approvals_none")
         } else {
@@ -5930,7 +5931,8 @@ impl OrbitApp {
     /// Drop every remembered "Always allow this tool" grant. The guard reads the
     /// file on the next tool call, so live sessions re-arm without a restart.
     pub(super) fn clear_remembered_approvals(&mut self, cx: &mut Context<Self>) {
-        match crate::access::clear_remembered_approvals() {
+        let session_id = self.remote.is_none().then_some(self.session_id.as_deref()).flatten();
+        match crate::access::clear_remembered_approvals(session_id) {
             Ok(0) => self.toast_info(tr!("settings.remembered_approvals_none")),
             Ok(count) => {
                 self.toast_success(tr!("settings.remembered_approvals_cleared", count = count))
@@ -6097,17 +6099,11 @@ impl OrbitApp {
     }
 
     pub(super) fn abort_retry(&mut self, cx: &mut Context<Self>) {
-        // pi funnels `abort_retry` into `auto_retry_end { success: false,
-        // finalError: "Retry cancelled" }` (pi-core `_finishCancelledRetry`).
-        // Record the request — as Esc does — or that report reads as retries
-        // that failed, and the banner says so for a cancel the user asked for.
-        if self.retrying {
-            self.abort_requested = true;
+        if !self.retrying || self.is_stopping() {
+            return;
         }
+        self.abort_sent_at = Some(Instant::now());
         self.send(CommandBody::AbortRetry, "abort_retry");
-        self.retrying = false;
-        self.retry_detail = None;
-        self.set_status(tr!("settings.retry_aborted"));
         cx.notify();
     }
 

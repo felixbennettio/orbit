@@ -240,6 +240,8 @@ impl OrbitApp {
             }
         };
         self.current_session_path = None;
+        self.session_id = None;
+        self.reset_session_access();
         self.added = 0;
         self.removed = 0;
         self.context = None;

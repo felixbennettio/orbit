@@ -678,6 +678,9 @@ impl Render for OrbitApp {
         // A blocking extension dialog owns the keyboard while it is open. Focus
         // it (or its text field) once, on the first frame it appears — `tick`
         // has no window to focus with.
+        if self.queue_edit_return_focus.take().is_some_and(|focus| focus.is_focused(window)) {
+            self.input.read(cx).focus(window);
+        }
         let dialog_layer = self.dialog.clone();
         if let Some(dialog) = &dialog_layer {
             if self.dialog_focus_pending {
@@ -1418,8 +1421,9 @@ impl Render for OrbitApp {
                                     app.attach_transcript_quote(text, cx);
                                 });
                             }));
-                        slot = slot
-                            .child(self.transcript.render(
+                        let transcript = crate::transcript_view::with_file_link_handler(
+                            self.session_file_link_handler(cx),
+                            || self.transcript.render(
                                 review_workspace.as_deref(),
                                 window.viewport_size().height,
                                 main_width,
@@ -1434,7 +1438,9 @@ impl Render for OrbitApp {
                                 self.search_hits(),
                                 self.search_active(),
                                 cx,
-                            ))
+                            ),
+                        );
+                        slot = slot.child(transcript)
                             // In-transcript find bar (⌘F), floating over the
                             // top-right of the transcript.
                             .children(self.transcript_search_bar(cx));
@@ -4816,10 +4822,13 @@ impl OrbitApp {
         } else {
             platform::shortcuts::label(platform::shortcuts::SEND)
         };
-        let blocked = self.approval.is_some();
-        let enabled = has_payload && !blocked;
-        let tooltip = if blocked {
+        let awaiting_approval = self.approval.is_some();
+        let recovering = self.stop_recovery.is_some() || self.stop_reattach.is_some();
+        let enabled = has_payload && !awaiting_approval && !recovering;
+        let tooltip = if awaiting_approval {
             tr!("sidebar.status_approval")
+        } else if recovering {
+            tr!("runtime.stopping_pi")
         } else if has_payload {
             tr!(
                 "composer.shortcut_hint",
@@ -5051,7 +5060,11 @@ impl OrbitApp {
     /// status bar's transient messages, this stays up for the whole state.
     pub(super) fn run_status_strip(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let theme = *theme::get(cx);
-        if let Some(retry) = &self.retry_detail {
+        let health = match self.execution.status() {
+            status @ (SessionStatus::Finalizing | SessionStatus::Stalled | SessionStatus::Unresponsive) => Some(status),
+            _ => None,
+        };
+        if let Some(retry) = self.retry_detail.as_ref().filter(|_| health.is_none()) {
             let attempt = match retry.max {
                 Some(max) => tr!("runtime.attempt_of", attempt = retry.attempt, max = max),
                 None => tr!("runtime.attempt", attempt = retry.attempt),
@@ -5107,7 +5120,12 @@ impl OrbitApp {
                     .into_any_element(),
             );
         }
-        if self.is_compacting {
+        if self.is_compacting || health.is_some() {
+            let label = health.map_or_else(
+                || tr!("view.preparing_conversation_context"),
+                SessionStatus::label,
+            );
+            let color = if health.is_some() { theme.warning } else { theme.accent };
             return Some(
                 div()
                     .w_full()
@@ -5127,7 +5145,7 @@ impl OrbitApp {
                             .size(px(6.))
                             .flex_none()
                             .rounded_full()
-                            .bg(theme.accent),
+                            .bg(color),
                     )
                     .child(
                         div()
@@ -5135,7 +5153,7 @@ impl OrbitApp {
                             .min_w_0()
                             .text_size(TextSize::Small.px(&theme))
                             .text_color(theme.text_secondary)
-                            .child(tr!("view.preparing_conversation_context")),
+                            .child(label),
                     )
                     .into_any_element(),
             );
@@ -5632,7 +5650,7 @@ impl OrbitApp {
         }
         let theme = *theme::get(cx);
         let count = self.queue.len();
-        let only_steering = self.queue.follow_up.is_empty();
+        let only_steering = self.queue.active.follow_up.is_empty();
         // The label names the queue's dominant state in the app's 11px label
         // style; the full delivery sentence stays on the tooltip so the
         // header can be one quiet line.
@@ -5643,7 +5661,7 @@ impl OrbitApp {
         };
         let detail = if only_steering {
             tr!("view.steering_turn", count = count)
-        } else if self.queue.steering.is_empty() {
+        } else if self.queue.active.steering.is_empty() {
             tr!("view.queued_after_task", count = count)
         } else {
             tr!("view.steering_plus_followups", count = count)
@@ -5654,9 +5672,9 @@ impl OrbitApp {
             (QueueLane::Steer, tr!("view.queue_steer")),
             (QueueLane::FollowUp, tr!("view.queue_follow_up")),
         ] {
-            for (index, text) in self.queue.lane(lane).iter().enumerate() {
+            for (index, entry) in self.queue.active.lane(lane).iter().enumerate() {
                 let target = QueuedMessage { lane, index };
-                rows.push(self.queue_row(target, &kind, text, theme, cx));
+                rows.push(self.queue_row(target, &kind, entry, theme, cx));
             }
         }
 
@@ -5710,6 +5728,7 @@ impl OrbitApp {
                             IconButton::new("clear-queue", "icons/x.svg")
                                 .size(ButtonSize::Compact)
                                 .tip(tr!("view.clear_queue"))
+                                .disabled(self.queue.working() || self.is_stopping())
                                 .faded(&theme, |el| {
                                     el.debug_selector(|| "clear-queue".to_string()).on_mouse_up(
                                         MouseButton::Left,
@@ -5734,27 +5753,30 @@ impl OrbitApp {
         &self,
         target: QueuedMessage,
         kind: &str,
-        text: &str,
+        entry: &QueueEntry,
         theme: Theme,
         cx: &Context<Self>,
     ) -> AnyElement {
-        // The open editor, but only while its message is still queued: the
-        // target is an index into a list pi owns, so a delivery or a settle can
-        // strand it between events.
-        let edit = self
-            .queue_edit
-            .as_ref()
-            .filter(|edit| self.queued_message(edit.target).is_some());
+        let entry_id = entry.id;
+        let image_count = entry.images.len();
+        let edit = self.queue_edit.as_ref();
         let steer = target.lane == QueueLane::Steer;
         // Only one row is edited at a time, and its siblings' actions would
         // re-index under it, so they stay out of the way until it closes.
-        let actions_inert = edit.is_some();
+        let actions_inert = edit.is_some() || !self.queue.can_rebuild() || self.is_stopping();
         // Steering is already delivered before the next model call, so the
         // row that leads that lane is as early as the protocol can get.
         let can_promote = !(steer && target.index == 0);
         // One number for the row's element ids, steering rows first.
-        let slot = queue_row_slot(&self.queue, target);
-        let row_id = ElementId::NamedInteger("queue-row".into(), slot);
+        let slot = queue_row_slot(self.queue.active.steering.len(), target);
+        let row_id = ElementId::NamedInteger("queue-row".into(), entry_id);
+        let images = || {
+            div()
+                .flex_none()
+                .text_size(TextSize::XSmall.px(&theme))
+                .text_color(theme.text_secondary)
+                .child(tr!("view.queue_images", count = image_count))
+        };
 
         // The lane as a badge with the same glyph its send button wears, so
         // a queued row and the control that queued it match at a glance.
@@ -5778,9 +5800,10 @@ impl OrbitApp {
         );
 
         let body: AnyElement = match edit {
-            Some(edit) if edit.target == target => {
+            Some(edit) if edit.entry_id == entry_id => {
                 let draft = edit.input.read(cx).text();
-                let save_live = !draft.trim().is_empty();
+                let save_live = self.queue.can_rebuild() && !self.is_stopping()
+                    && (!draft.trim().is_empty() || image_count != 0);
                 div()
                     .flex_1()
                     .min_w_0()
@@ -5794,6 +5817,7 @@ impl OrbitApp {
                             .overflow_hidden()
                             .child(edit.input.clone()),
                     )
+                    .when(image_count != 0, |row| row.child(images()))
                     .child({
                         let save = IconButton::new(
                             ElementId::NamedInteger("queue-edit-save".into(), slot),
@@ -5841,12 +5865,16 @@ impl OrbitApp {
                         .text_size(TextSize::Small.px(&theme))
                         .line_height(theme.ui_px(16.))
                         .text_color(theme.text_primary)
-                        .child(queue_preview(text)),
+                        .child(if entry.text.is_empty() && image_count != 0 {
+                            tr!("view.queue_images", count = image_count)
+                        } else {
+                            queue_preview(&entry.text)
+                        }),
                 )
+                .when(image_count != 0 && !entry.text.is_empty(), |row| row.child(images()))
                 .when(!actions_inert, |row| {
                     row.child(
-                        // Two quiet icon actions sit at the row's right edge,
-                        // in the same register as the header's clear control.
+                        // Quiet icon actions sit in the same register as the header's clear control.
                         div()
                             .flex_none()
                             .flex()
@@ -5864,7 +5892,9 @@ impl OrbitApp {
                                         .on_mouse_up(
                                             MouseButton::Left,
                                             cx.listener(move |this, _, window, cx| {
-                                                this.begin_queue_edit(target, window, cx);
+                                                if this.queued_message(target).is_some_and(|row| row.id == entry_id) {
+                                                    this.begin_queue_edit(target, window, cx);
+                                                }
                                             }),
                                         )
                                 }),
@@ -5880,10 +5910,26 @@ impl OrbitApp {
                                     .on_mouse_up(
                                         &theme,
                                         cx.listener(move |this, _, _, cx| {
-                                            this.send_queued_now(target, cx)
+                                            if this.queued_message(target).is_some_and(|row| row.id == entry_id) {
+                                                this.send_queued_now(target, cx);
+                                            }
                                         }),
                                     )
                                     .debug_selector(move || format!("queue-row-{slot}-send-now")),
+                                )
+                            })
+                            .when(steer, |actions| {
+                                actions.child(
+                                    IconButton::new(
+                                        ElementId::NamedInteger("queue-delete".into(), entry_id),
+                                        "icons/x.svg",
+                                    )
+                                    .size(ButtonSize::Compact)
+                                    .tip(tr!("view.queue_delete_steer"))
+                                    .on_click(&theme, cx.listener(move |this, _, _, cx| {
+                                        this.delete_queued_steer(entry_id, cx);
+                                    }))
+                                    .debug_selector(move || format!("queue-row-{slot}-delete")),
                                 )
                             }),
                     )
@@ -6053,8 +6099,11 @@ impl OrbitApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.restore_queue_on_clear = false;
-        self.send(CommandBody::ClearQueue, "clear_queue");
+        if self.queue.working() || self.is_stopping() {
+            return;
+        }
+        self.queue.clear(QueueClear::Discard);
+        self.pump_queue(cx);
         cx.notify();
     }
 

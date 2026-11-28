@@ -14,6 +14,8 @@ import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import test, { beforeEach } from "node:test";
+import { EventEmitter } from "node:events";
+import { observeApprovals } from "../orbit-subagents-extension/index.js";
 
 import activate from "./index.js";
 import { OPTION_ALLOW_ONCE, OPTION_ALWAYS_ALLOW, OPTION_DENY } from "./policy.js";
@@ -32,12 +34,18 @@ beforeEach(() => {
   process.env.HOME = home;
 });
 
-function setMode(mode) {
-  fs.writeFileSync(path.join(home, ".orbit-pi", "access.json"), JSON.stringify({ mode }));
+function modeFile(id = "session-a") {
+  return path.join(home, ".orbit-pi", "access-sessions", `${id}.json`);
+}
+
+function setMode(mode, id = "session-a") {
+  fs.mkdirSync(path.dirname(modeFile(id)), { recursive: true });
+  fs.writeFileSync(modeFile(id), JSON.stringify({ mode }));
 }
 
 function allowFile() {
-  return path.join(home, ".orbit-pi", "access-allow.json");
+  fs.mkdirSync(path.dirname(modeFile()), { recursive: true });
+  return path.join(path.dirname(modeFile()), "session-a.allow.json");
 }
 
 function fakePi() {
@@ -57,6 +65,7 @@ function fakePi() {
 function fakeCtx({ hasUI = true } = {}) {
   return {
     hasUI,
+    sessionManager: { getSessionId: () => "session-a" },
     ui: {
       select: async (title, options) => {
         selectCalls += 1;
@@ -70,13 +79,14 @@ function fakeCtx({ hasUI = true } = {}) {
   };
 }
 
-function reviewContext({ verdict = "ALLOW", stopReason = "stop", complete } = {}) {
+function reviewContext(pi, { verdict = "ALLOW", stopReason = "stop", complete, raw = "Edit the example file" } = {}) {
+  pi.fire("input", { source: "rpc", text: raw });
   const model = { provider: "test-provider", id: "review-model" };
   const calls = [];
   const ctx = {
     ...fakeCtx(),
     model: { provider: "other", id: "session-model" },
-    sessionManager: { getBranch: () => [
+    sessionManager: { ...fakeCtx().sessionManager, getBranch: () => [
       { type: "message", message: { role: "user", content: "old request" } },
       { type: "message", message: { role: "user", content: "Edit the example file" } },
     ] },
@@ -98,10 +108,137 @@ function setReview(model, enabled = true) {
 
 const sampleEdit = { toolName: "edit", input: { path: "example.txt", oldText: "old", newText: "new" } };
 
+test("modes and remembered grants are isolated by session", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const a = fakeCtx();
+  const b = { ...fakeCtx(), sessionManager: { getSessionId: () => "session-b" } };
+  setMode("full-access");
+  selectResult = OPTION_DENY;
+  assert.equal(await pi.fire("tool_call", sampleEdit, a), undefined);
+  assert.equal((await pi.fire("tool_call", sampleEdit, b)).block, true);
+  setMode("supervised");
+  selectResult = OPTION_ALWAYS_ALLOW;
+  await pi.fire("tool_call", sampleEdit, a);
+  selectResult = OPTION_DENY;
+  assert.equal(await pi.fire("tool_call", sampleEdit, a), undefined);
+  assert.equal((await pi.fire("tool_call", sampleEdit, b)).block, true);
+  assert.equal(selectCalls, 3);
+});
+
+test("expanded slash commands are never sent for review", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const { ctx, calls, model } = reviewContext(pi, { raw: "/skill:example" });
+  setReview(model);
+  await pi.fire("tool_call", sampleEdit, ctx);
+  assert.equal(calls.length, 0);
+  assert.equal(selectCalls, 1);
+});
+
+test("an aborted review cancels the provider and skips fallback", async () => {
+  const pi = fakePi();
+  activate(pi);
+  let started;
+  const ready = new Promise((resolve) => { started = resolve; });
+  const { ctx, calls, model } = reviewContext(pi, { complete: () => {
+    started();
+    return new Promise(() => {});
+  } });
+  const controller = new AbortController();
+  ctx.signal = controller.signal;
+  setReview(model);
+  const result = pi.fire("tool_call", sampleEdit, ctx);
+  await ready;
+  controller.abort();
+  assert.equal((await result).block, true);
+  assert.equal(calls[0][2].signal.aborted, true);
+  assert.equal(selectCalls, 0);
+});
+
+test("review timeout falls back to human confirmation", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const pi = fakePi();
+  activate(pi);
+  let started;
+  const ready = new Promise((resolve) => { started = resolve; });
+  const { ctx, calls, model } = reviewContext(pi, { complete: () => {
+    started();
+    return new Promise(() => {});
+  } });
+  setReview(model);
+  const result = pi.fire("tool_call", sampleEdit, ctx);
+  await ready;
+  t.mock.timers.tick(11_999);
+  assert.equal(selectCalls, 0);
+  t.mock.timers.tick(1);
+  assert.equal(await result, undefined);
+  assert.equal(calls[0][2].signal.aborted, true);
+  assert.equal(selectCalls, 1);
+});
+
+test("simultaneous workers relay independently and cancellation releases the approval bar", async (t) => {
+  const parent = { ...fakePi(), events: new EventEmitter() };
+  activate(parent);
+  const { ctx, calls, model } = reviewContext(parent, { verdict: "ASK" });
+  setReview(model);
+  const shown = [];
+  const dismissed = [];
+  const pending = new EventEmitter();
+  ctx.ui.select = (title, options, { signal }) => new Promise((resolve) => {
+    assert.deepEqual(options, [OPTION_ALLOW_ONCE, OPTION_DENY]);
+    signal.addEventListener("abort", () => resolve(undefined), { once: true });
+    shown.push({ title, resolve });
+    pending.emit("show");
+  });
+  ctx.ui.setStatus = (key, title) => dismissed.push({ key, title });
+  const workers = ["alpha", "beta"].map((agent) => {
+    const pi = fakePi();
+    activate(pi);
+    const dir = fs.mkdtempSync(path.join(home, "approval-"));
+    const stop = observeApprovals(dir, (request, signal, resolve, accept) =>
+      parent.events.emit("orbit:child-approval", { request, ctx, signal, resolve, accept, agent }), 5);
+    t.after(stop);
+    const controller = new AbortController();
+    return { agent, pi, dir, controller, ctx: { ...fakeCtx({ hasUI: false }), signal: controller.signal } };
+  });
+  const fire = ({ pi, dir, ctx: childCtx, agent }, event = sampleEdit) => {
+    const env = { ORBIT_SUBAGENT_APPROVAL: dir, ORBIT_SUBAGENT_AGENT: agent,
+      ORBIT_SUBAGENT_CEILING: "edit", ORBIT_SUBAGENT_PARENT: "session-a" };
+    Object.assign(process.env, env);
+    try { return pi.fire("tool_call", event, childCtx); }
+    finally { for (const key of Object.keys(env)) delete process.env[key]; }
+  };
+  setMode("full-access", "session-b");
+  const results = workers.map((worker) => fire(worker));
+  await new Promise((resolve) => pending.once("show", resolve));
+  const first = workers.findIndex(({ agent }) => shown[0].title.includes(agent));
+  assert.ok(first >= 0);
+  const next = new Promise((resolve) => pending.once("show", resolve));
+  workers[first].controller.abort();
+  assert.equal((await results[first]).block, true);
+  await next;
+  assert.deepEqual(dismissed, [{ key: "orbit:approval-cancel", title: shown[0].title }]);
+  assert.match(shown[1].title, new RegExp(workers[1 - first].agent));
+  shown[1].resolve(OPTION_ALLOW_ONCE);
+  assert.equal(await results[1 - first], undefined);
+  assert.equal(calls.length, 2);
+  const live = workers[1 - first];
+  setMode("auto-accept-edits");
+  assert.equal(await fire(live), undefined);
+  setMode("full-access");
+  fs.writeFileSync(path.join(home, ".orbit-pi", "access-rules.json"), JSON.stringify({
+    rules: [{ scope: `agent:${live.agent}`, target: "edit", action: "deny" }],
+  }));
+  assert.match((await fire(live)).reason, /permission rule/);
+  assert.match((await fire(live, { toolName: "bash", input: {} })).reason, /cannot use bash/i);
+  assert.equal(shown.length, 2);
+});
+
 test("auto review is opt-in and uses only the selected model", async () => {
   const pi = fakePi();
   activate(pi);
-  const { ctx, calls, model } = reviewContext();
+  const { ctx, calls, model } = reviewContext(pi);
   setReview(model, false);
   await pi.fire("tool_call", sampleEdit, ctx);
   assert.equal(calls.length, 0);
@@ -120,7 +257,7 @@ test("auto review is opt-in and uses only the selected model", async () => {
 test("explicit Ask and Deny stay authoritative", async () => {
   const pi = fakePi();
   activate(pi);
-  const { ctx, calls, model } = reviewContext();
+  const { ctx, calls, model } = reviewContext(pi);
   setReview(model);
   for (const action of ["ask", "deny"]) {
     fs.writeFileSync(path.join(home, ".orbit-pi", "access-rules.json"), JSON.stringify({
@@ -139,12 +276,12 @@ test("indeterminate, incomplete, and failed reviews fall back to manual approval
   for (const opts of [{ verdict: "ASK" }, { verdict: "ALLOW with reservations" }, { stopReason: "length" }, {
     complete: () => { throw new Error("offline"); },
   }]) {
-    const { ctx, model, calls } = reviewContext(opts);
+    const { ctx, model, calls } = reviewContext(pi, opts);
     setReview(model);
     await pi.fire("tool_call", sampleEdit, ctx);
     assert.equal(calls.length, 1);
   }
-  const { ctx, calls } = reviewContext();
+  const { ctx, calls } = reviewContext(pi);
   setReview({ provider: "test-provider", id: "removed" });
   await pi.fire("tool_call", sampleEdit, ctx);
   assert.equal(calls.length, 0);
@@ -155,7 +292,7 @@ test("an in-flight verdict cannot outrun a newly saved Deny or a disabled switch
   const pi = fakePi();
   activate(pi);
   for (const change of ["disable", "deny"]) {
-    const { ctx, model, calls } = reviewContext({ complete: () => {
+    const { ctx, model, calls } = reviewContext(pi, { complete: () => {
       if (change === "disable") setReview(model, false);
       else fs.writeFileSync(path.join(home, ".orbit-pi", "access-rules.json"), JSON.stringify({
         rules: [{ scope: "any", target: "any", pattern: "", action: "deny" }],
@@ -326,7 +463,8 @@ test("a missing mode file behaves as supervised, not full-access", async () => {
 });
 
 test("a corrupt mode file behaves as supervised, not full-access", async () => {
-  fs.writeFileSync(path.join(home, ".orbit-pi", "access.json"), "{not json");
+  setMode("supervised");
+  fs.writeFileSync(modeFile(), "{not json");
   const pi = fakePi();
   activate(pi);
   await pi.fire("tool_call", { toolName: "edit", input: { path: "a" } }, fakeCtx());

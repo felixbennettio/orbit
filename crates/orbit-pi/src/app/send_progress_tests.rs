@@ -96,8 +96,7 @@ fn a_second_prompt_while_pending_queues_as_a_follow_up(cx: &mut gpui::TestAppCon
             app.submit_as("first".to_owned(), SendMode::FollowUp, cx);
             app.submit_as("second".to_owned(), SendMode::FollowUp, cx);
 
-            assert_eq!(app.queue.follow_up, vec!["second".to_owned()]);
-            assert_eq!(app.pending_follow_up.as_deref(), Some("second"));
+            assert!(app.queue.working(), "the follow-up is awaiting Pi's reply");
         });
     });
 }
@@ -141,8 +140,10 @@ fn the_alternate_send_takes_the_other_lane(cx: &mut gpui::TestAppContext) {
                 input.set_text("look at the tests first", cx)
             });
             app.send_composer_alternate(cx);
-            assert_eq!(app.queue.steering, ["look at the tests first"]);
-            assert!(app.queue.follow_up.is_empty(), "not queued behind the run");
+            assert!(app.queue.working());
+            app.queue.update(&serde_json::json!({"steering": ["look at the tests first"], "followUp": []}));
+            assert_eq!(app.queue.texts(QueueLane::Steer), ["look at the tests first"]);
+            assert!(app.queue.active.follow_up.is_empty(), "not queued behind the run");
             assert!(
                 app.input.read(cx).text().is_empty(),
                 "the composer is cleared"
