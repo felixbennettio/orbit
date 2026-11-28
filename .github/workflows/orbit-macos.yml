@@ -38,10 +38,12 @@ jobs:
           ORBIT_PI_AGENT_SESSION_MODULE="$RUNNER_TEMP/orbit-pi-contract/node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js" node --test scripts/test-pi-image-content.mjs
       - name: Test Orbit regressions
         run: |
-          for filter in file_link markdown_links editor_file auto_review queue_edit_tests stop_escalation_tests session_status session_park_tests pi_network pending_approval composer_draft_tests null_edit_result; do
-            cargo test --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin "$filter"
+          result=0
+          for filter in file_link markdown_links editor_file auto_review queue_edit_tests stop_escalation_tests session_status session_park_tests pi_network pending_approval composer_draft_tests null_edit_result retry; do
+            cargo test --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin "$filter" || result=1
           done
-          cargo test --locked --release -p orbit-rpc --target aarch64-apple-darwin --lib state_heartbeat
+          cargo test --locked --release -p orbit-rpc --target aarch64-apple-darwin --lib state_heartbeat || result=1
+          exit "$result"
       - name: Compile and verify arm64 binary
         id: compile
         run: |

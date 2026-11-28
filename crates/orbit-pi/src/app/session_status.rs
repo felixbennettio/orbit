@@ -291,6 +291,10 @@ impl SessionExecution {
                 self.terminal_end = false;
             }
             Event::TurnStart => {
+                // A new turn retires timed-out requests and the prior turn's terminal evidence.
+                self.pending_request = None;
+                self.terminal_message = false;
+                self.terminal_end = false;
                 // A queued turn may start within the same run.
                 if self.retry_failure.take().is_some() {
                     self.outcome = SessionStatus::Idle;
@@ -413,13 +417,6 @@ impl SessionExecution {
                         approval: ApprovalRequest::from_event(id.clone(), method, value).is_some(),
                     });
                 }
-            }
-            // A timed-out question has resumed on pi's side. Its next
-            // assistant turn retires the request even without a UI reply.
-            Event::TurnStart => {
-                self.pending_request = None;
-                self.terminal_message = false;
-                self.terminal_end = false;
             }
             Event::ProcessExited => {
                 let status = self.status();

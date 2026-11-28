@@ -13642,18 +13642,34 @@ mod tests {
 
     #[gpui::test]
     fn right_click_on_markdown_file_link_opens_file_menu(cx: &mut gpui::TestAppContext) {
+        struct FileLinkTestView {
+            state: TextSelectionState,
+            messages: Rc<RefCell<Vec<ChatMessage>>>,
+            scroller: MessageScrollerState,
+            handler: FileLinkHandler,
+        }
+
+        impl gpui::Render for FileLinkTestView {
+            fn render(&mut self, _: &mut Window, cx: &mut gpui::Context<Self>) -> impl IntoElement {
+                let view = test_view(self.state.clone(), self.messages.clone(), self.scroller.clone());
+                with_file_link_handler(self.handler.clone(), || render_transcript(view, cx))
+            }
+        }
+
         let cx = cx.add_empty_window();
         cx.update(|_, cx| cx.set_global(theme::Theme::for_id(theme::ThemeId::Orbit)));
         let state = Rc::new(RefCell::new(TextSelection::new()));
         let messages = test_messages();
-        messages.borrow_mut()[0].steps[0].text = "[notes](文档 (draft).md:12:3)".into();
-        let handler: FileLinkHandler = Rc::new(|_, _, _| {});
-        cx.draw(point(px(0.), px(0.)), gpui::size(px(900.), px(600.)), |_, cx| {
-            with_file_link_handler(handler, || {
-                render_transcript(test_view(state.clone(), messages, MessageScrollerState::new(2)), cx)
-                    .into_element()
+        messages.borrow_mut()[0].steps[0].text = "[notes](<文档 (draft).md:12:3>)".into();
+        let view = cx.update(|_, cx| {
+            cx.new(|_| FileLinkTestView {
+                state: state.clone(),
+                messages,
+                scroller: MessageScrollerState::new(2),
+                handler: Rc::new(|_, _, _| {}),
             })
         });
+        cx.draw(point(px(0.), px(0.)), gpui::size(px(900.), px(600.)), |_, _| view.clone());
         let position = {
             let state = state.borrow();
             let block = state.blocks.iter().find(|block| !block.links.is_empty()).unwrap();
