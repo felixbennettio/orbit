@@ -964,6 +964,17 @@ impl OrbitApp {
                 }
                 return;
             }
+            if self.settings_section == SettingsSection::ArchivedSessions {
+                let search = self.archived_sessions_search.read(cx);
+                if search.focus_handle(cx).is_focused(window) {
+                    // This search has no autocomplete. Let the global Tab
+                    // binding traverse the visible Settings controls.
+                    if !search.is_composing() {
+                        cx.propagate();
+                    }
+                    return;
+                }
+            }
         }
         // Only the main composer owns the completion menu — picker filter
         // inputs share the `Composer` key context but must never reach it. A

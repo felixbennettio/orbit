@@ -230,7 +230,11 @@ fn archived_sessions_keyboard_reaches_and_restores_the_last_row(cx: &mut gpui::T
         app
     });
     cx.simulate_resize(gpui::size(px(1200.), px(640.)));
-    cx.update(|window, cx| app.read(cx).archived_sessions_search.read(cx).focus(window));
+    cx.update(|window, cx| {
+        let search = app.read(cx).archived_sessions_search.read(cx);
+        search.focus(window);
+        assert!(search.focus_handle(cx).is_focused(window));
+    });
     cx.simulate_keystrokes("tab");
     cx.update(|window, cx| assert!(app.read(cx).archived_sessions_focus.is_focused(window)));
     cx.simulate_keystrokes("end");
