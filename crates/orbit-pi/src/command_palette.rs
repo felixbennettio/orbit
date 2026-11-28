@@ -649,6 +649,12 @@ impl CommandPalette {
                 "settings about version app",
             ),
             (
+                SettingsSection::ArchivedSessions,
+                "icons/archive.svg",
+                tr!("settings.archived_sessions"),
+                "archive archived sessions history unarchive restore conversations",
+            ),
+            (
                 SettingsSection::ReportBug,
                 "icons/github.svg",
                 tr!("settings.report_bug"),

@@ -173,6 +173,13 @@ impl OrbitApp {
         // A check describes a host by name; drop the ones for hosts that left.
         self.remote_host_checks
             .retain(|name, _| hosts.iter().any(|host| &host.name == name));
+        self.remote_sidebar_links = hosts
+            .iter()
+            .filter_map(|host| {
+                host.local_path()
+                    .map(|path| (host.name.clone(), sessions::canonical_workspace_path(&path)))
+            })
+            .collect();
         self.remote_hosts = hosts;
         self.remote_hosts_skipped = skipped;
     }

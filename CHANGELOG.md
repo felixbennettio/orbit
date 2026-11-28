@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Project and session archives.** Filter sidebar projects by All, Active, or Archived.
+  Use a project's menu to archive or restore it and keep its name, icon, and history.
+  Search and restore individual sessions in Settings → Archived sessions, including
+  sessions from projects that no longer appear in the sidebar.
+
 - **Continue after an API retry failure.** Once the session settles, Continue prepares a new message in an empty composer for review and sending. Copy diagnostics includes the outcome and available retry count.
 
 - **Pi network defaults.** Settings → Runtime exposes Pi’s model transport preference, HTTP idle timeout, WebSocket connection timeout, and agent retry attempts and delays. Clearing a retry field removes its user override and preserves provider retry settings. Changes apply to subsequent starts of local Pi processes, including the CLI.

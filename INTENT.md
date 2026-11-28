@@ -1146,6 +1146,20 @@ the reorder algebra, a persisted move, a refused cross-project move) and
 `sidebar_drag_tests` (the insert line paints only on the landing row) cover it;
 the drag gesture is unverified in the GUI.
 
+The sidebar's project archive stores an `archived` flag per canonical path in
+`workspaces.json`. The workspace record keeps its order, name, icon, tint, and
+added date. Older records without the flag are active. The persisted project
+filter defaults to Active. Selecting Archived clears the sidebar session search
+and exposes project headers even when the saved sessions view is flat or a
+project has no sessions. Project filtering applies before the local session
+filter and to linked remote groups. Archive all sessions continues to update
+`archived-sessions.json` independently.
+Settings → Archived sessions searches the full local pi session snapshot and
+restores a session by clearing its Orbit archive marker. The list supports arrow
+keys, Home and End, and Enter or Space to restore the selected row. Automatic
+retention can archive a restored session again if it still exceeds the configured
+age limit.
+
 The sidebar keeps the title, prompt preview, status/age, branch/divergence,
 provider/model marks, and pin/archive indicators. Flat mode and search name each
 row's workspace; grouped mode names it once in the project header, and a row there

@@ -169,6 +169,22 @@ impl OrbitApp {
         cx.notify();
     }
 
+    fn remote_sidebar_project(&self, host: &RemoteHost) -> Option<PathBuf> {
+        self.remote_sidebar_links
+            .get(&host.name)
+            .cloned()
+            .or_else(|| host.local_path())
+    }
+
+    fn remote_sidebar_host_visible(&self, project: Option<&Path>) -> bool {
+        match project {
+            Some(path) if self.workspaces.iter().any(|cwd| cwd == path) => {
+                self.project_visible(path)
+            }
+            _ => self.sidebar_project_filter != SidebarProjectFilter::Archived,
+        }
+    }
+
     /// The sidebar rows for the servers: a header per enabled host entry and,
     /// unless it is collapsed, its newest sessions.
     pub(super) fn remote_session_rows(&self) -> Vec<SideRow> {
@@ -176,7 +192,10 @@ impl OrbitApp {
         for (host, sessions) in
             remote_sessions::group(&self.remote_hosts, &self.remote_session_lists)
         {
-            rows.extend(self.remote_host_group_rows(host, &sessions));
+            let project = self.remote_sidebar_project(host);
+            if self.remote_sidebar_host_visible(project.as_deref()) {
+                rows.extend(self.remote_host_group_rows(host, &sessions));
+            }
         }
         rows
     }
@@ -222,14 +241,15 @@ impl OrbitApp {
         for (host, sessions) in
             remote_sessions::group(&self.remote_hosts, &self.remote_session_lists)
         {
-            let header = host
-                .local_path()
-                .map(|path| crate::sessions::workspace_label(&path))
-                .and_then(|label| {
-                    rows.iter().position(
-                        |row| matches!(row, SideRow::Workspace { label: l, .. } if *l == label),
-                    )
-                });
+            let project = self.remote_sidebar_project(host);
+            if !self.remote_sidebar_host_visible(project.as_deref()) {
+                continue;
+            }
+            let header = project.and_then(|project| {
+                rows.iter().position(
+                    |row| matches!(row, SideRow::Workspace { cwd, .. } if *cwd == project),
+                )
+            });
             let Some(header) = header else {
                 unlinked.extend(self.remote_host_group_rows(host, &sessions));
                 continue;

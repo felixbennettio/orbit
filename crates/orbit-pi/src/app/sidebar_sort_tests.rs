@@ -357,15 +357,14 @@ fn reorder_moves_a_group_before_or_after_its_target() {
     );
 }
 
-/// Folders that share a basename share one sidebar header, so they move as one
-/// block and keep their relative order inside it.
+/// Same-named folders are separate project actions and reorder independently.
 #[test]
-fn reorder_travels_duplicate_labels_together() {
+fn reorder_disambiguates_projects_with_duplicate_labels() {
     let workspaces = workspace_paths(&["/one/app", "/work/api", "/two/app", "/work/web"]);
 
     assert_eq!(
-        reorder_workspaces(&workspaces, "app", "web", true),
-        workspace_paths(&["/work/api", "/work/web", "/one/app", "/two/app"])
+        reorder_workspaces(&workspaces, "/one/app", "web", true),
+        workspace_paths(&["/work/api", "/two/app", "/work/web", "/one/app"])
     );
 }
 

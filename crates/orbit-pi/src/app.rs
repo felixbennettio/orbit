@@ -462,6 +462,7 @@ pub struct OrbitApp {
     /// Focus handle carrying the `Sidebar` key context while the sidebar is
     /// being keyboard-navigated (↑/↓/⏎/Esc).
     sidebar_focus: FocusHandle,
+    sidebar_project_filter_focus: [FocusHandle; 3],
     pub(crate) input: Entity<ComposerInput>,
     model_label: String,
     /// Pi model id of the active model (stable match key for the picker).
@@ -726,6 +727,11 @@ pub struct OrbitApp {
     settings_search: Entity<ComposerInput>,
     /// Re-render the settings surface as the search is typed.
     _settings_search_sub: Subscription,
+    archived_sessions_search: Entity<ComposerInput>,
+    _archived_sessions_search_sub: Subscription,
+    archived_sessions_list: ListState,
+    archived_sessions_focus: FocusHandle,
+    archived_sessions_cursor: usize,
     /// Sidebar session search. The field owns the text; `sidebar_query` mirrors
     /// it so the row builder and keyboard navigation filter without needing a
     /// context.
@@ -811,6 +817,8 @@ pub struct OrbitApp {
     /// persisted beside the project list. A workspace with no entry wears the
     /// default folder mark in the muted ink.
     workspace_marks: HashMap<PathBuf, WorkspaceMark>,
+    archived_workspaces: HashSet<PathBuf>,
+    sidebar_project_filter: SidebarProjectFilter,
     /// How workspace groups are ordered in the sidebar. Persisted alongside
     /// the project list; changing it re-sorts the UI and never touches pi.
     workspace_sort: WorkspaceSort,
@@ -1508,6 +1516,7 @@ pub struct OrbitApp {
     /// entries it skipped (with reasons), the open add/edit form, the row
     /// awaiting a remove confirmation, and each host's last connection check.
     remote_hosts: Vec<crate::remote_hosts::RemoteHost>,
+    remote_sidebar_links: HashMap<String, PathBuf>,
     remote_hosts_skipped: Vec<String>,
     remote_host_editor: Option<remote_hosts_ui::RemoteHostEditor>,
     /// Hands focus back to whatever opened `remote_host_editor` once it closes.
@@ -1950,6 +1959,23 @@ impl OrbitApp {
                 .with_wrap(false)
         });
         let settings_search_sub = cx.observe(&settings_search, |_, _, cx| cx.notify());
+        let archived_sessions_search = cx.new(|cx| {
+            ComposerInput::new(cx)
+                .with_element_id("archived-sessions-search")
+                .with_placeholder_key("sidebar.search_sessions")
+                .with_key_context("Composer Picker")
+                .with_max_lines(1)
+                .with_wrap(false)
+        });
+        archived_sessions_search
+            .read(cx)
+            .focus_handle(cx)
+            .tab_stop(true);
+        let archived_sessions_search_sub = cx.observe(&archived_sessions_search, |app, _, cx| {
+            app.archived_sessions_list.reset(0);
+            app.archived_sessions_cursor = 0;
+            cx.notify();
+        });
         // The sidebar's own search: one field over the session list, kept as a
         // mirrored string so the row builder and ⌘↑/↓ navigation agree on what
         // is visible without threading a context through both.
@@ -2533,6 +2559,7 @@ impl OrbitApp {
             project_drag: None,
             session_drag: None,
             sidebar_focus: cx.focus_handle().tab_stop(true),
+            sidebar_project_filter_focus: std::array::from_fn(|_| cx.focus_handle().tab_stop(true)),
             input,
             model_label: "…".into(),
             model_id: String::new(),
@@ -2638,6 +2665,11 @@ impl OrbitApp {
             wallpaper_preset_focus: cx.focus_handle().tab_stop(true),
             settings_search: settings_search.clone(),
             _settings_search_sub: settings_search_sub,
+            archived_sessions_search,
+            _archived_sessions_search_sub: archived_sessions_search_sub,
+            archived_sessions_list: ListState::new(0, ListAlignment::Top, px(300.)),
+            archived_sessions_focus: cx.focus_handle().tab_stop(true),
+            archived_sessions_cursor: 0,
             sidebar_search: sidebar_search.clone(),
             sidebar_query: String::new(),
             sidebar_shortcut_hints: false,
@@ -2681,6 +2713,8 @@ impl OrbitApp {
             workspaces: workspace_store.workspaces,
             workspace_added_at: workspace_store.added_at,
             workspace_marks: workspace_store.marks,
+            archived_workspaces: workspace_store.archived_workspaces,
+            sidebar_project_filter: workspace_store.project_filter,
             workspace_sort: workspace_store.sort,
             sidebar_group_by: workspace_store.group_by,
             sidebar_archived_filter: workspace_store.archived_filter,
@@ -2952,6 +2986,7 @@ impl OrbitApp {
             mcp_focus_pending: false,
             mcp_remove_confirm: None,
             remote_hosts: Vec::new(),
+            remote_sidebar_links: HashMap::new(),
             remote_hosts_skipped: Vec::new(),
             remote_host_editor: None,
             remote_host_editor_focus: ModalFocus::default(),
@@ -3445,6 +3480,8 @@ impl OrbitApp {
             workspaces: self.workspaces.clone(),
             added_at: self.workspace_added_at.clone(),
             marks: self.workspace_marks.clone(),
+            archived_workspaces: self.archived_workspaces.clone(),
+            project_filter: self.sidebar_project_filter,
             sort: self.workspace_sort,
             group_by: self.sidebar_group_by,
             archived_filter: self.sidebar_archived_filter,
@@ -3476,6 +3513,7 @@ impl OrbitApp {
             let remaining: HashSet<PathBuf> = self.workspaces.iter().cloned().collect();
             self.workspace_added_at.retain(|w, _| remaining.contains(w));
             self.workspace_marks.retain(|w, _| remaining.contains(w));
+            self.archived_workspaces.retain(|w| remaining.contains(w));
             self.persist_workspace_prefs();
         }
     }
@@ -3952,6 +3990,50 @@ fn workspaces_path() -> PathBuf {
     workspace_store_dir().join("workspaces.json")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum SidebarProjectFilter {
+    All,
+    #[default]
+    Active,
+    Archived,
+}
+
+impl SidebarProjectFilter {
+    const OPTIONS: [Self; 3] = [Self::All, Self::Active, Self::Archived];
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::All => "all",
+            Self::Active => "active",
+            Self::Archived => "archived",
+        }
+    }
+
+    fn from_key(key: &str) -> Self {
+        match key {
+            "all" => Self::All,
+            "archived" => Self::Archived,
+            _ => Self::Active,
+        }
+    }
+
+    fn includes(self, archived: bool) -> bool {
+        match self {
+            Self::All => true,
+            Self::Active => !archived,
+            Self::Archived => archived,
+        }
+    }
+
+    fn label_key(self) -> &'static str {
+        match self {
+            Self::All => "sidebar.project_filter_all",
+            Self::Active => "sidebar.project_filter_active",
+            Self::Archived => "sidebar.project_filter_archived",
+        }
+    }
+}
+
 /// The parsed workspaces store. Keeping `added_at` beside the path list gives
 /// [`WorkspaceSort::DateAdded`] a stable key across relaunches.
 #[derive(Debug)]
@@ -3959,6 +4041,8 @@ struct WorkspaceStore {
     workspaces: Vec<PathBuf>,
     added_at: HashMap<PathBuf, SystemTime>,
     marks: HashMap<PathBuf, WorkspaceMark>,
+    archived_workspaces: HashSet<PathBuf>,
+    project_filter: SidebarProjectFilter,
     sort: WorkspaceSort,
     /// How the sidebar groups sessions. A missing key keeps the default
     /// (workspace headers).
@@ -3976,6 +4060,8 @@ impl Default for WorkspaceStore {
             workspaces: Vec::new(),
             added_at: HashMap::new(),
             marks: HashMap::new(),
+            archived_workspaces: HashSet::new(),
+            project_filter: SidebarProjectFilter::default(),
             sort: WorkspaceSort::default(),
             group_by: SidebarGroupBy::default(),
             archived_filter: SidebarArchivedFilter::default(),
@@ -4026,6 +4112,11 @@ fn parse_workspace_store(value: &Value) -> WorkspaceStore {
                         }
                     })
             })
+            .unwrap_or_default(),
+        project_filter: value
+            .get("project_filter")
+            .and_then(Value::as_str)
+            .map(SidebarProjectFilter::from_key)
             .unwrap_or_default(),
         archived_filter: value
             .get("archived_filter")
@@ -4081,6 +4172,13 @@ fn parse_workspace_store(value: &Value) -> WorkspaceStore {
             }
             _ => continue,
         };
+        let archived = entry
+            .get("archived")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        if archived {
+            store.archived_workspaces.insert(path.clone());
+        }
         if store.workspaces.contains(&path) {
             continue;
         }
@@ -4138,6 +4236,9 @@ fn workspace_store_json(store: &WorkspaceStore) -> Value {
             if let Some(name) = mark.name {
                 entry.insert("name".into(), serde_json::json!(name));
             }
+            if store.archived_workspaces.contains(p) {
+                entry.insert("archived".into(), serde_json::json!(true));
+            }
             Value::Object(entry)
         })
         .collect();
@@ -4146,6 +4247,7 @@ fn workspace_store_json(store: &WorkspaceStore) -> Value {
         "sort": store.sort.as_str(),
         "group_by": store.group_by.as_str(),
         "archived_filter": store.archived_filter.as_str(),
+        "project_filter": store.project_filter.as_str(),
         "show_first_message": store.show_first_message,
         "show_updated": store.show_updated,
     })
@@ -4322,6 +4424,7 @@ struct SessionMenu {
 struct WorkspaceMenu {
     label: String,
     cwd: PathBuf,
+    archived: bool,
     /// Right-click origin in window coordinates (see [`SessionMenu::at`]).
     at: Option<Point<Pixels>>,
     /// The menu is showing the icon/tint picker instead of the action list.
@@ -4357,6 +4460,7 @@ pub(crate) enum SettingsSection {
     Agent,
     Worktrees,
     GitAccounts,
+    ArchivedSessions,
     Providers,
     Skills,
     Subagents,
@@ -4882,6 +4986,8 @@ mod permissions_ui_tests;
 mod popup_layout_tests;
 #[cfg(test)]
 mod process_exit_cleanup_tests;
+#[cfg(test)]
+mod project_archive_tests;
 #[cfg(test)]
 mod queue_edit_tests;
 #[cfg(test)]

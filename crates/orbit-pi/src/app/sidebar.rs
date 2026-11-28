@@ -270,12 +270,21 @@ fn session_row_key(
     }
 }
 
-/// One group per listed project, in the order the user added them — an
-/// empty project still gets a header (and its `+`) so a task can start
-/// there. Groups are keyed by label, so two paths with the same basename
-/// share one header (the first listed path wins). Attaches each session to
-/// its project; a folder that is not listed simply finds no group. Used by
-/// [`build_sidebar_rows`].
+/// Disambiguate same-named folders so each canonical project has its own actions.
+fn project_group_key(path: &Path, workspaces: &[PathBuf]) -> String {
+    let label = sessions::workspace_label(path);
+    if workspaces
+        .iter()
+        .any(|other| other != path && sessions::workspace_label(other) == label)
+    {
+        path.to_string_lossy().into_owned()
+    } else {
+        label
+    }
+}
+
+/// One group per listed project, in the order the user added them. An empty
+/// project still gets a header, and sessions in unlisted folders are omitted.
 fn sidebar_groups(
     sessions: &[SessionInfo],
     workspaces: &[PathBuf],
@@ -284,17 +293,13 @@ fn sidebar_groups(
     pinned: &HashSet<PathBuf>,
     session_ranks: &HashMap<PathBuf, usize>,
 ) -> Vec<(String, PathBuf, Vec<usize>)> {
-    let mut groups: Vec<(String, PathBuf, Vec<usize>)> = Vec::new();
-    for ws in workspaces {
-        let label = sessions::workspace_label(ws);
-        if groups.iter().any(|(l, _, _)| *l == label) {
-            continue;
-        }
-        groups.push((label, ws.clone(), Vec::new()));
-    }
+    let mut groups: Vec<(String, PathBuf, Vec<usize>)> = workspaces
+        .iter()
+        .map(|ws| (project_group_key(ws, workspaces), ws.clone(), Vec::new()))
+        .collect();
     for (ix, session) in sessions.iter().enumerate() {
-        let label = sessions::workspace_label(&session.cwd);
-        if let Some((_, _, ixs)) = groups.iter_mut().find(|(l, _, _)| *l == label) {
+        let cwd = normalize_workspace_path(&session.cwd.to_string_lossy());
+        if let Some((_, _, ixs)) = groups.iter_mut().find(|(_, path, _)| *path == cwd) {
             ixs.push(ix);
         }
     }
@@ -744,7 +749,7 @@ pub(crate) fn order_workspaces_by_labels(
     workspaces: &[PathBuf],
     labels: &[String],
 ) -> Vec<PathBuf> {
-    let label_of = |path: &PathBuf| crate::sessions::workspace_label(path);
+    let label_of = |path: &PathBuf| project_group_key(path, workspaces);
     let mut ordered: Vec<PathBuf> = Vec::with_capacity(workspaces.len());
     for label in labels {
         ordered.extend(
@@ -764,9 +769,8 @@ pub(crate) fn order_workspaces_by_labels(
 }
 
 /// Move the `moving` project group so it lands before (or after) the `target`
-/// group, returning the new project list. Groups are the unit the sidebar
-/// shows: two folders with the same basename share one header, so they travel
-/// together and keep their relative order.
+/// group, returning the new project list. The displayed project keys
+/// distinguish folders with the same basename.
 ///
 /// An unknown label, or moving a group onto itself, returns the list unchanged
 /// — the caller compares and skips the write.
@@ -781,7 +785,7 @@ pub(crate) fn reorder_workspaces(
     }
     let mut labels: Vec<String> = Vec::new();
     for path in workspaces {
-        let label = crate::sessions::workspace_label(path);
+        let label = project_group_key(path, workspaces);
         if !labels.contains(&label) {
             labels.push(label);
         }
@@ -1664,7 +1668,7 @@ pub(crate) fn render_side_row(
                     .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                         let label = label_for_click.clone();
                         this_toggle.update(cx, |app, cx| {
-                            let working = app.workspace_label();
+                            let working = app.sidebar_working_group();
                             toggle_workspace_group(
                                 label,
                                 &working,
@@ -1688,6 +1692,7 @@ pub(crate) fn render_side_row(
                                 let menu = WorkspaceMenu {
                                     label: label.clone(),
                                     cwd: cwd.clone(),
+                                    archived: app.archived_workspaces.contains(&cwd),
                                     at: Some(event.position),
                                     picker: false,
                                     confirm_delete: false,
@@ -2525,6 +2530,7 @@ pub(crate) enum RowMenuItem {
     Worktrees,
     RenameProject,
     IconAndColor,
+    ArchiveProject,
     ArchiveSessions,
     RemoveProject,
     DeleteProjectFiles,
@@ -2549,6 +2555,7 @@ impl RowMenuItem {
             Self::Worktrees => "wm-worktrees",
             Self::RenameProject => "wm-rename",
             Self::IconAndColor => "wm-icon-color",
+            Self::ArchiveProject => "wm-archive-project",
             Self::ArchiveSessions => "wm-archive",
             Self::RemoveProject => "wm-delete",
             Self::DeleteProjectFiles => "wm-delete-files",
@@ -2585,6 +2592,7 @@ fn workspace_menu_items(menu: &WorkspaceMenu) -> Vec<(RowMenuItem, bool)> {
         (RowMenuItem::Worktrees, true),
         (RowMenuItem::RenameProject, true),
         (RowMenuItem::IconAndColor, true),
+        (RowMenuItem::ArchiveProject, true),
         (RowMenuItem::ArchiveSessions, true),
         (RowMenuItem::RemoveProject, true),
         (RowMenuItem::DeleteProjectFiles, true),
@@ -2897,6 +2905,7 @@ pub(crate) fn workspace_menu_button(
             let menu = WorkspaceMenu {
                 label: label_for_click.clone(),
                 cwd: cwd_for_click.clone(),
+                archived: app.archived_workspaces.contains(&cwd_for_click),
                 at: None,
                 picker: false,
                 confirm_delete: false,
@@ -3305,6 +3314,19 @@ pub(crate) fn workspace_menu_popup(
                 this.clone(),
                 lit == Some("wm-icon-color"),
                 |app, _, cx| app.on_workspace_open_picker(cx),
+            ))
+            .child(workspace_menu_item(
+                "wm-archive-project",
+                "icons/archive.svg",
+                if menu.archived {
+                    tr!("sidebar.restore_project")
+                } else {
+                    tr!("sidebar.archive_project")
+                },
+                theme,
+                this.clone(),
+                lit == Some("wm-archive-project"),
+                |app, _, cx| app.on_workspace_archive_project(cx),
             ))
             .child(workspace_menu_item(
                 "wm-archive",
@@ -4856,6 +4878,146 @@ impl OrbitApp {
         cx.notify();
     }
 
+    pub(super) fn empty_filtered_projects(&self, theme: Theme) -> AnyElement {
+        let title = if self.sidebar_project_filter == SidebarProjectFilter::Archived {
+            tr!("sidebar.no_archived_projects")
+        } else {
+            tr!("sidebar.no_active_projects")
+        };
+        crate::ui::feedback::empty_state(
+            theme,
+            "icons/archive.svg",
+            &title,
+            None,
+            crate::ui::feedback::EmptyFill::Grow,
+        )
+    }
+
+    pub(super) fn render_sidebar_project_filter(
+        &self,
+        theme: Theme,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let this = cx.entity();
+        div()
+            .px(DynamicSpacing::Base12.px(&theme))
+            .py(DynamicSpacing::Base04.px(&theme))
+            .flex()
+            .flex_col()
+            .gap(DynamicSpacing::Base02.px(&theme))
+            .child(
+                div()
+                    .text_size(TextSize::XSmall.px(&theme))
+                    .text_color(theme.text_muted)
+                    .child(tr!("sidebar.filter_projects")),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap(DynamicSpacing::Base04.px(&theme))
+                    .children(
+                        SidebarProjectFilter::OPTIONS
+                            .into_iter()
+                            .zip(&self.sidebar_project_filter_focus)
+                            .map(|(filter, focus)| {
+                                let this = this.clone();
+                                let selected = filter == self.sidebar_project_filter;
+                                Button::new(
+                                    format!("sidebar-project-filter-{}", filter.as_str()),
+                                    if selected {
+                                        ButtonVariant::Secondary
+                                    } else {
+                                        ButtonVariant::Ghost
+                                    },
+                                )
+                                .size(ButtonSize::Default)
+                                .label(tr!(filter.label_key()))
+                                .focus(focus)
+                                .on_click(
+                                    &theme,
+                                    move |_, _, cx| {
+                                        this.update(cx, |app, cx| {
+                                            app.set_sidebar_project_filter(filter, cx)
+                                        });
+                                    },
+                                )
+                            }),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    pub(super) fn set_sidebar_project_filter(
+        &mut self,
+        filter: SidebarProjectFilter,
+        cx: &mut Context<Self>,
+    ) {
+        // A session search replaces project headers with a flat result list.
+        // Selecting Archived brings those headers (and Restore project) back.
+        let cleared_search = filter == SidebarProjectFilter::Archived
+            && !self.sidebar_search.read(cx).text().is_empty();
+        if cleared_search {
+            self.sidebar_query.clear();
+            self.sidebar_search.update(cx, |input, cx| input.clear(cx));
+        }
+        if self.sidebar_project_filter != filter {
+            self.sidebar_project_filter = filter;
+            self.persist_workspace_prefs();
+        } else if !cleared_search {
+            return;
+        }
+        self.reset_sidebar_project_view(cx);
+    }
+
+    pub(super) fn set_workspace_archived(
+        &mut self,
+        cwd: &Path,
+        archived: bool,
+        cx: &mut Context<Self>,
+    ) {
+        // The header identifies a stored record even if the path now points
+        // through a symlink. Resolve aliases only for non-listed input.
+        let cwd = if self.workspaces.iter().any(|path| path == cwd) {
+            cwd.to_path_buf()
+        } else {
+            sessions::canonical_workspace_path(cwd)
+        };
+        if !self.workspaces.contains(&cwd) {
+            return;
+        }
+        let changed = if archived {
+            self.archived_workspaces.insert(cwd)
+        } else {
+            self.archived_workspaces.remove(&cwd)
+        };
+        if changed {
+            self.persist_workspace_prefs();
+            self.reset_sidebar_project_view(cx);
+        }
+    }
+
+    fn on_workspace_archive_project(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.workspace_menu.take() else {
+            return;
+        };
+        let archived = !self.archived_workspaces.contains(&menu.cwd);
+        self.set_workspace_archived(&menu.cwd, archived, cx);
+        cx.notify();
+    }
+
+    fn reset_sidebar_project_view(&mut self, cx: &mut Context<Self>) {
+        self.session_menu = None;
+        self.workspace_menu = None;
+        self.sidebar_cursor = None;
+        self.project_drag = None;
+        self.session_drag = None;
+        self.clear_session_card(cx);
+        let count = self.sidebar_list.item_count();
+        self.sidebar_list.splice(0..count, 0);
+        cx.notify();
+    }
+
     /// Open (or toggle closed) the row-actions popup for a workspace header.
     pub(super) fn toggle_workspace_menu(
         &mut self,
@@ -4944,7 +5106,7 @@ impl OrbitApp {
         let paths: Vec<PathBuf> = self
             .sidebar_sessions()
             .into_iter()
-            .filter(|session| sessions::workspace_label(&session.cwd) == menu.label)
+            .filter(|session| normalize_workspace_path(&session.cwd.to_string_lossy()) == menu.cwd)
             .map(|session| session.path)
             .collect();
         let archived = crate::archive::add_all(&paths);
@@ -5067,6 +5229,37 @@ impl OrbitApp {
 
     // ── keyboard navigation ───────────────────────────────────────────
 
+    pub(super) fn project_visible(&self, cwd: &Path) -> bool {
+        self.sidebar_project_filter
+            .includes(self.archived_workspaces.contains(cwd))
+    }
+
+    fn sidebar_working_group(&self) -> String {
+        self.current_workspace.as_deref().map_or_else(
+            || self.workspace_label(),
+            |cwd| project_group_key(cwd, &self.workspaces),
+        )
+    }
+
+    pub(super) fn sidebar_local_sessions(&self) -> Vec<SessionInfo> {
+        self.sidebar_sessions()
+            .into_iter()
+            .filter(|session| {
+                self.project_visible(&normalize_workspace_path(&session.cwd.to_string_lossy()))
+            })
+            .collect()
+    }
+
+    pub(super) fn sidebar_grouping(&self) -> SidebarGroupBy {
+        // The Archived view always exposes project headers, including those
+        // without sessions. Returning to Active or All restores the saved grouping.
+        if self.sidebar_project_filter == SidebarProjectFilter::Archived {
+            SidebarGroupBy::Workspace
+        } else {
+            self.sidebar_group_by
+        }
+    }
+
     /// The sidebar rows as currently laid out — grouped by workspace, or one
     /// flat list when grouping is off. Shared by the render path and keyboard
     /// navigation so the cursor can never point at a row the user cannot see.
@@ -5075,7 +5268,7 @@ impl OrbitApp {
         sessions: &[SessionInfo],
         pinned: &HashSet<PathBuf>,
     ) -> Vec<SideRow> {
-        let working = self.workspace_label();
+        let working = self.sidebar_working_group();
         let running: HashSet<PathBuf> = self
             .lives
             .iter()
@@ -5088,7 +5281,8 @@ impl OrbitApp {
         // Arranged session order, read once per build (a snapshot of a small
         // Orbit-owned store; never pi's files).
         let session_ranks: HashMap<PathBuf, usize> = crate::session_order::ranks();
-        let mut rows = match self.sidebar_group_by {
+        let grouping = self.sidebar_grouping();
+        let mut rows = match grouping {
             // A search result set is one flat list: the query already decided
             // what is visible, and a group header per single match is noise.
             _ if !self.sidebar_query.is_empty() => {
@@ -5122,7 +5316,16 @@ impl OrbitApp {
         // to a listed project lists inside that project's group. A search
         // filters local sessions only, so they step aside while one is typed.
         if self.sidebar_query.is_empty() {
-            if self.sidebar_group_by == SidebarGroupBy::Workspace {
+            if grouping == SidebarGroupBy::Workspace {
+                // Derive group keys from the full list so a project keeps its
+                // collapse and session order when its same-named neighbor hides.
+                let mut visible = true;
+                rows.retain(|row| {
+                    if let SideRow::Workspace { cwd, .. } = row {
+                        visible = self.project_visible(cwd);
+                    }
+                    visible
+                });
                 self.place_remote_session_rows(&mut rows);
             } else {
                 rows.extend(self.remote_session_rows());
@@ -5134,7 +5337,7 @@ impl OrbitApp {
     /// The same filtered session snapshot used by rendering and navigation.
     pub(super) fn sidebar_sessions_filtered(&self) -> Vec<SessionInfo> {
         filter_sidebar_sessions(
-            self.sidebar_sessions(),
+            self.sidebar_local_sessions(),
             self.sidebar_archived_filter,
             &crate::archive::all().paths(),
             &self.sidebar_query,
@@ -5166,6 +5369,7 @@ impl OrbitApp {
             &crate::session_order::ranks(),
         )
         .into_iter()
+        .filter(|(_, cwd, _)| self.project_visible(cwd))
         .map(|(label, _, _)| label)
         .collect()
     }
@@ -5248,7 +5452,13 @@ impl OrbitApp {
     ) {
         // Pin the displayed order first: from here on the stored list is what
         // the user is looking at, with the move applied.
-        let base = order_workspaces_by_labels(&self.workspaces, &self.project_group_order());
+        let displayed = self.project_group_order();
+        if !displayed.iter().any(|label| label == moving)
+            || !displayed.iter().any(|label| label == target)
+        {
+            return;
+        }
+        let base = order_workspaces_by_labels(&self.workspaces, &displayed);
         let next = reorder_workspaces(&base, moving, target, after);
         // The displayed order is the reference: a move that would not change
         // what the user sees changes nothing at all — no write, and no sort
@@ -5257,7 +5467,22 @@ impl OrbitApp {
             cx.notify();
             return;
         }
-        self.workspaces = next;
+        let mut next = next
+            .into_iter()
+            .filter(|path| self.project_visible(path))
+            .collect::<Vec<_>>()
+            .into_iter();
+        let visible: HashSet<_> = base
+            .into_iter()
+            .filter(|path| self.project_visible(path))
+            .collect();
+        for path in &mut self.workspaces {
+            if visible.contains(path) {
+                if let Some(replacement) = next.next() {
+                    *path = replacement;
+                }
+            }
+        }
         if self.workspace_sort != WorkspaceSort::Manual {
             self.workspace_sort = WorkspaceSort::Manual;
             self.toast_info(tr!("sidebar.project_order_manual"));
@@ -5295,7 +5520,7 @@ impl OrbitApp {
     /// grouped list, where every row sits in a project block. A flat, Recent
     /// or search list orders by recency and offers no session drag or move.
     pub(super) fn sessions_reorderable(&self) -> bool {
-        self.sidebar_group_by == SidebarGroupBy::Workspace && self.sidebar_query.is_empty()
+        self.sidebar_grouping() == SidebarGroupBy::Workspace && self.sidebar_query.is_empty()
     }
 
     /// Whether the session row has a neighbour above / below inside its
@@ -5308,7 +5533,7 @@ impl OrbitApp {
         let Some(session) = sessions.iter().find(|session| session.path == path) else {
             return (false, false);
         };
-        let label = sessions::workspace_label(&session.cwd);
+        let label = project_group_key(&session.cwd, &self.workspaces);
         let order = self.group_session_order(&label, &sessions);
         match order.iter().position(|candidate| candidate == path) {
             Some(ix) => (ix > 0, ix + 1 < order.len()),
@@ -5328,17 +5553,17 @@ impl OrbitApp {
         let pointer = event.event.position;
         let sessions = self.sidebar_sessions_filtered();
         let rows = self.sidebar_rows(&sessions, &crate::pins::all().paths());
-        let label = sessions
+        let cwd = sessions
             .iter()
             .find(|session| session.path == drag.path)
-            .map(|session| sessions::workspace_label(&session.cwd));
-        let target = label.as_deref().and_then(|label| {
+            .map(|session| &session.cwd);
+        let target = cwd.and_then(|cwd| {
             rows.iter().enumerate().find_map(|(ix, row)| {
                 let SideRow::Session(session_ix) = row else {
                     return None;
                 };
                 let session = sessions.get(*session_ix)?;
-                if session.path == drag.path || sessions::workspace_label(&session.cwd) != label {
+                if session.path == drag.path || &session.cwd != cwd {
                     return None;
                 }
                 self.sidebar_list
@@ -5395,13 +5620,13 @@ impl OrbitApp {
         let Some(moving_session) = sessions.iter().find(|session| session.path == moving) else {
             return;
         };
-        let label = sessions::workspace_label(&moving_session.cwd);
-        let target_label = sessions
+        let label = project_group_key(&moving_session.cwd, &self.workspaces);
+        let target_cwd = sessions
             .iter()
             .find(|session| session.path == target)
-            .map(|session| sessions::workspace_label(&session.cwd));
+            .map(|session| &session.cwd);
         // A session belongs to its folder: never reorder across projects.
-        if target_label.as_deref() != Some(label.as_str()) {
+        if target_cwd != Some(&moving_session.cwd) {
             return;
         }
         let order = self.group_session_order(&label, &sessions);
@@ -5420,7 +5645,7 @@ impl OrbitApp {
         let Some(session) = sessions.iter().find(|session| session.path == moving) else {
             return;
         };
-        let label = sessions::workspace_label(&session.cwd);
+        let label = project_group_key(&session.cwd, &self.workspaces);
         let order = self.group_session_order(&label, &sessions);
         let Some(ix) = order.iter().position(|candidate| candidate == moving) else {
             return;
@@ -5857,6 +6082,7 @@ impl OrbitApp {
             }
             RowMenuItem::RenameProject => self.on_workspace_rename(window, cx),
             RowMenuItem::IconAndColor => self.on_workspace_open_picker(cx),
+            RowMenuItem::ArchiveProject => self.on_workspace_archive_project(cx),
             RowMenuItem::ArchiveSessions => self.on_workspace_archive_sessions(cx),
             RowMenuItem::RemoveProject => self.on_workspace_delete(cx),
             RowMenuItem::DeleteProjectFiles => self.on_workspace_delete_files_request(cx),
@@ -5904,6 +6130,7 @@ impl OrbitApp {
                 let mut menu = WorkspaceMenu {
                     label: label.clone(),
                     cwd: cwd.clone(),
+                    archived: self.archived_workspaces.contains(cwd),
                     at: None,
                     picker: false,
                     confirm_delete: false,
@@ -5940,6 +6167,14 @@ impl OrbitApp {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(ix) = self
+            .sidebar_project_filter_focus
+            .iter()
+            .position(|focus| focus.is_focused(window))
+        {
+            self.set_sidebar_project_filter(SidebarProjectFilter::OPTIONS[ix], cx);
+            return;
+        }
         if self.row_menu_confirm(window, cx) {
             cx.notify();
             return;
@@ -5963,7 +6198,7 @@ impl OrbitApp {
                 self.input.read(cx).focus(window);
             }
             SideRow::Workspace { label, .. } => {
-                let working = self.workspace_label();
+                let working = self.sidebar_working_group();
                 toggle_workspace_group(
                     label.clone(),
                     &working,
@@ -6090,7 +6325,7 @@ impl OrbitApp {
     }
 
     /// Keep the cursor inside the rows after one collapses the list under it.
-    fn clamp_sidebar_cursor(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn clamp_sidebar_cursor(&mut self, cx: &mut Context<Self>) {
         let count = self.sidebar_rows_for_nav().len();
         self.sidebar_cursor = self.sidebar_cursor.and_then(|ix| clamp_cursor(ix, count));
         cx.notify();

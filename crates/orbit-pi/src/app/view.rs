@@ -275,7 +275,7 @@ impl Render for OrbitApp {
         // when its file is not on disk yet. Apply both filters before building
         // rows so their indices match the sessions rendered and navigated;
         // unfiltered sessions still drive the workspace status glyphs.
-        let all_sessions = self.sidebar_sessions();
+        let all_sessions = self.sidebar_local_sessions();
         let archived_set: HashSet<PathBuf> = crate::archive::all().paths();
         let sidebar_sessions = filter_sidebar_sessions(
             all_sessions.clone(),
@@ -340,7 +340,9 @@ impl Render for OrbitApp {
                         .get(workspace)
                         .cloned()
                         .unwrap_or_default();
-                    let status = if Some(workspace.as_path()) == self.current_workspace.as_deref() {
+                    let status = if self.archived_workspaces.contains(workspace) {
+                        workspace_mark::WorkspaceStatus::Archived
+                    } else if Some(workspace.as_path()) == self.current_workspace.as_deref() {
                         workspace_mark::WorkspaceStatus::Current
                     } else if running_workspaces.contains(workspace) {
                         workspace_mark::WorkspaceStatus::Running
@@ -956,6 +958,7 @@ impl Render for OrbitApp {
                                     )),
                             )
                             .child(self.sidebar_create_actions(theme, cx))
+                            .child(self.render_sidebar_project_filter(theme, cx))
                             // session list (scrolls), grouped by workspace — or
                             // one flat list when grouping is off. The section
                             // header stays mounted either way so the view
@@ -986,7 +989,7 @@ impl Render for OrbitApp {
                                                     .text_size(TextSize::Small.px(&theme))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(theme.text_muted)
-                                                    .child(match self.sidebar_group_by {
+                                                    .child(match self.sidebar_grouping() {
                                                         SidebarGroupBy::OneList => {
                                                             tr!("sidebar.all_sessions")
                                                         }
@@ -1024,15 +1027,26 @@ impl Render for OrbitApp {
                                             ),
                                     )
                                     .child(if side_rows.is_empty() {
-                                        if self.sidebar_query.is_empty() {
-                                            empty_sessions_state(theme, cx.entity())
-                                                .into_any_element()
-                                        } else {
+                                        if !self.sidebar_query.is_empty() {
                                             empty_search_state(
                                                 &theme,
                                                 &self.sidebar_query,
                                                 self.sidebar_search.clone(),
                                             )
+                                        } else if self.sidebar_project_filter
+                                            == SidebarProjectFilter::Archived
+                                            || (self.sidebar_project_filter
+                                                == SidebarProjectFilter::Active
+                                                && !self.workspaces.is_empty()
+                                                && self
+                                                    .workspaces
+                                                    .iter()
+                                                    .all(|cwd| !self.project_visible(cwd)))
+                                        {
+                                            self.empty_filtered_projects(theme)
+                                        } else {
+                                            empty_sessions_state(theme, cx.entity())
+                                                .into_any_element()
                                         }
                                     } else {
                                         div()

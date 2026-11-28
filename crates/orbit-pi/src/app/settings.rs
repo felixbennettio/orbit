@@ -20,6 +20,26 @@ use crate::ui::banner::{Banner, BannerTone};
 use crate::ui::style::surface::SurfaceExt;
 use gpui::{canvas, Bounds, DispatchPhase, Div, Hitbox, HitboxBehavior, MouseMoveEvent, Stateful};
 
+pub(super) fn archived_session_matches<'a>(
+    sessions: &'a [SessionInfo],
+    archived: &HashSet<PathBuf>,
+    query: &str,
+) -> Vec<&'a SessionInfo> {
+    let query = query.trim().to_lowercase();
+    sessions
+        .iter()
+        .filter(|session| {
+            archived.contains(&session.path)
+                && (super::sidebar::session_matches(session, &query)
+                    || session
+                        .cwd
+                        .to_string_lossy()
+                        .to_lowercase()
+                        .contains(&query))
+        })
+        .collect()
+}
+
 /// The pinned GPUI release (`crates/orbit-pi/Cargo.toml`), shown on About.
 const GPUI_VERSION: &str = "0.2.2";
 
@@ -187,6 +207,11 @@ const SETTINGS_SECTIONS: &[(SettingsSection, &str, &str)] = &[
         "settings.privacy",
     ),
     (
+        SettingsSection::ArchivedSessions,
+        "icons/archive.svg",
+        "settings.archived_sessions",
+    ),
+    (
         SettingsSection::Runtime,
         "icons/server-stack.svg",
         "settings.runtime",
@@ -247,6 +272,11 @@ const SETTINGS_SECTIONS: &[(SettingsSection, &str, &str)] = &[
 /// It lives beside the nav so a new section has one obvious place to
 /// register its searchable rows.
 const SETTINGS_SEARCH_INDEX: &[(SettingsSection, &str, &str)] = &[
+    (
+        SettingsSection::ArchivedSessions,
+        "settings.archived_sessions",
+        "archive archived sessions history unarchive restore conversations",
+    ),
     (
         SettingsSection::GitAccounts,
         "git_accounts.title",
@@ -989,29 +1019,185 @@ impl OrbitApp {
                     ),
             )
             .child(
-                div()
-                    .id("settings-content")
-                    .debug_selector(|| "settings-content".to_string())
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .max_w(px(CONTENT_MAX_W))
-                    .mx_auto()
-                    .overflow_y_scroll()
-                    .child(
-                        div()
-                            .w_full()
-                            .px(DynamicSpacing::Base24.px(&theme))
-                            .pt(DynamicSpacing::Base20.px(&theme))
-                            .pb(DynamicSpacing::Base24.px(&theme))
-                            .flex()
-                            .flex_col()
-                            .gap(DynamicSpacing::Base20.px(&theme))
-                            .children(self.error_banner(theme, cx))
-                            .children(self.settings_rows(&this, theme, cx)),
-                    ),
+                if self.settings_section == SettingsSection::ArchivedSessions {
+                    self.archived_sessions_body(theme, this.clone(), cx)
+                } else {
+                    div()
+                        .id("settings-content")
+                        .debug_selector(|| "settings-content".to_string())
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .max_w(px(CONTENT_MAX_W))
+                        .mx_auto()
+                        .overflow_y_scroll()
+                        .child(
+                            div()
+                                .w_full()
+                                .px(DynamicSpacing::Base24.px(&theme))
+                                .pt(DynamicSpacing::Base20.px(&theme))
+                                .pb(DynamicSpacing::Base24.px(&theme))
+                                .flex()
+                                .flex_col()
+                                .gap(DynamicSpacing::Base20.px(&theme))
+                                .children(self.error_banner(theme, cx))
+                                .children(self.settings_rows(&this, theme, cx)),
+                        )
+                        .into_any_element()
+                },
             )
             .into_any_element()
+    }
+
+    fn archived_sessions_body(
+        &self,
+        theme: Theme,
+        this: Entity<OrbitApp>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let query = self.archived_sessions_search.read(cx).text();
+        let archived = crate::archive::all().paths();
+        let matches = archived_session_matches(&self.sessions, &archived, &query);
+        if matches.is_empty() {
+            self.archived_sessions_list.reset(0);
+            let (title, detail) = if query.trim().is_empty() {
+                (
+                    tr!("settings.archived_sessions_empty"),
+                    tr!("settings.archived_sessions_empty_hint"),
+                )
+            } else {
+                (
+                    tr!("settings.archived_sessions_no_matches"),
+                    tr!("settings.archived_sessions_no_matches_hint"),
+                )
+            };
+            return crate::ui::feedback::empty_state(
+                theme,
+                "icons/archive.svg",
+                &title,
+                Some(&detail),
+                crate::ui::feedback::EmptyFill::Grow,
+            );
+        }
+        if self.archived_sessions_list.item_count() != matches.len() {
+            self.archived_sessions_list.reset(matches.len());
+        }
+        let cursor = self.archived_sessions_cursor.min(matches.len() - 1);
+        let focus = self.archived_sessions_focus.clone();
+        let matches: Vec<_> = matches.into_iter().cloned().collect();
+        div()
+            .id("settings-content")
+            .tab_group()
+            .track_focus(&self.archived_sessions_focus)
+            .on_key_down(cx.listener(Self::on_archived_sessions_key))
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .max_w(px(CONTENT_MAX_W))
+            .mx_auto()
+            .px(DynamicSpacing::Base24.px(&theme))
+            .child(
+                crate::ui::list::virtual_list(
+                    self.archived_sessions_list.clone(),
+                    move |ix, window, _| {
+                        let session = &matches[ix];
+                        let path = session.path.clone();
+                        let this = this.clone();
+                        let restore = Button::new(
+                            format!("restore-archived-session-{}", path.display()),
+                            ButtonVariant::Secondary,
+                        )
+                        .label(tr!("settings.restore_archived_session"))
+                        .tip(tr!(
+                            "settings.restore_archived_session_named",
+                            title = session.title.as_str()
+                        ))
+                        .faded(&theme, |button| {
+                            button.tab_index(0).on_click(move |_, window, cx| {
+                                this.update(cx, |app, cx| {
+                                    app.restore_archived_session(&path, cx);
+                                    app.archived_sessions_search.read(cx).focus(window);
+                                });
+                            })
+                        });
+                        div()
+                            .border_b_1()
+                            .border_color(theme.hairline_subtle())
+                            .when(ix == cursor && focus.is_focused(window), |row| {
+                                row.bg(theme.selected_wash())
+                            })
+                            .child(crate::ui::row::setting_row(
+                                theme,
+                                &session.title,
+                                None,
+                                Some(&session.cwd.to_string_lossy()),
+                                Some(restore),
+                            ))
+                            .into_any_element()
+                    },
+                )
+                .w_full(),
+            )
+            .into_any_element()
+    }
+
+    // Like the settings navigation, the virtual list is one tab stop with a
+    // row cursor. Tab alone can only traverse restore buttons already painted.
+    fn on_archived_sessions_key(
+        &mut self,
+        event: &gpui::KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.archived_sessions_focus.is_focused(window) || event.keystroke.modifiers.modified()
+        {
+            return;
+        }
+        let key = event.keystroke.key.as_str();
+        if !matches!(key, "up" | "down" | "home" | "end" | "enter" | "space") {
+            return;
+        }
+        let matches = archived_session_matches(
+            &self.sessions,
+            &crate::archive::all().paths(),
+            &self.archived_sessions_search.read(cx).text(),
+        );
+        let Some(last) = matches.len().checked_sub(1) else {
+            return;
+        };
+        cx.stop_propagation();
+        let index = self.archived_sessions_cursor.min(last);
+        let next = match key {
+            "up" => index.saturating_sub(1),
+            "down" => (index + 1).min(last),
+            "home" => 0,
+            "end" => last,
+            _ => {
+                if !event.is_held {
+                    let path = matches[index].path.clone();
+                    self.restore_archived_session(&path, cx);
+                    self.archived_sessions_search.read(cx).focus(window);
+                }
+                return;
+            }
+        };
+        self.archived_sessions_cursor = next;
+        if self.archived_sessions_list.bounds_for_item(next).is_some() {
+            self.archived_sessions_list.scroll_to_reveal_item(next);
+        } else {
+            // A jump to an unmeasured item cannot use measured row heights.
+            self.archived_sessions_list.scroll_to(gpui::ListOffset {
+                item_ix: next,
+                offset_in_item: px(0.),
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn restore_archived_session(&mut self, path: &Path, cx: &mut Context<Self>) {
+        crate::archive::remove(path);
+        self.archived_sessions_cursor = 0;
+        self.clamp_sidebar_cursor(cx);
     }
 
     /// The global settings search, at the top of the nav column so a query
@@ -1147,6 +1333,10 @@ impl OrbitApp {
             SettingsSection::GitAccounts => {
                 (tr!("git_accounts.title"), tr!("git_accounts.description"))
             }
+            SettingsSection::ArchivedSessions => (
+                tr!("settings.archived_sessions"),
+                tr!("settings.archived_sessions_description"),
+            ),
             SettingsSection::Skills => (tr!("settings.skills"), tr!("settings.skills_description")),
             SettingsSection::Subagents => (
                 tr!("settings.subagents"),
@@ -1218,6 +1408,19 @@ impl OrbitApp {
                     .text_size(TextSize::Default.px(&theme))
                     .text_color(theme.text_secondary)
                     .child(subtitle.to_string()),
+            )
+            .when(
+                self.settings_section == SettingsSection::ArchivedSessions
+                    && self.retention.enabled
+                    && self.retention.mode == crate::session_retention::RetentionMode::Archive,
+                |header| {
+                    header.child(
+                        div()
+                            .text_size(TextSize::Small.px(&theme))
+                            .text_color(theme.text_muted)
+                            .child(tr!("settings.archived_sessions_retention_hint")),
+                    )
+                },
             )
             // What "Experimental" means here, said once on the page itself.
             .when(self.settings_section == SettingsSection::RemoteHosts, |header| {
@@ -1422,6 +1625,7 @@ impl OrbitApp {
                 ));
                 vec![self.settings_group(theme, about)]
             }
+            SettingsSection::ArchivedSessions => Vec::new(),
             SettingsSection::ReportBug => self.bug_report_rows(theme, cx),
         }
     }
@@ -1454,6 +1658,11 @@ impl OrbitApp {
             SettingsSection::Mcp => Some(self.mcp_toolbar(theme, this, cx)),
             SettingsSection::RemoteHosts => Some(self.remote_hosts_toolbar(theme, this)),
             SettingsSection::GitAccounts => Some(self.git_accounts_toolbar(theme, this)),
+            SettingsSection::ArchivedSessions => Some(
+                search_field(self.archived_sessions_search.clone(), &theme)
+                    .w_full()
+                    .into_any_element(),
+            ),
             _ => None,
         }
     }

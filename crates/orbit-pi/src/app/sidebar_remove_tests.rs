@@ -132,6 +132,7 @@ fn archiving_a_workspace_archives_only_its_sessions(cx: &mut gpui::TestAppContex
             app.workspace_menu = Some(WorkspaceMenu {
                 label: sessions::workspace_label(Path::new("/archive-test/alpha")),
                 cwd: PathBuf::from("/archive-test/alpha"),
+                archived: false,
                 at: None,
                 picker: false,
                 confirm_delete: false,
