@@ -177,6 +177,25 @@ test("review timeout falls back to human confirmation", async (t) => {
   assert.equal(selectCalls, 1);
 });
 
+test("the parent guard rejects child review requests even with Auto Review enabled", async () => {
+  const parent = { ...fakePi(), events: new EventEmitter() };
+  activate(parent);
+  const { ctx, calls, model } = reviewContext(parent);
+  setReview(model);
+  let accepted = false;
+  const result = await new Promise((resolve) => {
+    parent.events.emit("orbit:child-approval", {
+      request: { phase: "review", tool: "edit", input: sampleEdit.input },
+      ctx, signal: new AbortController().signal, resolve,
+      accept: () => { accepted = true; }, agent: "alpha", cwd: null,
+    });
+  });
+  assert.equal(accepted, true);
+  assert.equal(calls.length, 0);
+  assert.equal(selectCalls, 0);
+  assert.equal(result, null);
+});
+
 test("simultaneous workers relay independently and cancellation releases the approval bar", async (t) => {
   const parent = { ...fakePi(), events: new EventEmitter() };
   activate(parent);
@@ -184,6 +203,7 @@ test("simultaneous workers relay independently and cancellation releases the app
   setReview(model);
   const shown = [];
   const dismissed = [];
+  const phases = [];
   const pending = new EventEmitter();
   ctx.ui.select = (title, options, { signal }) => new Promise((resolve) => {
     assert.deepEqual(options, [OPTION_ALLOW_ONCE, OPTION_DENY]);
@@ -196,8 +216,10 @@ test("simultaneous workers relay independently and cancellation releases the app
     const pi = fakePi();
     activate(pi);
     const dir = fs.mkdtempSync(path.join(home, "approval-"));
-    const stop = observeApprovals(dir, (request, signal, resolve, accept) =>
-      parent.events.emit("orbit:child-approval", { request, ctx, signal, resolve, accept, agent }), 5);
+    const stop = observeApprovals(dir, (request, signal, resolve, accept) => {
+      phases.push(request.phase);
+      parent.events.emit("orbit:child-approval", { request, ctx, signal, resolve, accept, agent });
+    }, 5);
     t.after(stop);
     const controller = new AbortController();
     return { agent, pi, dir, controller, ctx: { ...fakeCtx({ hasUI: false }), signal: controller.signal } };
@@ -222,7 +244,8 @@ test("simultaneous workers relay independently and cancellation releases the app
   assert.match(shown[1].title, new RegExp(workers[1 - first].agent));
   shown[1].resolve(OPTION_ALLOW_ONCE);
   assert.equal(await results[1 - first], undefined);
-  assert.equal(calls.length, 2);
+  assert.deepEqual(phases, ["ask", "ask"]);
+  assert.equal(calls.length, 0);
   const live = workers[1 - first];
   setMode("auto-accept-edits");
   assert.equal(await fire(live), undefined);

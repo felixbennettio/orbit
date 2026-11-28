@@ -208,18 +208,16 @@ export default function activate(pi) {
   pi.events?.on(RELAY_EVENT, ({ request, ctx, signal, resolve, agent, accept }) => {
     accept();
     const { tool, input, phase } = request;
-    if (process.env.ORBIT_REMOTE_SESSION || !ctx?.hasUI || typeof tool !== "string") {
+    // Delegated calls can only be approved by the user, even if a child
+    // or an older relay sends a review request.
+    if (phase !== "ask" || process.env.ORBIT_REMOTE_SESSION || !ctx?.hasUI || typeof tool !== "string") {
       resolve(null);
       return;
     }
     const activeSignal = ctx.signal ? AbortSignal.any([ctx.signal, signal]) : signal;
-    const result = phase === "review"
-      ? Promise.resolve(reviewerFor(ctx, evidenceFor(ctx), tool, input, activeSignal))
-      : phase === "ask"
-        ? serializePrompt(() => ask(ctx, formatTitle(tool, `${agent} · ${summarize(tool, input)}`),
-          confirmOptions(tool).filter((choice) => choice !== OPTION_ALWAYS_ALLOW), activeSignal, true))
-        : Promise.resolve(null);
-    result.then(resolve, () => resolve(null));
+    serializePrompt(() => ask(ctx, formatTitle(tool, `${agent} · ${summarize(tool, input)}`),
+      confirmOptions(tool).filter((choice) => choice !== OPTION_ALWAYS_ALLOW), activeSignal, true))
+      .then(resolve, () => resolve(null));
   });
 
   pi.on("tool_call", async (event, ctx) => {
@@ -264,10 +262,8 @@ export default function activate(pi) {
       if (current.block) return { block: true, reason: current.block };
       if (current.decision === "allow") return;
 
-      if (!current.explicitAsk && !process.env.ORBIT_REMOTE_SESSION) {
-        const allowed = child
-          ? await relay(relayDirectory, { phase: "review", tool, input: event.input }, signal)
-          : await reviewerFor(ctx, evidenceFor(ctx), tool, event.input, signal);
+      if (!child && !current.explicitAsk && !process.env.ORBIT_REMOTE_SESSION) {
+        const allowed = await reviewerFor(ctx, evidenceFor(ctx), tool, event.input, signal);
         if (signal?.aborted) return cancelled;
         current = policy();
         if (current.block) return { block: true, reason: current.block };

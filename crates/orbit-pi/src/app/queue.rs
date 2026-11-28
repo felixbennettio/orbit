@@ -295,6 +295,26 @@ impl QueueState {
                         let unknown = active.steering.iter().chain(&active.follow_up).any(|row| !row.known);
                         self.warning |= !exact || unknown || matches!(action, QueueClear::Replace { .. });
                         self.recovery.extend(active.into_entries());
+                        let edit = match action {
+                            QueueClear::Replace { original, desired } => original
+                                .into_entries()
+                                .zip(desired.into_entries())
+                                // A text edit keeps the same row in the same position.
+                                .find(|(old, new)| old.id == new.id && old.text != new.text),
+                            _ => None,
+                        };
+                        let edit = edit.map(|(old, revised)| {
+                            let index = self
+                                .recovery
+                                .iter()
+                                .position(|row| row.id == old.id)
+                                .unwrap_or_else(|| {
+                                    // Pi may already have delivered the original.
+                                    self.recovery.push(old);
+                                    self.recovery.len() - 1
+                                });
+                            (index, revised)
+                        });
                         if let Some(removed) = removed.filter(|_| !exact) {
                             // Recover additional text pi reports, without
                             // assigning any image to an unproven row.
@@ -311,6 +331,11 @@ impl QueueState {
                                     *count -= 1;
                                 }
                             }
+                        }
+                        if let Some((index, revised)) = edit {
+                            // Reconcile Pi's reply against the original text first,
+                            // then recover only the revision and its attachments.
+                            self.recovery[index] = revised;
                         }
                     }
                 }

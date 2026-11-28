@@ -929,6 +929,19 @@ fn editor_file_args(
     }
 }
 
+#[cfg(any(windows, test))]
+fn windows_markdown_file_link_can_shell_open(path: &Path) -> bool {
+    // Unknown extensions may have executable shell handlers. Only use the
+    // default handler for commonplace document and image formats.
+    let Some(extension) = path.extension().and_then(|extension| extension.to_str()) else {
+        return false;
+    };
+    matches!(
+        extension.to_ascii_lowercase().as_str(),
+        "txt" | "md" | "markdown" | "pdf" | "png" | "jpg" | "jpeg" | "gif" | "bmp" | "webp"
+    )
+}
+
 /// Use the same detected apps and preferences as the workspace Open In
 /// control. A directory goes to the file manager, including Finder packages.
 pub(crate) fn open_resolved_file_link(
@@ -987,6 +1000,16 @@ pub(crate) fn open_resolved_file_link(
             command.arg(path);
         }
         return command.spawn().map(|_| ());
+    }
+    #[cfg(windows)]
+    if !windows_markdown_file_link_can_shell_open(path)
+        || !path
+            .canonicalize()
+            .is_ok_and(|target| windows_markdown_file_link_can_shell_open(&target))
+    {
+        // Reveal the item if either its link name or its resolved target has
+        // an unrecognized type, or Windows cannot resolve the target.
+        return try_reveal_in_file_manager(path);
     }
     #[cfg(not(any(target_os = "macos", windows)))]
     let _ = (editor, link.location);
@@ -2384,6 +2407,38 @@ fn macos_clipboard_png() -> Option<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_markdown_file_link_default_open_requires_a_safe_extension() {
+        for name in ["README.md", "notes.TXT", "report.pdf", "photo.PNG"] {
+            assert!(
+                windows_markdown_file_link_can_shell_open(Path::new(name)),
+                "{name}"
+            );
+        }
+        for name in [
+            "setup.exe",
+            "setup.txt.EXE",
+            "legacy.com",
+            "run.bat",
+            "run.cmd",
+            "run.ps1",
+            "run.vbs",
+            "run.js",
+            "shortcut.lnk",
+            "site.url",
+            "installer.msi",
+            "unknown.xyz",
+            "README",
+            "notes.txt.",
+            "notes.txt ",
+        ] {
+            assert!(
+                !windows_markdown_file_link_can_shell_open(Path::new(name)),
+                "{name}"
+            );
+        }
+    }
 
     #[cfg(unix)]
     #[test]

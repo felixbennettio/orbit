@@ -532,8 +532,8 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
       parentCwd: ctx?.cwd,
       onProgress: progress.push,
       approval: canRelay ? (request, signal, resolve, accept) => {
+        if (request.phase !== "ask") return;
         const sameWorkspace = sameCanonicalWorkspace(ctx?.cwd, state.cwd);
-        if (request.phase === "review" && !sameWorkspace) return;
         pi.events.emit("orbit:child-approval", {
           request, ctx, signal, resolve, accept, agent: agent.name,
           cwd: sameWorkspace ? null : state.cwd,

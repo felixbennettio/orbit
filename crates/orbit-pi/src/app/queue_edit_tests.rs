@@ -272,6 +272,76 @@ fn editing_a_queued_message_requeues_the_survivors_in_order(cx: &mut gpui::TestA
     assert_eq!(wire_message(&commands[2]), "then add tests");
 }
 
+#[gpui::test]
+fn clear_racing_queue_delivery_recovers_the_edit_as_a_draft(cx: &mut gpui::TestAppContext) {
+    for (tag, update, remaining, expected) in [
+        (
+            "other-delivered",
+            Some("original"),
+            "original",
+            "revised\n\ncurrent draft",
+        ),
+        (
+            "edited-delivered",
+            Some("other"),
+            "other",
+            "other\n\nrevised\n\ncurrent draft",
+        ),
+        (
+            "reply-only",
+            None,
+            "original",
+            "other\n\nrevised\n\ncurrent draft",
+        ),
+    ] {
+        let (app, fake) = app_with_logging_pi(cx, tag);
+        let window_cx = cx.add_empty_window();
+        window_cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.queue = queue(&["other", "original"], &[]);
+                let images = &mut app.queue.active.lane_mut(QueueLane::Steer)[1].images;
+                *images = Arc::new(vec![Attachment {
+                    name: "queued.png".into(),
+                    mime: "image/png".into(),
+                    data: "AQ==".into(),
+                    preview: None,
+                    original_len: 1,
+                    stored_len: 1,
+                    compressed: false,
+                }]);
+                fake.clear();
+                app.input
+                    .update(cx, |input, cx| input.set_text("current draft", cx));
+                app.begin_queue_edit(steer(1), window, cx);
+                app.queue_edit
+                    .as_ref()
+                    .expect("the field opened")
+                    .input
+                    .update(cx, |input, cx| input.set_text("revised", cx));
+                app.commit_queue_edit(window, cx);
+                assert!(app.queue_edit.is_none());
+
+                // Pi delivers one row after Save, then confirms clearing only
+                // the remaining row. The old rebuild is no longer safe.
+                assert_eq!(wire_types(&fake.wait_for(1)), ["clear_queue"]);
+                if let Some(queued) = update {
+                    app.queue.update(&serde_json::json!({
+                        "steering": [queued], "followUp": [],
+                    }));
+                }
+                acknowledge(app, &fake, 1, &[remaining], &[], cx);
+
+                assert_eq!(app.input.read(cx).text(), expected);
+                assert_eq!(app.attachments.len(), 1);
+                assert_eq!(app.attachments[0].data, "AQ==");
+                assert!(app.queue.is_empty());
+                assert!(!app.queue.working(), "the stale rebuild must not replay");
+            });
+        });
+        assert_eq!(wire_types(&fake.commands()), ["clear_queue"]);
+    }
+}
+
 /// Issue #100, queue bar: Enter is how an IME confirms a candidate, and Sogou
 /// keeps that session open after the pinyin buffer is emptied. Saving here
 /// would store the draft with the preedit in it (or, for an empty one, close
