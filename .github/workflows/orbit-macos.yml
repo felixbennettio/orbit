@@ -27,6 +27,10 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
+      - name: Cache ARM64 Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: macos-26-aarch64-apple-darwin-release
       - uses: actions/setup-node@v4
         with:
           node-version: '22.19.0'
@@ -39,8 +43,14 @@ jobs:
       - name: Test Orbit regressions
         run: |
           result=0
+          mkdir -p "$RUNNER_TEMP/orbit-cargo-timings"
           for filter in file_link markdown_links editor_file auto_review queue_edit_tests cancel_tests stop_escalation_tests session_status session_park_tests pi_network pending_approval composer_draft_tests access_mode_stays_in_the_footer macos_backspace_dispatch literal_null_tool_arguments profile_access_round_trips null_edit_result retry; do
-            cargo test --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin "$filter" || result=1
+            timing=()
+            if [ "$filter" = file_link ]; then timing=(--timings); fi
+            cargo test --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin "${timing[@]}" "$filter" || result=1
+            if [ "$filter" = file_link ] && [ -f target/cargo-timings/cargo-timing.html ]; then
+              cp target/cargo-timings/cargo-timing.html "$RUNNER_TEMP/orbit-cargo-timings/orbit-pi-tests.html"
+            fi
           done
           cargo test --locked --release -p orbit-rpc --target aarch64-apple-darwin --lib state_heartbeat || result=1
           exit "$result"
@@ -49,7 +59,8 @@ jobs:
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          cargo build --locked --release -p orbit-pi --target aarch64-apple-darwin
+          cargo build --locked --release --timings -p orbit-pi --target aarch64-apple-darwin
+          cp target/cargo-timings/cargo-timing.html "$RUNNER_TEMP/orbit-cargo-timings/orbit-pi-release.html"
           lipo target/aarch64-apple-darwin/release/orbit-pi -verify_arch arm64
       - name: Package and verify DMG
         run: |
@@ -67,6 +78,14 @@ jobs:
             dist/SHA256SUMS.txt
             dist/SOURCE-COMMIT.txt
           if-no-files-found: error
+          retention-days: 3
+      - name: Upload Cargo timing reports
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Orbit-Pi-Cargo-timings-${{ github.sha }}
+          path: ${{ runner.temp }}/orbit-cargo-timings/*.html
+          if-no-files-found: ignore
           retention-days: 3
       - name: Preserve signed app or executable if packaging fails
         if: failure() && steps.compile.outcome == 'success'
