@@ -538,10 +538,12 @@ test("approval keeps the cwd identity used at spawn when a directory alias chang
   const context = { ...ctx("session-a", parent), hasUI: true };
   const events = new EventEmitter();
   let proposal;
+  let childDeadline;
   events.on("orbit:child-approval", (event) => {
     proposal = event;
     event.accept();
     event.resolve(null);
+    clearTimeout(childDeadline);
     spawn.calls[0].child.emit("close", 0);
   });
   const spawn = fakeSpawn((child, _argv, { env }) => {
@@ -550,14 +552,21 @@ test("approval keeps the cwd identity used at spawn when a directory alias chang
     fs.writeFileSync(path.join(env.ORBIT_SUBAGENT_APPROVAL, "approval-request.json"), JSON.stringify({
       id: "cwd-check", phase: "ask", tool: "edit", input: { path: "example.txt" },
     }));
+    // A real child keeps the event loop alive while the unref'ed relay polls.
+    childDeadline = setTimeout(() => child.emit("close", 1), 5000);
   });
-  await executeTool({
-    params: { agent: "reviewer", task: "review the work", cwd: alias },
-    ctx: context,
-    pi: { events },
-    deps: deps(spawn, { env: { ORBIT_BUNDLED_EXTENSIONS: JSON.stringify([guard]) } }),
-    counts: new Map(),
-  });
+  try {
+    await executeTool({
+      params: { agent: "reviewer", task: "review the work", cwd: alias },
+      ctx: context,
+      pi: { events },
+      deps: deps(spawn, { env: { ORBIT_BUNDLED_EXTENSIONS: JSON.stringify([guard]) } }),
+      counts: new Map(),
+    });
+  } finally {
+    clearTimeout(childDeadline);
+  }
+  assert.ok(proposal, "the parent received the child's approval request");
   assert.equal(spawn.calls[0].options.cwd, fs.realpathSync(other));
   assert.equal(proposal.delegation.sameWorkspace, false);
   assert.equal(proposal.cwd, spawn.calls[0].options.cwd);
