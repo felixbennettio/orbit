@@ -1,7 +1,7 @@
 //! Settings → Runtime: edit Pi's user-level provider network defaults.
 
 use super::*;
-use crate::pi_network::{self, Fields};
+use crate::pi_network::{self, Fields, FIELD_COUNT};
 use crate::theme::tokens::{ButtonSize, DynamicSpacing};
 use crate::ui::button::{Button, ButtonVariant};
 use crate::ui::field::TextField;
@@ -11,9 +11,20 @@ pub(super) enum EditorState {
     Loading,
     Editing {
         initial: Fields,
-        inputs: [Entity<ComposerInput>; 3],
+        inputs: [Entity<ComposerInput>; FIELD_COUNT],
         saving: bool,
     },
+}
+
+fn field_labels() -> Fields {
+    [
+        tr!("runtime.network_transport"),
+        tr!("runtime.network_http_idle"),
+        tr!("runtime.network_ws_connect"),
+        tr!("runtime.network_retry_attempts"),
+        tr!("runtime.network_retry_base_delay"),
+        tr!("runtime.network_retry_max_delay"),
+    ]
 }
 
 impl OrbitApp {
@@ -51,15 +62,14 @@ impl OrbitApp {
                 ));
             }
             EditorState::Editing { inputs, saving, .. } => {
-                let labels = [
-                    tr!("runtime.network_transport"),
-                    tr!("runtime.network_http_idle"),
-                    tr!("runtime.network_ws_connect"),
-                ];
+                let labels = field_labels();
                 let descriptions = [
                     tr!("runtime.network_transport_hint"),
                     tr!("runtime.network_http_hint"),
                     tr!("runtime.network_ws_hint"),
+                    tr!("runtime.network_retry_attempts_hint"),
+                    tr!("runtime.network_retry_base_delay_hint"),
+                    tr!("runtime.network_retry_max_delay_hint"),
                 ];
                 for ((input, label), description) in inputs.iter().zip(labels).zip(descriptions) {
                     rows.push(
@@ -142,11 +152,17 @@ impl OrbitApp {
                             "pi-network-transport",
                             "pi-network-http-idle",
                             "pi-network-ws-connect",
+                            "pi-network-retry-attempts",
+                            "pi-network-retry-base-delay",
+                            "pi-network-retry-max-delay",
                         ];
                         let placeholders = [
                             "runtime.network_default_transport",
                             "runtime.network_default_http",
                             "runtime.network_default_ws",
+                            "runtime.network_default_retry_attempts",
+                            "runtime.network_default_retry_base_delay",
+                            "runtime.network_default_retry_max_delay",
                         ];
                         let inputs = std::array::from_fn(|index| {
                             let input = cx.new(|cx| {
@@ -200,12 +216,12 @@ impl OrbitApp {
             return;
         }
         if let Err(index) = pi_network::validate(initial, &after) {
-            let field = match index {
-                0 => tr!("runtime.network_transport"),
-                1 => tr!("runtime.network_http_idle"),
-                _ => tr!("runtime.network_ws_connect"),
-            };
-            self.toast_error(tr!("runtime.network_invalid_field", field = field));
+            let field = &field_labels()[index];
+            self.toast_error(if pi_network::is_retry_field(index) {
+                tr!("runtime.network_invalid_retry_field", field = field)
+            } else {
+                tr!("runtime.network_invalid_field", field = field)
+            });
             cx.notify();
             return;
         }

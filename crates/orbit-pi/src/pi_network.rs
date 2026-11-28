@@ -8,13 +8,17 @@ use std::{
 
 use serde_json::{Map, Value};
 
-const KEYS: [&str; 3] = [
-    "transport",
-    "httpIdleTimeoutMs",
-    "websocketConnectTimeoutMs",
+const KEYS: [(Option<&str>, &str); 6] = [
+    (None, "transport"),
+    (None, "httpIdleTimeoutMs"),
+    (None, "websocketConnectTimeoutMs"),
+    (Some("retry"), "maxRetries"),
+    (Some("retry"), "baseDelayMs"),
+    (Some("retry"), "maxAgentDelayMs"),
 ];
 pub(super) const TRANSPORTS: [&str; 4] = ["auto", "sse", "websocket", "websocket-cached"];
-pub(crate) type Fields = [String; 3];
+pub(crate) const FIELD_COUNT: usize = KEYS.len();
+pub(crate) type Fields = [String; FIELD_COUNT];
 
 pub(crate) fn path() -> PathBuf {
     crate::pi_install::agent_dir().join("settings.json")
@@ -22,11 +26,21 @@ pub(crate) fn path() -> PathBuf {
 
 pub(crate) fn load(path: &Path) -> Result<Fields, String> {
     let root = read_object(path)?;
-    Ok(KEYS.map(|key| match root.get(key) {
-        Some(Value::String(text)) => text.clone(),
-        Some(value) => value.to_string(),
-        None => String::new(),
+    Ok(KEYS.map(|(parent, key)| {
+        let value = match parent {
+            Some(parent) => root.get(parent).and_then(|value| value.get(key)),
+            None => root.get(key),
+        };
+        match value {
+            Some(Value::String(text)) => text.clone(),
+            Some(value) => value.to_string(),
+            None => String::new(),
+        }
     }))
+}
+
+pub(crate) fn is_retry_field(index: usize) -> bool {
+    KEYS[index].0.is_some()
 }
 
 fn read_object(path: &Path) -> Result<Map<String, Value>, String> {
@@ -55,15 +69,15 @@ fn parse(index: usize, input: &str) -> Result<Option<Value>, ()> {
             .then(|| Some(Value::from(input)))
             .ok_or(());
     }
-    if input.eq_ignore_ascii_case("disabled") {
+    if !is_retry_field(index) && input.eq_ignore_ascii_case("disabled") {
         return Ok(Some(Value::from("disabled")));
     }
-    // Node's WebSocket timer cannot represent delays beyond a signed 32-bit integer.
-    let timeout = input.parse::<u32>().map_err(|_| ())?;
-    if timeout > i32::MAX as u32 {
+    // Keep numeric inputs within the signed 32-bit range supported by Node timers.
+    let number = input.parse::<u32>().map_err(|_| ())?;
+    if number > i32::MAX as u32 {
         return Err(());
     }
-    Ok(Some(Value::from(timeout)))
+    Ok(Some(Value::from(number)))
 }
 
 pub(crate) fn validate(before: &Fields, after: &Fields) -> Result<(), usize> {
@@ -98,11 +112,22 @@ pub(crate) fn save(path: &Path, before: &Fields, after: &Fields) -> Result<(), S
         Err(error) => return Err(error.to_string()),
     };
     let mut root = read_object(path)?;
-    for (key, value) in changes {
-        if let Some(value) = value {
-            root.insert(key.into(), value);
+    for ((parent, key), value) in changes {
+        let settings = if let Some(parent) = parent {
+            if value.is_none() && !root.contains_key(parent) {
+                continue;
+            }
+            root.entry(parent)
+                .or_insert_with(|| Value::Object(Map::new()))
+                .as_object_mut()
+                .ok_or_else(|| tr!("runtime.network_bad_retry"))?
         } else {
-            root.remove(key);
+            &mut root
+        };
+        if let Some(value) = value {
+            settings.insert(key.into(), value);
+        } else {
+            settings.remove(key);
         }
     }
     let contents = serde_json::to_string_pretty(&root).map_err(|error| error.to_string())?;

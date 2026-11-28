@@ -332,7 +332,7 @@ const SETTINGS_SEARCH_INDEX: &[(SettingsSection, &str, &str)] = &[
     (
         SettingsSection::Runtime,
         "runtime.network",
-        "pi network provider model transport sse websocket http idle timeout connection",
+        "pi network provider model transport sse websocket http idle timeout connection retry retries attempts backoff delay",
     ),
     (
         SettingsSection::Runtime,
