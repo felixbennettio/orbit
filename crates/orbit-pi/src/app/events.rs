@@ -1101,7 +1101,7 @@ impl OrbitApp {
                 self.default_model_armed = false;
                 self.fail_session_attach(cx);
                 let cancellation = cancelled.then(|| tr!("status.cancelled"));
-                self.on_command_failure(command, error.or(cancellation.as_deref()), cx);
+                self.on_command_failure(command, error.or(cancellation.as_deref()));
                 return;
             }
         }
@@ -1176,7 +1176,7 @@ impl OrbitApp {
                 // The branch reload a regenerate waits on never completed.
                 self.pending_regenerate = None;
             }
-            self.on_command_failure(command, error, cx);
+            self.on_command_failure(command, error);
             match command {
                 "get_fork_messages" => {
                     // The picker has nothing to show; close it rather than

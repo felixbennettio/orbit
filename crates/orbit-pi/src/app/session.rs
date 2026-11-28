@@ -1221,11 +1221,7 @@ impl OrbitApp {
             .is_some_and(|(_, sent)| sent.elapsed() >= ABORT_GRACE)
         {
             self.fail_session_attach(cx);
-            self.on_command_failure(
-                "switch_session",
-                Some(&tr!("sidebar.status_unresponsive")),
-                cx,
-            );
+            self.on_command_failure("switch_session", Some(&tr!("sidebar.status_unresponsive")));
             return;
         }
         let Some(sent_at) = self.abort_sent_at else {

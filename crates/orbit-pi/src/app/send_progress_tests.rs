@@ -111,7 +111,7 @@ fn a_rejected_prompt_clears_the_run_state(cx: &mut gpui::TestAppContext) {
             app.submit_as("run the tests".to_owned(), SendMode::FollowUp, cx);
             assert!(app.busy);
 
-            app.on_command_failure("prompt", Some("model not available"), cx);
+            app.on_command_failure("prompt", Some("model not available"));
 
             assert!(!app.busy, "the composer returns to Send");
             assert!(!app.transcript.is_awaiting_reply(), "the live row goes");

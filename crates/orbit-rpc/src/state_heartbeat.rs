@@ -5,7 +5,7 @@ use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::Value;
 
-use crate::{CommandBody, Event, PiClient};
+use crate::{Event, PiClient};
 
 pub(crate) const ID_PREFIX: &str = "orbit-state-heartbeat-";
 const INTERVAL: Duration = Duration::from_secs(5);

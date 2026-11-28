@@ -63,12 +63,7 @@ impl OrbitApp {
 
     /// Surface a failed command's `error` — the docs' `success: false`
     /// contract. A `parse` command is pi's response to unparseable input.
-    pub(super) fn on_command_failure(
-        &mut self,
-        command: &str,
-        error: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
+    pub(super) fn on_command_failure(&mut self, command: &str, error: Option<&str>) {
         if command == "parse" {
             self.set_error_from(
                 "parse",
