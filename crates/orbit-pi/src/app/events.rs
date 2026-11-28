@@ -1251,6 +1251,7 @@ impl OrbitApp {
                 }
                 self.prompt_in_flight = None;
                 if handled {
+                    self.abort_sent_at = None;
                     self.execution = SessionExecution::default();
                     self.busy = false;
                     self.transcript.abandon_reply();

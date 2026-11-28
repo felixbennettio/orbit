@@ -786,6 +786,7 @@ fn parked_prompt_rejection_or_handled_response_closes_turn(cx: &mut gpui::TestAp
                 app.execution.start();
                 app.execution.prompt_id = Some("send-1".into());
                 app.turns.begin(0);
+                app.abort_sent_at = Some(Instant::now());
                 app.park_active_session();
             })
         });
@@ -798,11 +799,84 @@ fn parked_prompt_rejection_or_handled_response_closes_turn(cx: &mut gpui::TestAp
             app.update(cx, |app, _| {
                 let parked = app.lives.get_mut(&path).expect("session remains parked");
                 assert!(!parked.busy);
+                assert!(
+                    parked.execution.parked_stop_at.is_none(),
+                    "{tag} must clear Stop"
+                );
                 assert!(!parked.turns.open, "{tag} must close the turn");
                 assert!(parked.turns.begin(1), "the next prompt starts a new turn");
             })
         });
     }
+}
+
+/// The fake omits `agent_settled` and emits terminal events after the first
+/// probe is sent. Recovery must wait for a later, authoritative probe.
+fn missed_settle_over_rpc(cx: &mut gpui::TestAppContext, parked: bool) {
+    let app = test_app(cx);
+    let path = PathBuf::from("/tmp/orbit-park-tests/missed-settle.jsonl");
+    let fake = FakePi::install(
+        "missed-settle",
+        r#"#!/bin/sh
+first_probe=yes
+while IFS= read -r line; do
+  case "$line" in
+    *'"type":"get_state"'*'"id":"orbit-state-heartbeat-'*|*'"id":"orbit-state-heartbeat-'*'"type":"get_state"'*)
+      id=$(printf '%s\n' "$line" | sed -n 's/.*"id":"\([^"]*\)".*/\1/p')
+      if [ "$first_probe" = yes ]; then
+        first_probe=no
+        printf '%s\n' '{"type":"agent_start"}' \
+          '{"type":"turn_start"}' \
+          '{"type":"message_end","message":{"role":"assistant","stopReason":"stop","content":[{"type":"text","text":"done"}]}}' \
+          '{"type":"agent_end"}'
+      fi
+      printf '%s\n' '{"type":"response","command":"get_state","id":"'"$id"'","success":true,"data":{"sessionId":"sid","sessionFile":"/tmp/orbit-park-tests/missed-settle.jsonl","orbitRunPhaseV1":"settled","isStreaming":false,"isCompacting":false,"pendingMessageCount":0}}'
+      ;;
+  esac
+done
+"#
+        .to_owned(),
+    );
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            let client = spawn_fake(app, &fake);
+            app.adopt_client(client);
+            app.current_session_path = Some(path.clone());
+            app.session_id = Some("sid".into());
+            app.turns.begin(0);
+            if parked {
+                app.park_active_session();
+            }
+        });
+    });
+    pump_until(cx, &app, Duration::from_secs(12), |app| {
+        if parked {
+            app.session_outcomes.get(&path) == Some(&SessionStatus::Completed)
+        } else {
+            app.execution.status() == SessionStatus::Completed
+        }
+    });
+    cx.update(|cx| {
+        let app = app.read(cx);
+        if parked {
+            let session = app.lives.get(&path).expect("session remains parked");
+            assert_eq!(session.execution.status(), SessionStatus::Completed);
+            assert!(!session.busy && !session.turns.open);
+        } else {
+            assert_eq!(app.execution.status(), SessionStatus::Completed);
+            assert!(!app.is_running() && !app.turns.open);
+        }
+    });
+}
+
+#[gpui::test]
+fn foreground_drain_recovers_a_missing_settle(cx: &mut gpui::TestAppContext) {
+    missed_settle_over_rpc(cx, false);
+}
+
+#[gpui::test]
+fn parked_drain_recovers_a_missing_settle(cx: &mut gpui::TestAppContext) {
+    missed_settle_over_rpc(cx, true);
 }
 
 #[gpui::test]

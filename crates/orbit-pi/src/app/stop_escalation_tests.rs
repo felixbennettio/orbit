@@ -224,6 +224,24 @@ fn a_second_stop_after_the_retry_window_does_not_wait_out_the_grace(cx: &mut gpu
     });
 }
 
+/// A stale stop timestamp alone must not let a repeat press reap an idle pi.
+#[gpui::test]
+fn a_second_stop_does_not_reap_an_idle_process(cx: &mut gpui::TestAppContext) {
+    let (app, _fake) = app_with_silent_pi(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let before = active_pid(app).expect("silent pi is attached");
+            assert!(!app.is_running());
+            app.abort_sent_at = Some(Instant::now() - ABORT_RETRY_GRACE);
+
+            app.request_abort(cx);
+
+            assert_eq!(active_pid(app), Some(before));
+            assert!(!app.is_stopping());
+        });
+    });
+}
+
 /// A double-tapped Esc is not a second stop: inside the retry window the first
 /// request stands, so a healthy pi keeps the chance to write the aborted turn
 /// into the session before anything is killed.

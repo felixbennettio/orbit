@@ -381,11 +381,11 @@ impl Drop for QuietPi {
 /// row had nothing left to clear it and stayed up forever. Cancelling the
 /// custom UI could not help, because there was never a run to settle.
 #[gpui::test]
-fn a_command_pi_handled_stops_the_working_row(cx: &mut gpui::TestAppContext) {
+fn a_command_pi_handled_clears_the_working_row_and_stop(cx: &mut gpui::TestAppContext) {
     let app = test_app(cx);
     let fake = QuietPi::start("handled");
-    cx.update(|cx| {
-        app.update(cx, |app, _| {
+    let pid = cx.update(|cx| {
+        app.update(cx, |app, cx| {
             let workspace = app
                 .current_workspace
                 .clone()
@@ -407,12 +407,34 @@ fn a_command_pi_handled_stops_the_working_row(cx: &mut gpui::TestAppContext) {
                 },
                 "prompt",
             );
-        });
+            assert!(app.prompt_in_flight.is_some());
+            app.request_abort(cx);
+            assert!(app.is_stopping());
+            app.abort_sent_at = Some(Instant::now() - ABORT_RETRY_GRACE);
+            let mut refresh_sessions = false;
+            app.on_response(
+                "prompt",
+                true,
+                Some(&serde_json::json!({"disposition": "handled"})),
+                None,
+                "title-1",
+                &mut refresh_sessions,
+                cx,
+            );
+            assert!(app.is_running() && app.is_stopping());
+            app.client.as_ref().expect("quiet pi").child_pid()
+        })
     });
 
     pump_until(&app, cx, |app| !app.is_running());
 
-    app.update(cx, |app, _| {
+    app.update(cx, |app, cx| {
+        assert!(
+            !app.is_stopping(),
+            "the matching handled reply must clear Stop alongside the live row"
+        );
+        app.request_abort(cx);
+        assert_eq!(app.client.as_ref().map(PiClient::child_pid), Some(pid));
         assert!(
             !app.is_running(),
             "a handled command starts no turn, so nothing may stay \"working\""

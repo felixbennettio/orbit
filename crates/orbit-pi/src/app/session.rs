@@ -1210,14 +1210,9 @@ impl OrbitApp {
         let Some(sent_at) = self.abort_sent_at else {
             return;
         };
-        if sent_at.elapsed() < ABORT_GRACE {
-            return;
+        if sent_at.elapsed() >= ABORT_GRACE {
+            self.force_stop_run(cx);
         }
-        self.abort_sent_at = None;
-        if !self.is_running() && !self.execution.status().is_in_progress() {
-            return;
-        }
-        self.force_stop_run(cx);
     }
 
     pub(super) fn restore_queued_text(&mut self, queued: String, cx: &mut Context<Self>) {
@@ -1245,8 +1240,12 @@ impl OrbitApp {
     /// Waiting for the next heartbeat to notice would leave the composer on Stop
     /// over a process that is already going, and a respawn that failed would
     /// never clear it at all.
-    pub(super) fn force_stop_run(&mut self, cx: &mut Context<Self>) {
+    fn force_stop_run(&mut self, cx: &mut Context<Self>) {
         self.abort_sent_at = None;
+        if !self.is_running() && !self.execution.status().is_in_progress() {
+            cx.notify();
+            return;
+        }
         // The deferred MCP apply was waiting for a settle that will never come.
         self.mcp_apply_pending = false;
         self.mcp_apply_forced = false;
