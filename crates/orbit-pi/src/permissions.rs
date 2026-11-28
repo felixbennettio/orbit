@@ -168,12 +168,10 @@ impl Target {
             // the same mode, and the subagent extension refuses runs that could
             // not finish. Only a deny rule stops one.
             Self::Delegate => Action::Allow,
-            // Reads and fetches are non-mutating, so every mode allows them.
-            // A rule is the only way to gate a fetch.
-            Self::Read | Self::Net => Action::Allow,
-            Self::Edit if matches!(mode, AccessMode::AutoAcceptEdits | AccessMode::AutoReview) => {
-                Action::Allow
-            }
+            Self::Read => Action::Allow,
+            _ if mode == AccessMode::AutoReview => Action::Ask,
+            Self::Net => Action::Allow,
+            Self::Edit if mode == AccessMode::AutoAcceptEdits => Action::Allow,
             _ if mode == AccessMode::FullAccess => Action::Allow,
             _ => Action::Ask,
         }
@@ -573,9 +571,10 @@ mod tests {
         // Mirrors `defaultAction()` in `contrib/orbit-guard-extension/policy.js`
         // (the enforcing copy). Changing one is changing both.
         let expected = |mode: AccessMode, target: Target| match (mode, target) {
-            (_, Target::Read | Target::Net | Target::Delegate) => Action::Allow,
+            (_, Target::Read | Target::Delegate) => Action::Allow,
             (FullAccess, _) => Action::Allow,
-            (AutoAcceptEdits | AutoReview, Target::Edit) => Action::Allow,
+            (AutoReview, _) => Action::Ask,
+            (_, Target::Net) | (AutoAcceptEdits, Target::Edit) => Action::Allow,
             _ => Action::Ask,
         };
         for mode in AccessMode::ALL {

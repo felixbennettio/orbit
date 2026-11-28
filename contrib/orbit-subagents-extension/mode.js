@@ -6,7 +6,7 @@
  *
  *   ~/.orbit-pi/subagents.json  the limits and the per-agent Orbit-only facts
  *   ~/.orbit-pi/workflow.json   pi session id → plan | build | ask (D8)
- *   ~/.orbit-pi/access.json     the active access mode
+ *   ~/.orbit-pi/access-sessions/<session-id>.json   the per-session access mode
  *
  * The last two are the same files the workflow extension and the guard read,
  * so there is exactly one source of truth for each.
@@ -176,14 +176,14 @@ export function readWorkflowStore(filePath = workflowPath()) {
  * The maximum ceiling the session permits (D-Z).
  *
  * Access and workflow intersect: Plan/Ask make every child read-only whatever
- * the access mode says. `all` is only reachable under Full access in Build,
- * because an unrecognised tool can do anything.
+ * the access mode says. In Build, Auto Review and Full access make the same
+ * tool families available while the guard decides individual calls.
  */
 export function allowedCeiling(accessMode, workflowMode) {
   const workflow = ["plan", "ask", "build"].includes(workflowMode) ? workflowMode : DEFAULT_WORKFLOW_MODE;
   if (workflow !== "build") return "read";
-  if (accessMode === "full-access") return "all";
-  if (accessMode === "auto-accept-edits" || accessMode === "auto-review") return "edit";
+  if (accessMode === "full-access" || accessMode === "auto-review") return "all";
+  if (accessMode === "auto-accept-edits") return "edit";
   return "read";
 }
 

@@ -417,6 +417,7 @@ test("a child's event lines land verbatim in its live log", async () => {
 });
 
 test("children inherit project trust only when ORBIT_PROJECT_TRUST is exactly 1", async () => {
+  const workspace = fs.realpathSync(home);
   for (const [value, expected] of [
     ["1", "--approve"],
     ["true", "--no-approve"],
@@ -426,7 +427,7 @@ test("children inherit project trust only when ORBIT_PROJECT_TRUST is exactly 1"
     const spawn = fakeSpawn(successfulChild);
     await executeTool({
       params: { agent: "scout", task: "find auth" },
-      ctx: ctx(),
+      ctx: ctx("session-a", workspace),
       pi: fakePi(),
       deps: deps(spawn, {
         env: {
@@ -472,7 +473,7 @@ test("a different canonical workspace never inherits trust or MCP secrets", asyn
   });
 
   const [call] = spawn.calls;
-  assert.equal(call.options.cwd, other);
+  assert.equal(call.options.cwd, fs.realpathSync(other));
   assert.ok(call.argv.includes("--no-approve"));
   assert.ok(!call.argv.includes("--approve"));
   assert.equal(call.options.env.MCP_API_KEY, undefined);
@@ -524,6 +525,42 @@ test("canonical same-workspace aliases retain a trusted parent's approval", asyn
   assert.ok(call.argv.includes("--approve"));
   assert.ok(!call.argv.includes("--no-approve"));
   assert.equal(call.options.env.MCP_API_KEY, "secret");
+});
+
+test("approval keeps the cwd identity used at spawn when a directory alias changes", async () => {
+  const parent = path.join(home, "parent");
+  const other = path.join(home, "other");
+  const alias = path.join(home, "launch-alias");
+  fs.mkdirSync(parent);
+  fs.mkdirSync(other);
+  fs.symlinkSync(other, alias, "junction");
+  const guard = "/home/.orbit-pi/guard-extension/index.js";
+  const context = { ...ctx("session-a", parent), hasUI: true };
+  const events = new EventEmitter();
+  let proposal;
+  events.on("orbit:child-approval", (event) => {
+    proposal = event;
+    event.accept();
+    event.resolve(null);
+    spawn.calls[0].child.emit("close", 0);
+  });
+  const spawn = fakeSpawn((child, _argv, { env }) => {
+    fs.unlinkSync(alias);
+    fs.symlinkSync(parent, alias, "junction");
+    fs.writeFileSync(path.join(env.ORBIT_SUBAGENT_APPROVAL, "approval-request.json"), JSON.stringify({
+      id: "cwd-check", phase: "ask", tool: "edit", input: { path: "example.txt" },
+    }));
+  });
+  await executeTool({
+    params: { agent: "reviewer", task: "review the work", cwd: alias },
+    ctx: context,
+    pi: { events },
+    deps: deps(spawn, { env: { ORBIT_BUNDLED_EXTENSIONS: JSON.stringify([guard]) } }),
+    counts: new Map(),
+  });
+  assert.equal(spawn.calls[0].options.cwd, fs.realpathSync(other));
+  assert.equal(proposal.delegation.sameWorkspace, false);
+  assert.equal(proposal.cwd, spawn.calls[0].options.cwd);
 });
 
 test("inherited guardrails become one --extension per path, never doubled", async () => {

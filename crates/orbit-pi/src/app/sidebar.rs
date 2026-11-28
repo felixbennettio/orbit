@@ -558,11 +558,20 @@ pub(crate) fn build_date_sidebar_rows(
 /// sessions under it keep the shared 28px rhythm. Not interactive — the keyboard
 /// cursor may rest on it, but nothing opens.
 fn date_section_row(bucket: DateBucket, count: usize, theme: &Theme) -> AnyElement {
+    sidebar_section_row(
+        format!("sidebar-date-{bucket:?}"),
+        bucket.label(),
+        count,
+        theme,
+    )
+}
+
+fn sidebar_section_row(id: String, title: String, count: usize, theme: &Theme) -> AnyElement {
     // Padding, not margin: the virtual list measures each item's border-box.
     let label = nav_row(
         div()
-            .id(ElementId::Name(format!("sidebar-date-{bucket:?}").into()))
-            .debug_selector(move || format!("sidebar-date-{bucket:?}")),
+            .id(ElementId::Name(id.clone().into()))
+            .debug_selector(move || id.clone()),
         theme,
         NavRowHeight::Header,
     )
@@ -573,7 +582,7 @@ fn date_section_row(bucket: DateBucket, count: usize, theme: &Theme) -> AnyEleme
             .text_size(TextSize::XSmall.px(theme))
             .font_weight(FontWeight::SEMIBOLD)
             .text_color(theme.text_muted)
-            .child(bucket.label()),
+            .child(title),
     )
     .child(
         div()
@@ -1914,6 +1923,12 @@ pub(crate) fn render_side_row(
             theme,
         ),
         SideRow::DateSection { bucket, count } => date_section_row(*bucket, *count, &theme),
+        SideRow::ArchivedSessionSection { count } => sidebar_section_row(
+            "sidebar-archived-session-section".into(),
+            tr!("settings.archived_sessions"),
+            *count,
+            &theme,
+        ),
         SideRow::ShowLess { label } => {
             let this = this.clone();
             let label_for_click = label.clone();
@@ -2024,7 +2039,9 @@ pub(crate) fn render_side_row(
             // Under a project header (grouped list) the row steps in by the
             // chevron column and a 1px guide runs down that column, so the
             // sessions read as the header's children. Flat lists stay flush.
+            let in_archive_section = is_archived_section_row(rows, row_ix);
             let nested = !show_workspace
+                && !in_archive_section
                 && rows[..row_ix]
                     .iter()
                     .rev()
@@ -2041,26 +2058,29 @@ pub(crate) fn render_side_row(
                 // A row is a drag handle for itself. A plain click still opens
                 // the session: GPUI starts a drag only past its movement
                 // threshold, and a drag cancels the pending click.
-                .when(drag.interactive && drag.sessions, |row| {
-                    let ghost_title = drag_title.clone();
-                    let this_drop = this.clone();
-                    row.on_drag(
-                        SessionDrag {
-                            path: drag_path.clone(),
-                            title: drag_title.clone(),
-                        },
-                        move |_: &SessionDrag, _, _, cx| {
-                            let title = ghost_title.clone();
-                            cx.new(|_| SessionDragGhost { title })
-                        },
-                    )
-                    .on_drop::<SessionDrag>(
-                        move |drag: &SessionDrag, _window, cx| {
-                            let drag = drag.clone();
-                            this_drop.update(cx, |app, cx| app.on_session_drop(&drag, cx));
-                        },
-                    )
-                })
+                .when(
+                    drag.interactive && drag.sessions && !in_archive_section,
+                    |row| {
+                        let ghost_title = drag_title.clone();
+                        let this_drop = this.clone();
+                        row.on_drag(
+                            SessionDrag {
+                                path: drag_path.clone(),
+                                title: drag_title.clone(),
+                            },
+                            move |_: &SessionDrag, _, _, cx| {
+                                let title = ghost_title.clone();
+                                cx.new(|_| SessionDragGhost { title })
+                            },
+                        )
+                        .on_drop::<SessionDrag>(
+                            move |drag: &SessionDrag, _window, cx| {
+                                let drag = drag.clone();
+                                this_drop.update(cx, |app, cx| app.on_session_drop(&drag, cx));
+                            },
+                        )
+                    },
+                )
                 // Another kind of drag released here must not open the session
                 // either: a project header can be dropped anywhere in the list
                 // and the release is not a click.
@@ -2118,7 +2138,7 @@ pub(crate) fn render_side_row(
                                 deletable,
                                 confirm_delete: false,
                                 at: Some(event.position),
-                                reorderable: app.sessions_reorderable(),
+                                reorderable: app.session_reorderable(&session.path),
                                 can_move_up,
                                 can_move_down,
                                 cursor: Default::default(),
@@ -2176,7 +2196,8 @@ pub(crate) fn render_side_row(
                 SideRow::Workspace { cwd, .. } => Some(cwd),
                 _ => None,
             });
-            let show_location = show_workspace || group_cwd != Some(&session.cwd);
+            let show_location =
+                in_archive_section || show_workspace || group_cwd != Some(&session.cwd);
             let (ahead, behind) = branch
                 .as_ref()
                 .map(|branch| divergence_labels(branch.ahead_behind))
@@ -5250,6 +5271,57 @@ impl OrbitApp {
             .collect()
     }
 
+    /// Build the local sessions for both rendering and keyboard navigation.
+    /// In Archived, project rows come first in this snapshot, followed by
+    /// individually archived sessions from the full store.
+    pub(super) fn sidebar_sessions_for_rows(
+        &self,
+        project_sessions: Vec<SessionInfo>,
+        archived_paths: &HashSet<PathBuf>,
+    ) -> Vec<SessionInfo> {
+        if self.sidebar_project_filter != SidebarProjectFilter::Archived {
+            return filter_sidebar_sessions(
+                project_sessions,
+                self.sidebar_archived_filter,
+                archived_paths,
+                &self.sidebar_query,
+            );
+        }
+
+        let mut sessions = if self.sidebar_archived_filter == SidebarArchivedFilter::Only {
+            Vec::new()
+        } else {
+            filter_sidebar_sessions(
+                project_sessions,
+                SidebarArchivedFilter::Hide,
+                archived_paths,
+                &self.sidebar_query,
+            )
+        };
+        let archived = super::settings::archived_session_matches(
+            &self.sessions,
+            archived_paths,
+            &self.sidebar_query,
+        );
+        let mut seen = HashSet::new();
+        sessions.extend(
+            archived
+                .into_iter()
+                .filter(|session| seen.insert(session.path.as_path()))
+                .cloned(),
+        );
+        sessions
+    }
+
+    /// End of the project slice in a snapshot from `sidebar_sessions_for_rows`.
+    fn sidebar_project_session_count(&self, sessions: &[SessionInfo]) -> usize {
+        if self.sidebar_project_filter != SidebarProjectFilter::Archived {
+            return sessions.len();
+        }
+        let archived = crate::archive::all().paths();
+        sessions.partition_point(|session| !archived.contains(&session.path))
+    }
+
     pub(super) fn sidebar_grouping(&self) -> SidebarGroupBy {
         // The Archived view always exposes project headers, including those
         // without sessions. Returning to Active or All restores the saved grouping.
@@ -5282,21 +5354,34 @@ impl OrbitApp {
         // Orbit-owned store; never pi's files).
         let session_ranks: HashMap<PathBuf, usize> = crate::session_order::ranks();
         let grouping = self.sidebar_grouping();
+        let project_count = self.sidebar_project_session_count(sessions);
+        let project_sessions = &sessions[..project_count];
         let mut rows = match grouping {
             // A search result set is one flat list: the query already decided
             // what is visible, and a group header per single match is noise.
-            _ if !self.sidebar_query.is_empty() => {
-                build_flat_sidebar_rows(sessions, pinned, &self.current_session_path, &running)
+            _ if !self.sidebar_query.is_empty() => build_flat_sidebar_rows(
+                project_sessions,
+                pinned,
+                &self.current_session_path,
+                &running,
+            ),
+            SidebarGroupBy::OneList => build_flat_sidebar_rows(
+                project_sessions,
+                pinned,
+                &self.current_session_path,
+                &running,
+            ),
+            SidebarGroupBy::Recent => build_recent_sidebar_rows(
+                project_sessions,
+                pinned,
+                &self.current_session_path,
+                &running,
+            ),
+            SidebarGroupBy::Date => {
+                build_date_sidebar_rows(project_sessions, pinned, SystemTime::now())
             }
-            SidebarGroupBy::OneList => {
-                build_flat_sidebar_rows(sessions, pinned, &self.current_session_path, &running)
-            }
-            SidebarGroupBy::Recent => {
-                build_recent_sidebar_rows(sessions, pinned, &self.current_session_path, &running)
-            }
-            SidebarGroupBy::Date => build_date_sidebar_rows(sessions, pinned, SystemTime::now()),
             SidebarGroupBy::Workspace => build_sidebar_rows(
-                sessions,
+                project_sessions,
                 &self.workspaces,
                 self.workspace_sort,
                 &self.workspace_added_at,
@@ -5331,16 +5416,25 @@ impl OrbitApp {
                 rows.extend(self.remote_session_rows());
             }
         }
+        if project_count < sessions.len() {
+            let mut indices: Vec<_> = (project_count..sessions.len()).collect();
+            indices.sort_by_key(|&ix| session_lead_rank(&sessions[ix].path, pinned));
+            let mut archived_rows = Vec::with_capacity(indices.len() + 1 + rows.len());
+            archived_rows.push(SideRow::ArchivedSessionSection {
+                count: indices.len(),
+            });
+            archived_rows.extend(indices.into_iter().map(SideRow::Session));
+            archived_rows.append(&mut rows);
+            return archived_rows;
+        }
         rows
     }
 
     /// The same filtered session snapshot used by rendering and navigation.
     pub(super) fn sidebar_sessions_filtered(&self) -> Vec<SessionInfo> {
-        filter_sidebar_sessions(
+        self.sidebar_sessions_for_rows(
             self.sidebar_local_sessions(),
-            self.sidebar_archived_filter,
             &crate::archive::all().paths(),
-            &self.sidebar_query,
         )
     }
 
@@ -5361,7 +5455,7 @@ impl OrbitApp {
     pub(super) fn project_group_order(&self) -> Vec<String> {
         let sessions = self.sidebar_sessions_filtered();
         sidebar_groups(
-            &sessions,
+            &sessions[..self.sidebar_project_session_count(&sessions)],
             &self.workspaces,
             self.workspace_sort,
             &self.workspace_added_at,
@@ -5523,10 +5617,17 @@ impl OrbitApp {
         self.sidebar_grouping() == SidebarGroupBy::Workspace && self.sidebar_query.is_empty()
     }
 
+    /// Whether this row is separated from its project in the archive view.
+    fn session_reorderable(&self, path: &Path) -> bool {
+        self.sessions_reorderable()
+            && (self.sidebar_project_filter != SidebarProjectFilter::Archived
+                || !crate::archive::contains(path))
+    }
+
     /// Whether the session row has a neighbour above / below inside its
     /// project group — the row menu's Move up / Move down enabled state.
     pub(super) fn session_move_flags(&self, path: &Path) -> (bool, bool) {
-        if !self.sessions_reorderable() {
+        if !self.session_reorderable(path) {
             return (false, false);
         }
         let sessions = self.sidebar_sessions();
@@ -5563,7 +5664,10 @@ impl OrbitApp {
                     return None;
                 };
                 let session = sessions.get(*session_ix)?;
-                if session.path == drag.path || &session.cwd != cwd {
+                if is_archived_section_row(&rows, ix)
+                    || session.path == drag.path
+                    || &session.cwd != cwd
+                {
                     return None;
                 }
                 self.sidebar_list
@@ -5697,7 +5801,7 @@ impl OrbitApp {
             Some(SideRow::Session(ix)) => {
                 // A flat or search list has no project block to move a row
                 // inside of; recency owns that order.
-                if !self.sessions_reorderable() {
+                if !self.sessions_reorderable() || is_archived_section_row(&rows, cursor) {
                     return;
                 }
                 let sessions = self.sidebar_sessions_filtered();
@@ -6116,7 +6220,7 @@ impl OrbitApp {
                     deletable,
                     confirm_delete: false,
                     at: None,
-                    reorderable: self.sessions_reorderable(),
+                    reorderable: self.session_reorderable(&session.path),
                     can_move_up,
                     can_move_down,
                     cursor: Default::default(),
@@ -6231,7 +6335,7 @@ impl OrbitApp {
                 self.open_remote_session(host, session, cx);
             }
             // A day label opens nothing; Enter on it is a no-op.
-            SideRow::DateSection { .. } => {}
+            SideRow::DateSection { .. } | SideRow::ArchivedSessionSection { .. } => {}
         }
         cx.notify();
     }
@@ -6315,7 +6419,7 @@ impl OrbitApp {
             deletable: !self.session_delete_blocked(&session.path),
             confirm_delete: true,
             at: None,
-            reorderable: self.sessions_reorderable(),
+            reorderable: self.session_reorderable(&session.path),
             can_move_up,
             can_move_down,
             cursor: Default::default(),
@@ -6330,6 +6434,10 @@ impl OrbitApp {
         self.sidebar_cursor = self.sidebar_cursor.and_then(|ix| clamp_cursor(ix, count));
         cx.notify();
     }
+}
+
+fn is_archived_section_row(rows: &[SideRow], row_ix: usize) -> bool {
+    matches!(rows.first(), Some(SideRow::ArchivedSessionSection { count }) if row_ix > 0 && row_ix <= *count)
 }
 
 /// Clamp a cursor position into `count` rows: `None` when there are none, the

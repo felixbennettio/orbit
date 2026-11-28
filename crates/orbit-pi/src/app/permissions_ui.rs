@@ -239,7 +239,7 @@ impl OrbitApp {
                 true
             }
             SettingsSelect::AutoReviewModel => {
-                if self.remote_host_name().is_none() {
+                if self.shows_auto_review_model() {
                     let mut next = self.auto_review.clone();
                     next.model = if ix == 0 {
                         None
@@ -260,12 +260,8 @@ impl OrbitApp {
         }
     }
 
-    fn disable_legacy_auto_review(&mut self, cx: &mut Context<Self>) {
-        if self.auto_review.enabled && self.remote_host_name().is_none() {
-            let mut next = self.auto_review.clone();
-            next.enabled = false;
-            self.save_auto_review(next, cx);
-        }
+    fn shows_auto_review_model(&self) -> bool {
+        self.access_mode == AccessMode::AutoReview && self.remote.is_none()
     }
 
     fn save_auto_review(&mut self, next: AutoReviewConfig, cx: &mut Context<Self>) {
@@ -286,10 +282,10 @@ impl OrbitApp {
         this: Entity<OrbitApp>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut sections = vec![
-            self.permissions_baseline(theme, this.clone(), cx),
-            self.auto_review_section(theme, this.clone(), cx),
-        ];
+        let mut sections = vec![self.permissions_baseline(theme, this.clone(), cx)];
+        if self.shows_auto_review_model() {
+            sections.push(self.auto_review_section(theme, this.clone(), cx));
+        }
         // Full access runs before the rules and has no requests to review.
         if self.access_mode == AccessMode::FullAccess {
             sections.push(self.full_access_statement(theme));
@@ -305,24 +301,8 @@ impl OrbitApp {
         this: Entity<OrbitApp>,
         cx: &Context<Self>,
     ) -> AnyElement {
-        if self.remote_host_name().is_some() {
-            return self.settings_section(
-                theme,
-                &tr!("permissions.auto_review"),
-                vec![self.setting_row(
-                    theme,
-                    &tr!("permissions.auto_review_local_only"),
-                    None,
-                    None,
-                    None,
-                )],
-            );
-        }
-
-        let (options, selected) = auto_review_model_options(
-            &self.available_models,
-            self.auto_review.model.as_ref(),
-        );
+        let (options, selected) =
+            auto_review_model_options(&self.available_models, self.auto_review.model.as_ref());
         let model_hint = if selected == 0 || selected > self.available_models.len() {
             Some(tr!("permissions.auto_review_model_required"))
         } else {
@@ -335,31 +315,16 @@ impl OrbitApp {
             options,
             selected,
             theme,
-            this.clone(),
+            this,
             cx,
         );
-        let mut rows = vec![self.setting_row(
+        let rows = vec![self.setting_row(
             theme,
             &tr!("permissions.auto_review_model"),
             model_hint.as_deref(),
             None,
             Some(picker),
         )];
-        if self.auto_review.enabled {
-            rows.push(self.setting_row(
-                theme,
-                &tr!("permissions.auto_review_legacy"),
-                None,
-                None,
-                Some(self.settings_toggle(
-                    "auto-review-legacy-toggle",
-                    true,
-                    theme,
-                    this,
-                    Self::disable_legacy_auto_review,
-                )),
-            ));
-        }
         self.settings_section_desc(
             theme,
             &tr!("permissions.auto_review"),

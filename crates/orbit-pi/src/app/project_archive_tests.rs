@@ -91,8 +91,9 @@ fn project_archive_filters_rows_and_keeps_session_archive_independent(
             assert!(app.sidebar_search.read(cx).text().is_empty());
             assert!(app.sidebar_query.is_empty());
             let sessions = app.sidebar_sessions_filtered();
-            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions.len(), 2);
             assert_eq!(sessions[0].path, kept.path);
+            assert_eq!(sessions[1].path, marked.path);
             let rows = app.sidebar_rows(&sessions, &HashSet::new());
             assert!(rows.iter().any(
                 |row| matches!(row, SideRow::Workspace { cwd, count: 0, .. } if cwd == &empty)
@@ -114,7 +115,9 @@ fn project_archive_filters_rows_and_keeps_session_archive_independent(
             }
             app.set_sidebar_project_filter(SidebarProjectFilter::Archived, cx);
             app.set_workspace_archived(&archived, false, cx);
-            assert!(app.sidebar_sessions_filtered().is_empty());
+            let sessions = app.sidebar_sessions_filtered();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].path, marked.path);
             assert!(crate::archive::contains(&marked.path));
             assert!(!crate::archive::contains(&kept.path));
             app.set_sidebar_project_filter(SidebarProjectFilter::All, cx);
@@ -141,6 +144,129 @@ fn project_archive_filters_rows_and_keeps_session_archive_independent(
         });
     });
     crate::archive::remove(&marked.path);
+}
+
+#[gpui::test]
+fn archived_sidebar_lists_individual_archives_once_across_projects(cx: &mut gpui::TestAppContext) {
+    let root = Path::new("/orbit-project-archive-tests/sidebar");
+    let active = root.join("active");
+    let archived = root.join("archived");
+    let removed = root.join("removed");
+    let live = session("sidebar-live", &active);
+    let archived_sessions = [
+        session("sidebar-active-archive", &active),
+        session("sidebar-listed-archive", &archived),
+        session("sidebar-removed-archive", &removed),
+    ];
+    for item in &archived_sessions {
+        crate::archive::add(&item.path);
+    }
+    cx.update(|cx| {
+        cx.set_global(theme::Theme::for_id(theme::ThemeId::Orbit));
+        let app = cx.new(OrbitApp::new);
+        app.update(cx, |app, _| {
+            app.workspaces = vec![active.clone(), archived.clone()];
+            app.archived_workspaces = HashSet::from([archived.clone()]);
+            app.sessions = [live.clone()]
+                .into_iter()
+                .chain(archived_sessions.iter().cloned())
+                .collect();
+            app.sidebar_project_filter = SidebarProjectFilter::Active;
+            app.sidebar_archived_filter = SidebarArchivedFilter::Hide;
+            let sessions = app.sidebar_sessions_filtered();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].path, live.path);
+
+            app.sidebar_project_filter = SidebarProjectFilter::Archived;
+            for filter in [
+                SidebarArchivedFilter::Hide,
+                SidebarArchivedFilter::Show,
+                SidebarArchivedFilter::Only,
+            ] {
+                app.sidebar_archived_filter = filter;
+                let sessions = app.sidebar_sessions_filtered();
+                let rows = app.sidebar_rows(&sessions, &HashSet::new());
+                let heading = rows
+                    .iter()
+                    .position(|row| matches!(row, SideRow::ArchivedSessionSection { count: 3 }))
+                    .expect("the archive has a labelled section");
+                assert!(rows
+                    .iter()
+                    .any(|row| matches!(row, SideRow::Workspace { cwd, .. } if cwd == &archived)));
+                let listed: Vec<_> = rows
+                    .iter()
+                    .filter_map(|row| match row {
+                        SideRow::Session(ix) => Some(sessions[*ix].path.as_path()),
+                        _ => None,
+                    })
+                    .collect();
+                assert_eq!(
+                    listed,
+                    archived_sessions.each_ref().map(|item| item.path.as_path())
+                );
+                assert!(rows[heading + 1..=heading + 3]
+                    .iter()
+                    .all(|row| matches!(row, SideRow::Session(_))));
+            }
+
+            app.sidebar_query = "/removed".into();
+            let sessions = app.sidebar_sessions_filtered();
+            assert_eq!(sessions.len(), 1);
+            assert_eq!(sessions[0].path, archived_sessions[2].path);
+        });
+    });
+    for item in &archived_sessions {
+        crate::archive::remove(&item.path);
+    }
+}
+
+#[gpui::test]
+fn archived_sidebar_keyboard_menu_restores_an_unlisted_session(cx: &mut gpui::TestAppContext) {
+    let root = tempfile::tempdir().unwrap();
+    let mut archived = session("sidebar-keyboard-restore", root.path());
+    archived.path = root.path().join("session.jsonl");
+    std::fs::write(&archived.path, "").unwrap();
+    crate::archive::add(&archived.path);
+    cx.update(|cx| {
+        cx.set_global(theme::Theme::for_id(theme::ThemeId::Orbit));
+        crate::bind_keys(cx);
+    });
+    let (app, cx) = cx.add_window_view(|_, cx| {
+        let mut app = OrbitApp::new(cx);
+        for dependency in &mut app.deps {
+            dependency.installed = true;
+        }
+        app.setup_open = false;
+        app.settings_open = false;
+        app.sidebar_visible = true;
+        app.workspaces.clear();
+        app.archived_workspaces.clear();
+        app.sidebar_project_filter = SidebarProjectFilter::Archived;
+        app.sidebar_archived_filter = SidebarArchivedFilter::Hide;
+        app.sessions = vec![archived.clone()];
+        app
+    });
+    cx.simulate_resize(gpui::size(px(1200.), px(640.)));
+    cx.update(|window, cx| window.focus(&app.read(cx).sidebar_focus));
+    cx.simulate_keystrokes("end shift-f10");
+    cx.update(|_, cx| {
+        let menu = app
+            .read(cx)
+            .session_menu
+            .as_ref()
+            .expect("open the session menu");
+        assert_eq!(menu.path, archived.path);
+        assert!(!menu.reorderable);
+    });
+    cx.simulate_keystrokes("down down enter");
+    assert!(!crate::archive::contains(&archived.path));
+    cx.update(|window, cx| {
+        let app = app.read(cx);
+        assert!(app.session_menu.is_none());
+        assert!(app.sidebar_focus.is_focused(window));
+        assert!(app.sidebar_sessions_filtered().is_empty());
+        assert!(app.workspaces.is_empty());
+    });
 }
 
 #[gpui::test]

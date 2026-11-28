@@ -129,21 +129,10 @@ impl OrbitApp {
             .preferred_app(self.current_workspace.as_deref(), &self.open_in_apps)
     }
 
-    pub(super) fn open_workspace_in_app(
-        &mut self,
-        path: &Path,
-        app_id: &str,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(app) = self
-            .open_in_apps
-            .iter()
-            .find(|app| app.id == app_id)
-            .cloned()
-        else {
+    fn select_open_in_app(&mut self, path: &Path, app_id: &str, cx: &mut Context<Self>) {
+        if !self.open_in_apps.iter().any(|app| app.id == app_id) {
             return;
-        };
-        platform::open_path_in_app(path, &app);
+        }
         self.open_in_prefs.remember(path, app_id);
         let prefs = self.open_in_prefs.clone();
         let previous_save = self.open_in_save_task.take();
@@ -210,8 +199,8 @@ impl OrbitApp {
         cx.notify();
     }
 
-    /// Split "open in" control: preferred app icon on the left, chevron menu
-    /// on the right listing every installed editor/terminal.
+    /// Split "open in" control: launch the preferred app on the left, choose
+    /// the workspace's preferred editor, file manager, or terminal on the right.
     pub(super) fn render_open_in_control(&self, cx: &Context<Self>) -> Option<AnyElement> {
         let path = self.current_workspace.as_ref()?;
         let preferred = self.preferred_open_in_app(cx)?;
@@ -372,7 +361,7 @@ impl OrbitApp {
                 })
                 .on_mouse_up(MouseButton::Left, move |_, _, cx| {
                     this.update(cx, |app, cx| {
-                        app.open_workspace_in_app(&path, app_id, cx);
+                        app.select_open_in_app(&path, app_id, cx);
                     });
                 }),
             );

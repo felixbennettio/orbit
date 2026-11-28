@@ -3689,6 +3689,7 @@ enum SideRow {
     /// A day section in the date-grouped list: its bucket and how many
     /// sessions follow it. A label, not a control — nothing to open.
     DateSection { bucket: DateBucket, count: usize },
+    ArchivedSessionSection { count: usize },
 }
 
 /// The value carried by a project-group drag: the header's group label (the

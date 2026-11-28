@@ -130,6 +130,48 @@ test("does nothing when the setting is disabled", async () => {
   assert.deepEqual(pi.state.set, []);
 });
 
+test("turning off automatic titling discards an in-flight reply", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const ctx = fakeCtx();
+  let resolveTitle;
+  ctx.modelRegistry.complete = (_model, _request, _options) => new Promise((resolve) => {
+    resolveTitle = resolve;
+  });
+  pi.fire("agent_settled", {}, ctx);
+  assert.ok(resolveTitle, "on by default, even without a config file");
+
+  setConfig({ enabled: false, revision: "disabled" });
+  resolveTitle({ content: [{ type: "text", text: "Stale title" }] });
+  await pendingTitle();
+  assert.deepEqual(pi.state.set, []);
+
+  setConfig({ enabled: true, revision: "enabled-again" });
+  const next = fakeCtx();
+  pi.fire("agent_settled", {}, next);
+  await pendingTitle();
+  assert.deepEqual(pi.state.set, ["Fix login redirect"]);
+});
+
+test("turning automatic titling back on does not revive a previous reply", async () => {
+  setConfig({ enabled: true, revision: "initial" });
+  const pi = fakePi();
+  activate(pi);
+  const ctx = fakeCtx();
+  let resolveTitle;
+  ctx.modelRegistry.complete = () => new Promise((resolve) => {
+    resolveTitle = resolve;
+  });
+  pi.fire("agent_settled", {}, ctx);
+  assert.ok(resolveTitle, "the first request is in flight");
+
+  setConfig({ enabled: false, revision: "disabled" });
+  setConfig({ enabled: true, revision: "enabled-again" });
+  resolveTitle({ content: [{ type: "text", text: "Stale title" }] });
+  await pendingTitle();
+  assert.deepEqual(pi.state.set, []);
+});
+
 test("never clobbers a name that is already set", async () => {
   setConfig({ enabled: true, model: null });
   const pi = fakePi({ name: "Manual title" });

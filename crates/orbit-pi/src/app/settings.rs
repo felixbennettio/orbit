@@ -5699,10 +5699,24 @@ impl OrbitApp {
         )
     }
 
-    /// Flip auto session titles on/off and persist it for the extension.
+    /// Flip auto session titles on/off and invalidate in-flight automatic requests.
     pub(super) fn toggle_auto_title(&mut self, cx: &mut Context<Self>) {
-        self.auto_title.enabled = !self.auto_title.enabled;
-        self.auto_title.persist();
+        self.save_auto_title(self.auto_title.toggled(), cx);
+    }
+
+    fn save_auto_title(
+        &mut self,
+        config: crate::auto_title::AutoTitleConfig,
+        cx: &mut Context<Self>,
+    ) {
+        match config.persist() {
+            Ok(()) => self.auto_title = config,
+            Err(error) => self.set_error(tr!(
+                "errors.could_not_write",
+                path = crate::auto_title::store_path().display().to_string(),
+                error = error
+            )),
+        }
         cx.notify();
     }
 
@@ -8107,6 +8121,14 @@ impl OrbitApp {
                         .open(open)
                         .selector(id);
                     let chip = match model_provider {
+                        None if kind == SettingsSelect::AccessMode => {
+                            let access = self.access_mode;
+                            chip.leading(icon_dyn(
+                                access.icon(),
+                                context_menu::ICON.px(&theme),
+                                access.icon_tint(&theme).unwrap_or(theme.text_muted),
+                            ))
+                        }
                         Some(provider) => chip.leading(icon_dyn(
                             provider_icon(provider),
                             context_menu::ICON.px(&theme),
@@ -8300,6 +8322,18 @@ impl OrbitApp {
                                         provider_mark_color(provider, &theme, theme.text_muted),
                                     ))
                                 })
+                                .when_some(
+                                    (kind == SettingsSelect::AccessMode)
+                                        .then(|| AccessMode::ALL.get(orig_ix).copied())
+                                        .flatten(),
+                                    |row, access| {
+                                        row.child(icon_dyn(
+                                            access.icon(),
+                                            context_menu::ICON.px(&theme),
+                                            access.icon_tint(&theme).unwrap_or(theme.text_muted),
+                                        ))
+                                    },
+                                )
                                 .when_some(
                                     marks.as_ref().and_then(|marks| marks.get(orig_ix).copied()),
                                     |row, mark| row.child(select_mark(mark, &theme)),
@@ -8543,9 +8577,9 @@ impl OrbitApp {
                             id: model.id.clone(),
                         })
                 };
-                self.auto_title.model = model;
-                self.auto_title.persist();
-                cx.notify();
+                let mut config = self.auto_title.clone();
+                config.model = model;
+                self.save_auto_title(config, cx);
                 return true;
             }
             SettingsSelect::ReportModel => {

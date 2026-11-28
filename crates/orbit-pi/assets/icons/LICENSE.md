@@ -11,3 +11,6 @@ its trademark policy), so those shells fall back to `terminal.svg`.
 `stop-square.svg` is Orbit's own: a plain filled rounded square for the
 composer's Stop control (the HugeIcons free set has only the outlined square,
 which Orbit uses to mean *failed*). Same license as the rest of Orbit.
+
+`access-terminal-hexagon.svg` and `access-shield-alert.svg` are original Orbit icons under
+Orbit's license.

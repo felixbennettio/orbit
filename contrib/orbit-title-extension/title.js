@@ -46,7 +46,10 @@ export function parseConfig(raw) {
     model.id.length > 0
       ? { provider: model.provider, id: model.id }
       : null;
-  return { enabled, model: normalizedModel };
+  const revision = typeof value.revision === "string" ? value.revision : undefined;
+  return revision === undefined
+    ? { enabled, model: normalizedModel }
+    : { enabled, model: normalizedModel, revision };
 }
 
 /** The text of one message's content (string or block array). */

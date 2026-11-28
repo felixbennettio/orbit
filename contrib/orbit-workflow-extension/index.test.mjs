@@ -93,6 +93,27 @@ test("build keeps every tool", async () => {
   assert.deepEqual(pi.state.tools, ["read", "bash", "edit", "write", "grep"]);
 });
 
+test("a running Build child follows its parent's live read-only mode and retains a pinned mode", async (t) => {
+  process.env.ORBIT_SUBAGENT_PARENT = "parent";
+  process.env.ORBIT_WORKFLOW_MODE = "build";
+  t.after(() => { delete process.env.ORBIT_SUBAGENT_PARENT; });
+  const pi = fakePi();
+  activate(pi);
+  const ctx = fakeCtx();
+  const call = (toolName, input) => pi.fire("tool_call", { toolName, input }, ctx);
+  assert.equal(await call("edit", {}), undefined);
+  for (const mode of ["plan", "ask"]) {
+    writeStore({ parent: mode, s1: "build" });
+    assert.match((await call("edit", {}))?.reason ?? "", /Switch to Build/);
+    assert.match((await call("bash", { command: "mkdir sample" }))?.reason ?? "", /read-only allowlist/);
+    assert.equal(await call("bash", { command: "git status --short" }), undefined);
+  }
+  writeStore({ parent: "build", s1: "build" });
+  assert.equal(await call("edit", {}), undefined);
+  process.env.ORBIT_WORKFLOW_MODE = "plan";
+  assert.match((await call("edit", {}))?.reason ?? "", /Plan mode/);
+});
+
 test("before_agent_start injects guidance and re-arms the mode live", async () => {
   writeStore({ s1: "plan" });
   const pi = fakePi();

@@ -356,11 +356,11 @@ impl PickerRow {
 /// description, and a check on the choice in force. Goes inside a
 /// [`picker_entry`]; the caller owns the id, the row fill, hover and click.
 ///
-/// `selected` is the choice in force (accent glyph, check); `highlighted` is
-/// the keyboard or pointer cursor. Either lifts the tile and the ink.
+/// `selected` is the choice in force (check); `highlighted` is the keyboard or
+/// pointer cursor. Either lifts the tile and the ink. The caller sets the glyph tint.
 pub(crate) fn option_row(
     theme: &Theme,
-    glyph: &'static str,
+    glyph: impl IntoElement,
     title: impl Into<gpui::SharedString>,
     description: impl Into<gpui::SharedString>,
     selected: bool,
@@ -380,15 +380,7 @@ pub(crate) fn option_row(
             } else {
                 theme.overlay
             })
-            .child(icon(
-                glyph,
-                context_menu::ICON.px(theme),
-                if selected {
-                    theme.accent_text
-                } else {
-                    theme.text_muted
-                },
-            ))
+            .child(glyph)
             .into_any_element(),
         div()
             .flex_1()
@@ -576,7 +568,7 @@ mod tests {
     fn only_the_choice_in_force_carries_a_check() {
         let theme = Theme::dark();
         let len = |selected, highlighted| {
-            option_row(&theme, "icons/check.svg", "A", "B", selected, highlighted).len()
+            option_row(&theme, div(), "A", "B", selected, highlighted).len()
         };
         assert_eq!(len(true, false), 3, "tile, text, check");
         assert_eq!(len(true, true), 3);

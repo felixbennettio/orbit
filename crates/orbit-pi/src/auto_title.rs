@@ -12,7 +12,8 @@
 //! `~/.orbit-pi/auto-title.json` — the same file the extension reads — and is
 //! parsed leniently so a malformed file can only fall back to the defaults.
 
-use std::path::PathBuf;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
 
 use serde_json::{json, Value};
 
@@ -30,6 +31,8 @@ pub(crate) struct AutoTitleConfig {
     pub enabled: bool,
     /// The model to ask. `None` means the session's active model.
     pub model: Option<TitleModel>,
+    /// Changes on every toggle so an old reply cannot be applied after re-enabling.
+    revision: Option<String>,
 }
 
 impl Default for AutoTitleConfig {
@@ -37,6 +40,7 @@ impl Default for AutoTitleConfig {
         Self {
             enabled: true,
             model: None,
+            revision: None,
         }
     }
 }
@@ -92,7 +96,29 @@ impl AutoTitleConfig {
                 id: id.to_string(),
             })
         });
-        Self { enabled, model }
+        let revision = value
+            .get("revision")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        Self {
+            enabled,
+            model,
+            revision,
+        }
+    }
+
+    /// Flip only the automatic setting, preserving the model selection.
+    pub fn toggled(&self) -> Self {
+        let mut config = self.clone();
+        config.enabled = !self.enabled;
+        config.revision = Some(
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+                .to_string(),
+        );
+        config
     }
 
     /// The wire shape the extension reads.
@@ -101,17 +127,28 @@ impl AutoTitleConfig {
             .model
             .as_ref()
             .map(|model| json!({ "provider": model.provider, "id": model.id }));
-        json!({ "enabled": self.enabled, "model": model }).to_string()
+        let mut value = json!({ "enabled": self.enabled, "model": model });
+        if let Some(revision) = &self.revision {
+            value["revision"] = json!(revision);
+        }
+        value.to_string()
     }
 
-    /// Persist to `~/.orbit-pi/auto-title.json`. Best-effort: the extension
-    /// simply keeps the previous/default setting if the write fails.
-    pub fn persist(&self) {
-        let path = store_path();
-        if let Some(parent) = path.parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        let _ = std::fs::write(path, self.to_json());
+    /// Replace the setting atomically so the extension never reads half a
+    /// write and falls back to enabled while the user is turning it off.
+    pub fn persist(&self) -> io::Result<()> {
+        self.persist_to(&store_path())
+    }
+
+    fn persist_to(&self, path: &Path) -> io::Result<()> {
+        let parent = path
+            .parent()
+            .expect("auto-title configuration has a parent");
+        std::fs::create_dir_all(parent)?;
+        let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+        temporary.write_all(self.to_json().as_bytes())?;
+        temporary.persist(path).map_err(|error| error.error)?;
+        Ok(())
     }
 }
 
@@ -148,6 +185,7 @@ mod tests {
                 provider: "ollama".into(),
                 id: "glm-5.3".into(),
             }),
+            revision: Some("123".into()),
         };
         assert_eq!(AutoTitleConfig::from_json(&config.to_json()), config);
     }
@@ -181,6 +219,30 @@ mod tests {
     #[test]
     fn explicit_false_disables() {
         assert!(!AutoTitleConfig::from_json(r#"{"enabled":false}"#).enabled);
+    }
+
+    #[test]
+    fn toggling_persists_a_new_revision_without_clearing_the_model() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("auto-title.json");
+        let original = AutoTitleConfig::from_json(
+            r#"{"enabled":true,"model":{"provider":"ollama","id":"glm-5.3"}}"#,
+        );
+        let disabled = original.toggled();
+        disabled.persist_to(&path).unwrap();
+        let saved = AutoTitleConfig::from_json(&std::fs::read_to_string(&path).unwrap());
+        assert!(!saved.enabled);
+        assert_eq!(saved.model, original.model);
+        assert_eq!(saved.revision, disabled.revision);
+        assert_ne!(saved.revision, original.revision);
+
+        let enabled = saved.toggled();
+        enabled.persist_to(&path).unwrap();
+        let replaced = AutoTitleConfig::from_json(&std::fs::read_to_string(&path).unwrap());
+        assert!(replaced.enabled);
+        assert_eq!(replaced.model, original.model);
+        assert_eq!(replaced.revision, enabled.revision);
+        assert_ne!(replaced.revision, saved.revision);
     }
 
     #[test]

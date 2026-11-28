@@ -15,7 +15,7 @@ use crate::ui::popover::{popover_list, PopoverExt};
 use crate::ui::resize::{resize_handle, ResizeAxis, ResizeLook};
 use crate::ui::row::option_row;
 use crate::ui::status_bar::{status_button, status_item, status_message, StatusBar};
-use gpui::StyledText;
+use gpui::{Div, Stateful, StyledText};
 
 use crate::theme::tokens::{
     button, context_menu, input, looping, panel, picker, ButtonSize, DynamicSpacing, IconSize,
@@ -26,6 +26,30 @@ use crate::ui::style::surface::SurfaceExt;
 use crate::ui::tooltip::Tooltip;
 use crate::widgets as ext_widgets;
 use crate::workspace_mark::{self, WorkspaceMark};
+
+fn disabled_toolbar_control(
+    id: &'static str,
+    glyph: &'static str,
+    label: String,
+    reason: String,
+    theme: &Theme,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .debug_selector(move || id.into())
+        .size(px(HEADER_CTRL_H))
+        .rounded(header_ctrl_radius(theme))
+        .flex()
+        .items_center()
+        .justify_center()
+        .disabled_state(theme)
+        .child(icon(
+            glyph,
+            ButtonSize::Medium.icon_size().px(theme),
+            theme.text_disabled,
+        ))
+        .tip(format!("{label} · {reason}"))
+}
 
 /// Height of a page's top bar (DESIGN.md: 44px header rows). The new-task
 /// backdrop is offset by it, so the picture starts below the title exactly
@@ -277,12 +301,7 @@ impl Render for OrbitApp {
         // unfiltered sessions still drive the workspace status glyphs.
         let all_sessions = self.sidebar_local_sessions();
         let archived_set: HashSet<PathBuf> = crate::archive::all().paths();
-        let sidebar_sessions = filter_sidebar_sessions(
-            all_sessions.clone(),
-            self.sidebar_archived_filter,
-            &archived_set,
-            &self.sidebar_query,
-        );
+        let sidebar_sessions = self.sidebar_sessions_for_rows(all_sessions.clone(), &archived_set);
         // A pinned session leads its project group; the sidebar sorts and
         // marks pinned rows from this snapshot (Orbit-owned state).
         let pinned: Rc<HashSet<PathBuf>> = Rc::new(crate::pins::all().paths());
@@ -512,12 +531,8 @@ impl Render for OrbitApp {
         // `terminal_visible` exists to stop a hidden shell requesting frames.
         // A full-page Review pane collapses the chat column, terminal
         // included, so it counts as hidden too.
-        let terminal_visible = self.terminal_panel.read(cx).is_open()
-            && !self.settings_open
-            && !self.usage_open
-            && !self.git_open
-            && !self.worktrees_open
-            && !pane_full;
+        let terminal_available = !self.settings_open && !feature_open && !pane_full;
+        let terminal_visible = terminal_available && self.terminal_panel.read(cx).is_open();
         // An expanded terminal is a page of its own, like Git or Usage: the
         // chat is skipped and the panel fills the card under the top bar. The
         // docks keep their place — it is the column, not the window.
@@ -643,20 +658,19 @@ impl Render for OrbitApp {
             self.terminal_panel
                 .update(cx, |panel, cx| panel.top_bar_leading(theme, cx))
         });
-        let mut top_controls = div().flex_none().flex().items_center().gap_2();
-        // Provider quota — a compact, provider-independent headroom meter.
-        // Hidden entirely on a pi without `quota.*` (or when no provider
-        // reports anything), so the bar never shows a fabricated value.
+        let mut top_controls = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(if compact_chrome {
+                DynamicSpacing::Base04.px(&theme)
+            } else {
+                DynamicSpacing::Base08.px(&theme)
+            });
+        // Keep the workbench actions in one cluster even on a fresh task.
+        // Quota is the exception: it is a readout and needs real provider data.
         top_controls = top_controls.children(self.render_quota_chip(compact_chrome, cx));
-        // Session details — its own chip right after the usage meter. It
-        // toggles the details panel in the right dock (see
-        // `render_session_details_panel`).
-        // A new task has no session to describe yet, so the chip waits for the
-        // first message, like the panel it opens.
-        top_controls = top_controls.children(
-            self.session_has_details()
-                .then(|| self.render_session_details_control(theme, cx)),
-        );
+        top_controls = top_controls.child(self.render_session_details_control(theme, cx));
         // Debug builds only: while a frame-time capture runs, the bar carries a
         // live count. It is the only feedback that proves frames are arriving —
         // a capture that samples nothing writes no report.
@@ -664,17 +678,11 @@ impl Render for OrbitApp {
         {
             top_controls = top_controls.children(perf_recording_chip(&theme));
         }
-        top_controls = top_controls.children(self.render_open_in_control(cx));
         top_controls = top_controls
-            // Review dock — the side-panel toggle and the working tree's
-            // change counts folded into one chip
-            // (see `render_review_panel_control`).
+            .child(self.render_header_open_in_control(theme, cx))
+            .child(self.render_git_control(theme, compact_chrome, cx))
             .child(self.render_review_panel_control(theme, pane_visible, cx))
-            // Terminal toggle — the bottom panel is a live surface a keystroke
-            // away (⌘J), so it keeps its own chip beside Review rather than
-            // hiding in a menu. See `render_terminal_control`.
-            .child(self.render_terminal_control(theme, terminal_visible, cx))
-            // Explorer — the project panel's own toggle, after the terminal's.
+            .child(self.render_terminal_control(theme, terminal_visible, terminal_available, cx))
             .child(self.render_explorer_control(theme, explorer_visible, cx));
 
         // A blocking extension dialog owns the keyboard while it is open. Focus
@@ -2361,7 +2369,7 @@ impl OrbitApp {
         let theme = *theme::get(cx);
         // Supervised is the default, so its name is not news: the chip keeps the
         // glyph alone and names the mode on hover instead. A widened mode
-        // (Full access, Auto-accept edits) is a deliberate departure from the
+        // (Full access, Auto Review, Auto-accept edits) is a deliberate departure from the
         // default, so that one keeps its label — there the label is the warning,
         // and it should be readable without hovering.
         //
@@ -2386,11 +2394,19 @@ impl OrbitApp {
             .child({
                 let chip = ChipButton::new("access-chip", ChipStyle::Quiet)
                     .selector("access-chip")
-                    .icon(mode.icon())
                     .open(self.access_menu_open)
                     // The label already names the mode when it is visible;
                     // the terse (icon-only) chip names it in the tooltip.
                     .caret(!terse);
+                let chip = if let Some(tint) = mode.icon_tint(&theme) {
+                    chip.leading(icon(
+                        mode.icon(),
+                        ButtonSize::Default.icon_size().px(&theme),
+                        tint,
+                    ))
+                } else {
+                    chip.icon(mode.icon())
+                };
                 let chip = if terse {
                     chip.tip(tip)
                 } else {
@@ -2472,7 +2488,15 @@ impl OrbitApp {
                     })
                     .children(option_row(
                         &theme,
-                        mode.icon(),
+                        icon(
+                            mode.icon(),
+                            context_menu::ICON.px(&theme),
+                            mode.icon_tint(&theme).unwrap_or(if selected {
+                                theme.accent_text
+                            } else {
+                                theme.text_muted
+                            }),
+                        ),
                         mode.label(),
                         mode.description(),
                         selected,
@@ -2577,7 +2601,15 @@ impl OrbitApp {
                     })
                     .children(option_row(
                         &theme,
-                        mode.icon(),
+                        icon(
+                            mode.icon(),
+                            context_menu::ICON.px(&theme),
+                            if selected {
+                                theme.accent_text
+                            } else {
+                                theme.text_muted
+                            },
+                        ),
                         mode.label(),
                         mode.description(),
                         selected,
@@ -3068,10 +3100,9 @@ impl OrbitApp {
             && !self.project_panel.read(cx).is_open()
     }
 
-    /// Whether there is a session to describe. The new-task page (no
-    /// transcript yet) has no name, context or identifiers worth showing, so
-    /// the chip and the panel stay hidden until the first message lands; a
-    /// panel the user left open comes back with it.
+    /// Whether there is a session to describe. The new-task page has no
+    /// transcript yet, so the details control is disabled and its dock hidden.
+    /// A panel the user left open comes back with the transcript.
     pub(super) fn session_has_details(&self) -> bool {
         !self.transcript.is_empty()
     }
@@ -4200,30 +4231,60 @@ impl OrbitApp {
             })
     }
 
-    /// The right dock's top-bar affordance: the working tree's `+N −N` change
-    /// counts when the tree is dirty, and the side-panel toggle otherwise. The
-    /// counts open the Git page's **Changes** tab (the diff they name); the
-    /// plain glyph toggles Review. Either state stays lifted while its target
-    /// is visible.
-    pub(super) fn render_review_panel_control(
-        &self,
-        theme: Theme,
-        pane_visible: bool,
-        cx: &Context<Self>,
-    ) -> impl IntoElement + use<> {
-        // The counts stay off while the pane or the Git page already shows the
-        // same diff, matching the standalone chip's old visibility rule.
-        let dirty = (self.added > 0 || self.removed > 0) && !pane_visible && !self.git_open;
+    fn local_toolbar_unavailable(&self) -> Option<String> {
+        self.remote_host_name()
+            .map(|host| tr!("remote.surface_unavailable", host = host))
+            .or_else(|| {
+                self.current_workspace
+                    .is_none()
+                    .then(|| tr!("explorer.err_no_workspace"))
+            })
+    }
+
+    fn render_header_open_in_control(&self, theme: Theme, cx: &Context<Self>) -> AnyElement {
+        let reason = match self.local_toolbar_unavailable() {
+            Some(reason) => reason,
+            None => {
+                if let Some(control) = self.render_open_in_control(cx) {
+                    return control;
+                }
+                tr!("usage.unavailable")
+            }
+        };
+        disabled_toolbar_control(
+            "header-open-in",
+            "icons/arrow-up-right.svg",
+            tr!("open_in.choose_app"),
+            reason,
+            &theme,
+        )
+        .into_any_element()
+    }
+
+    /// Git keeps its own entry point, with the change counts when space allows.
+    fn render_git_control(&self, theme: Theme, compact: bool, cx: &Context<Self>) -> Stateful<Div> {
+        let glyph = "icons/sidebar-git.svg";
+        let tooltip = self.git_nav_tooltip();
+        if self.current_workspace.is_none() && self.remote.is_none() {
+            return disabled_toolbar_control(
+                "header-git",
+                glyph,
+                tooltip,
+                tr!("git_panel.status_no_workspace"),
+                &theme,
+            );
+        }
+
+        let dirty = self.remote.is_none() && (self.added > 0 || self.removed > 0) && !self.git_open;
+        let show_counts = dirty && !compact;
         let chip = press(header_chip(
             div()
-                .id("toggle-side-pane")
+                .id("header-git")
                 .group(BUTTON_GROUP)
                 .h(px(HEADER_CTRL_H))
                 .min_w(px(HEADER_CTRL_H))
-                .px(if dirty {
-                    ButtonSize::Medium.padding_x(&theme)
-                } else {
-                    px(0.)
+                .when(show_counts, |chip| {
+                    chip.px(ButtonSize::Medium.padding_x(&theme))
                 })
                 .rounded(header_ctrl_radius(&theme))
                 .flex()
@@ -4233,59 +4294,76 @@ impl OrbitApp {
                 .cursor_pointer(),
             &theme,
         ))
-        // One or the other, never both: the counts stand in for the glyph
-        // while the tree is dirty, so the chip cannot grow two things wide.
-        .children((!dirty).then(|| {
-            icon(
-                "icons/sidebar-toggle-right.svg",
-                ButtonSize::Medium.icon_size().px(&theme),
-                if pane_visible {
-                    theme.text_primary
-                } else {
-                    theme.text_secondary
-                },
+        .debug_selector(|| "header-git".into())
+        .when(self.git_open, |chip| header_lift(chip, &theme))
+        .child(icon(
+            glyph,
+            ButtonSize::Medium.icon_size().px(&theme),
+            if self.git_open {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            },
+        ))
+        .when(show_counts, |chip| {
+            chip.child(
+                div()
+                    .text_size(TextSize::Small.px(&theme))
+                    .text_color(theme.success)
+                    .child(format!("+{}", self.added)),
             )
-        }))
-        .children(dirty.then(|| {
-            div()
-                .flex()
-                .items_center()
-                .gap(DynamicSpacing::Base06.px(&theme))
-                .child(
-                    div()
-                        .text_size(TextSize::Small.px(&theme))
-                        .text_color(theme.success)
-                        .child(format!("+{}", self.added)),
-                )
-                .child(
-                    div()
-                        .text_size(TextSize::Small.px(&theme))
-                        .text_color(theme.error)
-                        .child(format!("-{}", self.removed)),
-                )
-        }));
-        let chip = if pane_visible {
-            header_lift(chip, &theme)
-        } else {
-            chip
-        };
-        // The dirty chip is the Git page's Changes tab; the clean chip is the
-        // Review toggle. Label the control by what the current glyph does.
-        let tooltip = if dirty {
-            commands::tooltip(CommandId::OpenGit, false)
-        } else {
-            commands::tooltip(CommandId::ToggleSidePanel, pane_visible)
-        };
+            .child(
+                div()
+                    .text_size(TextSize::Small.px(&theme))
+                    .text_color(theme.error)
+                    .child(format!("-{}", self.removed)),
+            )
+        });
         chip.tip(tooltip).on_mouse_up(
             MouseButton::Left,
             cx.listener(move |this, event: &MouseUpEvent, window, cx| {
                 if dirty {
                     this.open_git_changes(cx);
                 } else {
-                    this.on_toggle_side_pane(event, window, cx);
+                    this.on_git_nav_click(event, window, cx);
                 }
             }),
         )
+    }
+
+    /// The side panel always has its own toggle, independent of Git status.
+    pub(super) fn render_review_panel_control(
+        &self,
+        theme: Theme,
+        pane_visible: bool,
+        cx: &Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let id = "toggle-side-pane";
+        let glyph = "icons/sidebar-toggle-right.svg";
+        let tooltip = commands::tooltip(CommandId::ToggleSidePanel, pane_visible);
+        if let Some(reason) = self
+            .local_toolbar_unavailable()
+            .or_else(|| self.usage_open.then(|| tr!("sidepane.back_to_chat")))
+        {
+            return disabled_toolbar_control(id, glyph, tooltip, reason, &theme);
+        }
+        header_icon_button(
+            id,
+            &theme,
+            pane_visible,
+            icon(
+                glyph,
+                ButtonSize::Medium.icon_size().px(&theme),
+                if pane_visible {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                },
+            ),
+        )
+        .debug_selector(move || id.into())
+        .tip(tooltip)
+        .on_mouse_up(MouseButton::Left, cx.listener(Self::on_toggle_side_pane))
     }
 
     /// The top bar's terminal toggle (⌘J): one chip, lifting while the bottom
@@ -4295,14 +4373,27 @@ impl OrbitApp {
         &self,
         theme: Theme,
         terminal_visible: bool,
+        terminal_available: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        let id = "header-terminal";
+        let glyph = "icons/terminal.svg";
+        let tooltip = commands::tooltip(CommandId::ToggleTerminal, terminal_visible);
+        if !terminal_available {
+            return disabled_toolbar_control(
+                id,
+                glyph,
+                tooltip,
+                tr!("sidepane.back_to_chat"),
+                &theme,
+            );
+        }
         header_icon_button(
-            "header-terminal",
+            id,
             &theme,
             terminal_visible,
             icon(
-                "icons/terminal.svg",
+                glyph,
                 ButtonSize::Medium.icon_size().px(&theme),
                 if terminal_visible {
                     theme.text_primary
@@ -4311,10 +4402,8 @@ impl OrbitApp {
                 },
             ),
         )
-        .tip(commands::tooltip(
-            CommandId::ToggleTerminal,
-            terminal_visible,
-        ))
+        .debug_selector(move || id.into())
+        .tip(tooltip)
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|this, _: &MouseUpEvent, window, cx| {
@@ -4330,27 +4419,32 @@ impl OrbitApp {
         theme: Theme,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        let open = self.session_details_open;
-        div().relative().child(
-            header_icon_button(
-                "header-session-details",
-                &theme,
-                open,
-                icon(
-                    "icons/session-details.svg",
-                    ButtonSize::Medium.icon_size().px(&theme),
-                    if open {
-                        theme.text_primary
-                    } else {
-                        theme.text_secondary
-                    },
-                ),
-            )
-            .tip(tr!("session.session_details"))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(Self::on_session_details_click),
+        let id = "header-session-details";
+        let glyph = "icons/session-details.svg";
+        let label = tr!("session.session_details");
+        if !self.session_has_details() {
+            return disabled_toolbar_control(id, glyph, label, tr!("session.no_active"), &theme);
+        }
+        let open = self.session_details_visible(cx);
+        header_icon_button(
+            id,
+            &theme,
+            open,
+            icon(
+                glyph,
+                ButtonSize::Medium.icon_size().px(&theme),
+                if open {
+                    theme.text_primary
+                } else {
+                    theme.text_secondary
+                },
             ),
+        )
+        .debug_selector(move || id.into())
+        .tip(label)
+        .on_mouse_up(
+            MouseButton::Left,
+            cx.listener(Self::on_session_details_click),
         )
     }
 
@@ -4363,12 +4457,18 @@ impl OrbitApp {
         explorer_visible: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        let id = "header-explorer";
+        let glyph = "icons/folder.svg";
+        let tooltip = commands::tooltip(CommandId::ToggleProjectPanel, explorer_visible);
+        if let Some(reason) = self.local_toolbar_unavailable() {
+            return disabled_toolbar_control(id, glyph, tooltip, reason, &theme);
+        }
         header_icon_button(
-            "header-explorer",
+            id,
             &theme,
             explorer_visible,
             icon(
-                "icons/folder.svg",
+                glyph,
                 ButtonSize::Medium.icon_size().px(&theme),
                 if explorer_visible {
                     theme.text_primary
@@ -4377,11 +4477,8 @@ impl OrbitApp {
                 },
             ),
         )
-        .debug_selector(|| "header-explorer".into())
-        .tip(commands::tooltip(
-            CommandId::ToggleProjectPanel,
-            explorer_visible,
-        ))
+        .debug_selector(move || id.into())
+        .tip(tooltip)
         .on_mouse_up(
             MouseButton::Left,
             cx.listener(|this, _: &MouseUpEvent, _, cx| this.toggle_project_panel(cx)),
@@ -4449,9 +4546,7 @@ impl OrbitApp {
         theme: Theme,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
-        // Git — opens (or leaves) the Git page (⌘⇧G). Lives in the footer,
-        // ahead of Usage, because it is a workbench destination, not a
-        // readout; the top bar keeps it in the "…" overflow.
+        // Git also stays here beside Usage as a workbench destination.
         // A dot marks local changes or new issues / pull requests; the tooltip
         // names which, so the dot is never the only signal.
         let git = navigation_icon_button(
@@ -5528,8 +5623,7 @@ impl OrbitApp {
     /// the bar's `Approval` context (↑/↓ move, ⏎ confirms, esc denies). It
     /// reveals by animating its own height so the page never jumps.
     pub(super) fn approval_bar(&self, window: &Window, cx: &Context<Self>) -> Option<AnyElement> {
-        /// Fixed row height — a single-line prompt, so the reveal can animate
-        /// a known height and the surrounding layout can never reflow abruptly.
+        /// Keep each layout at a predictable height during the reveal.
         const BAR_H: f32 = 48.;
         const GAP: f32 = 8.;
 
@@ -5546,6 +5640,13 @@ impl OrbitApp {
                 tr!("approval.allow_tool", tool = request.tool)
             };
         let detail = request.detail.clone();
+        let reason = request.reason.as_ref().map(|reason| reason.label());
+        let bar_h = px(BAR_H)
+            + if reason.is_some() {
+                TextSize::Small.px(&theme) + DynamicSpacing::Base06.px(&theme)
+            } else {
+                px(0.)
+            };
 
         let mut buttons = div()
             .flex()
@@ -5599,7 +5700,7 @@ impl OrbitApp {
         let bar = div()
             .id("approval-bar")
             .w_full()
-            .h(px(BAR_H))
+            .h(bar_h)
             .mb(px(GAP))
             .px(DynamicSpacing::Base12.px(&theme))
             .floating_card_surface(
@@ -5655,6 +5756,19 @@ impl OrbitApp {
                                 .text_color(theme.text_muted)
                                 .child(detail),
                         )
+                    })
+                    .when_some(reason, |col, reason| {
+                        col.child(
+                            div()
+                                .id("approval-reason")
+                                .truncate()
+                                .text_size(TextSize::Small.px(&theme))
+                                .text_color(theme.text_secondary)
+                                .child(reason.clone())
+                                .tooltip(move |_, cx| {
+                                    cx.new(|_| Tooltip::new(reason.clone())).into()
+                                }),
+                        )
                     }),
             )
             .child(buttons);
@@ -5668,7 +5782,7 @@ impl OrbitApp {
                 "approval-in",
                 Animation::new(Motion::Layout.duration(&theme))
                     .with_easing(Motion::Layout.easing()),
-                move |el, d| el.max_h(px(BAR_H * d)).mb(px(GAP * d)).opacity(d),
+                move |el, d| el.max_h(bar_h * d).mb(px(GAP * d)).opacity(d),
             )
             .into_any_element()
         };

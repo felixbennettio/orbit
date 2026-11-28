@@ -380,6 +380,8 @@ export function parseRequest(params) {
 export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, counts = sessionCounts }) {
   const now = deps.now;
   const sessionId = safeSessionId(ctx);
+  const entries = branchEntries(ctx);
+  const userEntryId = entries.findLast((entry) => entry?.type === "message" && entry.message?.role === "user")?.id;
   const cwd = typeof params?.cwd === "string" && params.cwd !== "" ? params.cwd : ctx?.cwd ?? process.cwd();
 
   const builtins = safeBuiltins();
@@ -433,7 +435,7 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
     sessionId,
     store: readWorkflowStore(path.join(deps.home ?? os.homedir(), ".orbit-pi", "workflow.json")),
     env: deps.env,
-    entries: branchEntries(ctx),
+    entries,
   });
   // In the absence of a relay, only previously authorized tool families
   // may raise the launch ceiling. Pattern rules still apply per call.
@@ -516,12 +518,17 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
   // are cleared first. Both are display-only and never fail the run.
   const runId = `${now().toString(36)}${randomUUID().replaceAll("-", "").slice(0, 12)}`;
   pruneLogs({ home: deps.home, now: now() });
+  const parentWorkspace = canonicalWorkspace(ctx?.cwd);
   const runOne = async (agent, task, access) => {
+    // Use the same resolved path for spawn, trust, and the approval relay.
+    // Do not resolve the model-supplied path again once the child is running.
+    const workspace = canonicalWorkspace(cwd);
+    const sameWorkspace = parentWorkspace !== null && workspace === parentWorkspace;
     const state = newChildState({
       id: `c${children.length + 1}`,
       agent,
       task,
-      cwd,
+      cwd: workspace ?? cwd,
       workflowMode: agentMode(agent),
       now: now(),
     });
@@ -536,14 +543,14 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
       access,
       parentModel: modelId(ctx?.model),
       parentThinking: typeof ctx?.thinkingLevel === "string" ? ctx.thinkingLevel : null,
-      parentCwd: ctx?.cwd,
+      sameWorkspace,
       onProgress: progress.push,
       approval: canRelay ? (request, signal, resolve, accept) => {
         if (request.phase !== "ask") return;
-        const sameWorkspace = sameCanonicalWorkspace(ctx?.cwd, state.cwd);
         pi.events.emit("orbit:child-approval", {
           request, ctx, signal, resolve, accept, agent: agent.name,
           cwd: sameWorkspace ? null : state.cwd,
+          delegation: { sessionId, access, workflowMode: state.workflowMode, ceiling: state.capability, sameWorkspace, userEntryId },
         });
       } : null,
       runId,
@@ -653,32 +660,14 @@ function branchEntries(ctx) {
   }
 }
 
-/**
- * Resolve a workspace identity for trust decisions. Symlinks are collapsed
- * when the path exists; a missing/inaccessible path still gets a lexical
- * identity rather than making delegation fail. Blank/unusable input stays
- * unknown and can never establish trust.
- */
-export function canonicalWorkspace(cwd) {
+/** Only an existing, resolved workspace can establish trust. */
+function canonicalWorkspace(cwd) {
   if (typeof cwd !== "string" || cwd.trim() === "") return null;
-  let resolved;
   try {
-    resolved = path.resolve(cwd);
+    return fs.realpathSync.native(cwd);
   } catch {
     return null;
   }
-  try {
-    return fs.realpathSync(resolved);
-  } catch {
-    return resolved;
-  }
-}
-
-/** Project trust and MCP secrets may cross only inside this one workspace. */
-export function sameCanonicalWorkspace(parentCwd, childCwd) {
-  const parent = canonicalWorkspace(parentCwd);
-  const child = canonicalWorkspace(childCwd);
-  return parent !== null && child !== null && parent === child;
 }
 
 function modelId(model) {
@@ -832,7 +821,7 @@ export async function runChild(state, {
   access,
   parentModel,
   parentThinking,
-  parentCwd,
+  sameWorkspace = false,
   onProgress,
   approval = null,
   runId = null,
@@ -856,7 +845,6 @@ export async function runChild(state, {
     return state;
   }
 
-  const sameWorkspace = sameCanonicalWorkspace(parentCwd, state.cwd);
   const argv = buildArgv({
     promptPath,
     prompt: `Task: ${state.task}`,

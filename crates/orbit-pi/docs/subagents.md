@@ -60,7 +60,8 @@ The parent workflow and the child's resolved access mode govern launch. Plan and
 | Access mode | Build | Plan / Ask |
 |---|---|---|
 | Supervised | read | read |
-| Auto-accept edits or Auto Review | edit | read |
+| Auto-accept edits | edit | read |
+| Auto Review | all | read |
 | Full access | exec / all | read |
 
 If neither a matching permission grant nor a manual approval route supports the declared capability, preflight can refuse the delegation before spawning.
@@ -162,7 +163,7 @@ one:
   list rather than silently narrowed.
 - **Mode** — inherit the session, or pin Plan / Build / Ask. The more
   restrictive of this and the session's mode wins.
-- **Access** — Inherit follows the parent session live, including its remembered grants. A custom mode applies to new children and uses its own baseline without the parent’s remembered grants. Auto Review sends child approval requests to the parent’s manual approval bar. Tool ceilings, Plan and Ask, explicit denies, and remote Supervised access still apply.
+- **Access** — Inherit follows the parent session live, including its remembered grants. A custom mode applies to new children and uses its own baseline without the parent’s remembered grants. In Auto Review, eligible local subagents in the same workspace use the parent's reviewer. Requests the reviewer declines or cannot review go to the parent’s manual approval bar. Tool ceilings, Plan and Ask, explicit denies, and remote Supervised access still apply.
 - **Model and thinking** — leave empty to inherit the session's; otherwise
   `provider/model` and a level from `off` to `max`.
 - **Description** — paid for on every turn of every session, so the page counts

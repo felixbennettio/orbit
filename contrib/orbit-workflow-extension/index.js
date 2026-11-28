@@ -41,7 +41,9 @@ import {
   wasScopedReadOnly,
 } from "./policy.js";
 
-/** `~/.orbit-pi/workflow.json`, resolved per call so a test `HOME` is honored. */
+const WORKFLOW_CHECK = "orbit:workflow-check";
+
+/** Resolve `~/.orbit-pi/workflow.json` on each read. */
 function storePath() {
   return path.join(os.homedir(), ".orbit-pi", "workflow.json");
 }
@@ -82,9 +84,15 @@ export function lastCustom(entries, customType) {
  */
 export function resolveMode(ctx, entries) {
   const sessionId = ctx?.sessionManager?.getSessionId?.();
+  const fromEnv = process.env.ORBIT_WORKFLOW_MODE;
+  const parent = process.env.ORBIT_SUBAGENT_PARENT;
+  if (parent || process.env.ORBIT_SUBAGENT_CEILING) {
+    if (fromEnv === "plan" || fromEnv === "ask") return fromEnv;
+    const liveParent = readStoredMode(parent);
+    if (liveParent === "plan" || liveParent === "ask") return liveParent;
+  }
   const stored = readStoredMode(sessionId);
   if (stored) return stored;
-  const fromEnv = process.env.ORBIT_WORKFLOW_MODE;
   if (typeof fromEnv === "string" && MODES.includes(fromEnv)) return fromEnv;
   const branch = Array.isArray(entries) ? entries : [];
   for (let index = branch.length - 1; index >= 0; index -= 1) {
@@ -109,6 +117,9 @@ function registeredPolicyTools(pi) {
 }
 
 export default function activate(pi) {
+  // A child approval can await the parent after this extension's own
+  // tool_call hook. Let the guard reuse the exact policy on its final check.
+  pi.events?.on(WORKFLOW_CHECK, ({ mode, tool, input, respond }) => respond(blockReason(mode, tool, input)));
   let appliedMode = null;
   /**
    * Tool names this extension removed from the active set. Tracked across

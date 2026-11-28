@@ -954,14 +954,14 @@ approval window) is refused.
 page. `docs/permissions.md` is the reference.
 
 Auto Review is a per-session access mode available in the composer and Settings
-→ Permissions. It shares the Auto-accept edits defaults and uses the explicitly
-selected Pi model for default Ask decisions in local main sessions in Build.
-Explicit Ask stays manual and Deny blocks. The guard sends tool arguments and
-the latest user text to the selected provider and accepts an exact `ALLOW` for
-one call only while the policy and model selection still permit it. Other
-outcomes use the approval bar. The model preference and the old opt-in live in
-`~/.orbit-pi/auto-review.json`. Existing opt-ins continue to cover Supervised and
-Auto-accept edits in eligible sessions and have a one-way Settings opt-out.
+→ Permissions. In Build it uses the same tool availability as Full access,
+subject to each subagent's tool ceiling. Reads can run directly. Other default
+approval requests use the selected model in eligible local sessions and
+same-workspace inheriting subagents. Explicit Ask stays manual and Deny blocks.
+The guard accepts an exact `ALLOW` for one call while the current policy, model,
+and user evidence still permit it. Other outcomes show an explanation alongside
+manual approval. The model preference in `~/.orbit-pi/auto-review.json` applies
+only to Auto Review.
 
 The Report a bug draft generator has a searchable model selector. It defaults to the active session model and saves an independent override in `~/.orbit-pi/bug-report-model.json`, leaving both the session and commit-message model unchanged.
 

@@ -228,7 +228,8 @@ test("a child's ceiling clamps what it may run", () => {
   // all is unrestricted
   assert.ok(ceilingAllows("all", "mcp__x"));
   assert.ok(ceilingAllows("all", "some_extension_tool"));
-  assert.ok(ceilingAllows("all", "subagent"));
+  assert.ok(!ceilingAllows("all", "subagent"));
+  assert.ok(!ceilingAllows("all", "todo"));
 });
 
 test("no ceiling behaves exactly as before", () => {
@@ -245,12 +246,12 @@ test("a ceiling block names the agent and the tool", () => {
 
 // ── permission rules ────────────────────────────────────────────────────
 
-test("network tools are their own kind but still allowed by the mode defaults", () => {
+test("Auto Review requires a decision on network tools by default", () => {
   assert.equal(classify("webfetch"), "net");
   assert.equal(classify("websearch"), "net");
   assert.equal(classify("WebFetch"), "net");
   for (const mode of MODES) {
-    assert.equal(decide(mode, "webfetch"), "allow", mode);
+    assert.equal(decide(mode, "webfetch"), mode === "auto-review" ? "ask" : "allow", mode);
   }
 });
 

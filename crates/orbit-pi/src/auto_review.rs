@@ -12,9 +12,6 @@ pub(crate) struct ReviewModel {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct AutoReviewConfig {
-    /// The existing opt-in for Supervised and Auto-accept edits. The UI can
-    /// clear it, while the per-session Auto Review mode only needs `model`.
-    pub enabled: bool,
     /// Without an explicit choice, permission requests stay manual.
     pub model: Option<ReviewModel>,
 }
@@ -27,20 +24,15 @@ impl AutoReviewConfig {
     }
 
     fn from_json(raw: &str) -> Self {
-        // Read the two fields independently so a malformed model can never be
-        // used, even if the config explicitly has enabled set to true.
+        // Unknown fields, including the old `enabled` switch, have no effect.
         let Ok(value) = serde_json::from_str::<serde_json::Value>(raw) else {
             return Self::default();
         };
-        let enabled = value
-            .get("enabled")
-            .and_then(serde_json::Value::as_bool)
-            .unwrap_or(false);
         let model = value
             .get("model")
             .and_then(|model| serde_json::from_value::<ReviewModel>(model.clone()).ok())
             .filter(|model| !model.provider.trim().is_empty() && !model.id.trim().is_empty());
-        Self { enabled, model }
+        Self { model }
     }
 
     pub fn save(&self) -> Result<(), String> {
@@ -69,13 +61,16 @@ mod tests {
         }
         assert_eq!(
             serde_json::to_value(AutoReviewConfig::default()).unwrap(),
-            serde_json::json!({"enabled": false, "model": null}),
+            serde_json::json!({"model": null}),
         );
     }
 
     #[test]
     fn auto_review_model_requires_both_exact_identifiers() {
-        for model in [r#"{"provider":"example"}"#, r#"{"provider":" ","id":"model"}"#] {
+        for model in [
+            r#"{"provider":"example"}"#,
+            r#"{"provider":" ","id":"model"}"#,
+        ] {
             let input = format!(r#"{{"enabled":true,"model":{model}}}"#);
             assert_eq!(AutoReviewConfig::from_json(&input).model, None);
         }
@@ -85,6 +80,9 @@ mod tests {
             "model": { "provider": "example~work", "id": "model" }
         });
         let config = AutoReviewConfig::from_json(&wire.to_string());
-        assert_eq!(serde_json::to_value(config).unwrap(), wire);
+        assert_eq!(
+            serde_json::to_value(config).unwrap(),
+            serde_json::json!({"model": wire["model"]}),
+        );
     }
 }

@@ -7,7 +7,7 @@
  *
  *   supervised        read/net → allow · edit/exec/other → ask
  *   auto-accept-edits read/net/edit → allow · exec/other → ask
- *   auto-review       same defaults as auto-accept-edits, with review of default asks
+ *   auto-review       verified reads → allow · other default calls → review or ask
  *   full-access       allow everything (no prompts)
  *
  * Two things narrow those defaults, and both are read fresh on every call so a
@@ -20,13 +20,9 @@
  *   action (allow / ask / deny). That is the per-command and per-agent
  *   granularity a mode cannot express: "`bash` may run, but `rm` asks".
  *
- * Precedence: **Full access short-circuits every rule** — it is Orbit's "this
- * session may do anything" switch, so nothing asks and nothing is refused
- * there. In the confined modes the scopes are resolved most specific first (a
- * subagent's own rules, then main-session rules, then `any`); the first scope
- * with a matching rule decides (within it deny > ask > allow), and with no
- * matching rule the mode default applies. A rule can never exceed a child's
- * ceiling, which is clamped before any of this runs.
+ * Full access skips the rule table in `decide`; the entry hook still enforces
+ * child ceilings, child Deny rules and a valid rules store. In other modes
+ * the first applicable scope wins, with deny > ask > allow within that scope.
  */
 import fs from "node:fs";
 import os from "node:os";
@@ -89,11 +85,8 @@ export const MAX_RULES = 200;
 const READ_TOOLS = new Set(["read", "grep", "find", "ls", "glob", "list"]);
 
 /**
- * Tools that reach the network. They are their own kind for one reason: a
- * fetch sends workspace text somewhere else, so it may deserve a prompt even
- * though it mutates nothing locally. The mode defaults allow them exactly as
- * before — a rule is the only way to gate one — so classifying them apart
- * changes no existing behavior.
+ * Tools that reach the network. Other modes allow these by default. Auto
+ * Review treats external effects and disclosure as unverified.
  */
 const NET_TOOLS = new Set(["webfetch", "websearch"]);
 
@@ -121,6 +114,15 @@ const MCP_PREFIX = "mcp__";
  * spawns anything.
  */
 const DELEGATE_TOOL = "subagent";
+const VERIFIED_INSPECTIONS = new Set(["pwd"]);
+const PARENT_ONLY = new Set([
+  DELEGATE_TOOL, "todo", "scratchpad", "watch_delivery", "wait_for_operations", "acknowledge_operation_result", "supervisor_consult",
+  "get_goal", "create_goal", "update_goal", "set_goal_tasks", "update_goal_task", "goal_questionnaire", "propose_goal_draft",
+]);
+
+export function parentOnlyTool(toolName) {
+  return PARENT_ONLY.has(toolName) || toolName === "bg_status" || /^bg_task(?:_|$)/.test(toolName);
+}
 
 /** A child's maximum risk, as the subagent extension derives it. */
 const CEILING_RANK = { read: 1, edit: 2, exec: 3, all: 4 };
@@ -165,9 +167,10 @@ export function defaultAction(mode, kind) {
   if (kind === "delegate") return "allow";
   const resolved = normalizeMode(mode);
   if (resolved === "full-access") return "allow";
-  // Reads and fetches are non-mutating, so every confined mode allows them.
-  if (kind === "read" || kind === "net") return "allow";
-  if ((resolved === "auto-accept-edits" || resolved === "auto-review") && kind === "edit") return "allow";
+  if (kind === "read") return "allow";
+  if (resolved === "auto-review") return "ask";
+  if (kind === "net") return "allow";
+  if (resolved === "auto-accept-edits" && kind === "edit") return "allow";
   return "ask";
 }
 
@@ -202,8 +205,12 @@ export function decide(mode, toolName, allowlist = [], options = {}) {
   );
   if (ruled !== null) return ruled;
   if (kind === "delegate") return "allow";
+  const resolved = normalizeMode(mode);
   if (grantable(name) && allowlist.includes(name)) return "allow";
-  return defaultAction(mode, kind);
+  // Exact inspection forms only. General shell parsing and repo-defined helpers
+  // should not be used as proof that an arbitrary command only observes.
+  if (resolved === "auto-review" && name === "bash" && VERIFIED_INSPECTIONS.has(options.input?.command)) return "allow";
+  return defaultAction(resolved, kind);
 }
 
 /**
@@ -402,13 +409,14 @@ export function ceilingAllows(ceiling, toolName) {
   const resolved = normalizeCeiling(ceiling);
   if (resolved === null) return true;
   const needed = TOOL_RANK[classify(toolName)] ?? TOOL_RANK.other;
-  return needed <= CEILING_RANK[resolved];
+  return needed <= CEILING_RANK[resolved] && !parentOnlyTool(toolName);
 }
 
 /** A block reason naming the agent, its tier and the refused tool. */
 export function ceilingBlockReason(ceiling, toolName, agent = "") {
   const resolved = normalizeCeiling(ceiling) ?? "all";
   const who = agent === "" ? "This subagent" : `Subagent ${agent}`;
+  if (parentOnlyTool(toolName)) return `Blocked: ${toolName} is reserved for the parent session; ${who} cannot use it`;
   if (resolved === "read") return `Blocked: ${who} is read-only and cannot use ${toolName}`;
   if (resolved === "edit") return `Blocked: ${who} may edit files but cannot use ${toolName}`;
   return `Blocked: ${who} may run commands but may not use ${toolName}`;
@@ -442,12 +450,16 @@ export function rulesFilePath() {
  * [`DEFAULT_MODE`].
  */
 export function readMode(sessionId, directory = modeFilePath()) {
-  if (!validSessionId(sessionId)) return DEFAULT_MODE;
+  return readStoredMode(sessionId, directory) ?? DEFAULT_MODE;
+}
+
+export function readStoredMode(sessionId, directory = modeFilePath()) {
+  if (!validSessionId(sessionId)) return null;
   try {
     const parsed = JSON.parse(fs.readFileSync(path.join(directory, `${sessionId}.json`), "utf8"));
-    return normalizeMode(parsed?.mode);
+    return MODES.includes(parsed?.mode) ? parsed.mode : null;
   } catch {
-    return DEFAULT_MODE;
+    return null;
   }
 }
 
@@ -503,9 +515,10 @@ export function confirmOptions(toolName) {
     : CONFIRM_OPTIONS.filter((option) => option !== OPTION_ALWAYS_ALLOW);
 }
 
-/** Build the guard title Orbit recognizes: `PREFIX + tool + "\t" + detail`. */
-export function formatTitle(toolName, detail) {
-  return `${GUARD_TITLE_PREFIX}${toolName}\t${detail}`;
+/** Build the guard title Orbit recognizes, with optional JSON metadata on a second line. */
+export function formatTitle(toolName, detail, reason = null) {
+  const title = `${GUARD_TITLE_PREFIX}${toolName}\t${detail}`;
+  return reason ? `${title}\n${JSON.stringify(reason)}` : title;
 }
 
 /** A short, single-line summary of a tool call's salient argument. */

@@ -88,9 +88,16 @@ impl AccessMode {
     /// The bundled icon path for the chip and picker row.
     pub fn icon(self) -> &'static str {
         match self {
-            Self::Supervised | Self::AutoReview | Self::FullAccess => "icons/lock.svg",
+            Self::Supervised => "icons/lock.svg",
             Self::AutoAcceptEdits => "icons/compose.svg",
+            Self::AutoReview => "icons/access-terminal-hexagon.svg",
+            Self::FullAccess => "icons/access-shield-alert.svg",
         }
+    }
+
+    /// An optional semantic status tint, shared by the composer and Settings.
+    pub(crate) fn icon_tint(self, theme: &crate::theme::Theme) -> Option<gpui::Hsla> {
+        (self == Self::FullAccess).then_some(theme.warning)
     }
 
     /// Load this session's mode. Legacy global modes are intentionally not

@@ -322,6 +322,7 @@ fn open_test_approval(app: &Entity<OrbitApp>, cx: &mut gpui::VisualTestContext) 
                 id: "guard-request".into(),
                 tool: "edit".into(),
                 detail: "notes.txt".into(),
+                reason: None,
                 options: vec!["Allow once".into(), "Deny".into()],
             },
             cx,

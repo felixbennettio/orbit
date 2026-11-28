@@ -17,6 +17,8 @@ use gpui::{
     Window,
 };
 
+use serde::Deserialize;
+
 use crate::composer::ComposerInput;
 use crate::theme::tokens::{list_item, modal, ButtonSize, DynamicSpacing, TextSize};
 use crate::theme::{self, Theme};
@@ -137,8 +139,74 @@ pub struct ApprovalRequest {
     pub tool: String,
     /// The salient argument (command, path, …), already trimmed to one line.
     pub detail: String,
+    /// Why the request needs a manual decision, when supplied by the guard.
+    pub reason: Option<ApprovalReason>,
     /// Buttons to offer, in order; the extension maps the chosen string back.
     pub options: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, PartialEq, Eq)]
+#[serde(tag = "code", content = "reason", rename_all = "snake_case")]
+pub enum ApprovalReason {
+    Reviewer(String),
+    ReviewerAsk,
+    ExplicitAsk,
+    ChildManual,
+    MissingModel,
+    MissingAuth,
+    Timeout,
+    Ineligible,
+    ImageInput,
+    EvidenceTooLarge,
+    ReviewFailed,
+}
+
+impl ApprovalReason {
+    fn from_metadata(metadata: &str) -> Option<Self> {
+        if metadata.len() > 1024 {
+            return None;
+        }
+        match serde_json::from_str(metadata).ok()? {
+            Self::Reviewer(reason)
+                if reason.trim().is_empty()
+                    || reason.chars().count() > 160
+                    || !reason
+                        .chars()
+                        .all(|ch| ch.is_alphabetic() || matches!(ch, ' ' | ',' | '.')) =>
+            {
+                Some(Self::ReviewerAsk)
+            }
+            reason => Some(reason),
+        }
+    }
+
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::Reviewer(reason) => tr!("approval.review_reason", reason = reason),
+            Self::ReviewerAsk => tr!("approval.review_ask"),
+            Self::ExplicitAsk => tr!("approval.review_explicit_ask"),
+            Self::ChildManual => tr!("approval.review_child_manual"),
+            Self::MissingModel => tr!("approval.review_missing_model"),
+            Self::MissingAuth => tr!("approval.review_missing_auth"),
+            Self::Timeout => tr!("approval.review_timeout"),
+            Self::Ineligible => tr!("approval.review_ineligible"),
+            Self::ImageInput => tr!("approval.review_image_input"),
+            Self::EvidenceTooLarge => tr!("approval.review_evidence_too_large"),
+            Self::ReviewFailed => tr!("approval.review_failed"),
+        }
+    }
+}
+
+fn approval_title(title: &str) -> Option<(&str, &str, Option<ApprovalReason>)> {
+    let rest = title.strip_prefix(GUARD_TITLE_PREFIX)?;
+    let (heading, reason) = rest
+        .split_once('\n')
+        .map_or((rest, None), |(heading, metadata)| {
+            (heading, ApprovalReason::from_metadata(metadata))
+        });
+    // Legacy titles are `tool\tdetail`. A missing tab still shows the detail.
+    let (tool, detail) = heading.split_once('\t').unwrap_or(("", heading));
+    Some((tool, detail, reason))
 }
 
 impl ApprovalRequest {
@@ -150,10 +218,9 @@ impl ApprovalRequest {
     }
 
     pub fn matches_title(&self, title: &str) -> bool {
-        title
-            .strip_prefix(GUARD_TITLE_PREFIX)
-            .and_then(|rest| rest.split_once('\t'))
-            .is_some_and(|(tool, detail)| tool == self.tool && detail == self.detail)
+        approval_title(title).is_some_and(|(tool, detail, reason)| {
+            tool == self.tool && detail == self.detail && reason == self.reason
+        })
     }
     /// Build an approval from an `extension_ui_request`, or `None` when it is
     /// not a guard request (wrong method, or no marker in the title).
@@ -162,10 +229,7 @@ impl ApprovalRequest {
             return None;
         }
         let title = value.get("title").and_then(serde_json::Value::as_str)?;
-        let rest = title.strip_prefix(GUARD_TITLE_PREFIX)?;
-        // The title is `tool\tdetail`; a missing tab degrades to the whole
-        // remainder as the detail so a malformed request still renders.
-        let (tool, detail) = rest.split_once('\t').unwrap_or(("", rest));
+        let (tool, detail, reason) = approval_title(title)?;
         let options = value
             .get("options")
             .and_then(serde_json::Value::as_array)
@@ -181,6 +245,7 @@ impl ApprovalRequest {
             id,
             tool: tool.to_string(),
             detail: detail.to_string(),
+            reason,
             options,
         })
     }
@@ -1000,6 +1065,32 @@ mod tests {
         assert_eq!(request.tool, "bash");
         assert_eq!(request.detail, "rm -rf build");
         assert_eq!(request.options.len(), 3);
+        assert_eq!(request.reason, None);
+    }
+
+    #[test]
+    fn approval_reason_is_separate_from_detail_and_matches_cancellation() {
+        let title = "[orbit-guard] bash\tgit status\n{\"code\":\"reviewer\",\"reason\":\"The scope is unclear.\"}";
+        let request = ApprovalRequest::from_event(
+            "id".into(),
+            "select",
+            &json!({"title": title, "options": ["Deny"]}),
+        )
+        .unwrap();
+        assert_eq!(request.detail, "git status");
+        assert_eq!(
+            request.reason,
+            Some(ApprovalReason::Reviewer("The scope is unclear.".into()))
+        );
+        assert!(request.matches_title(title));
+        assert!(!request.matches_title("[orbit-guard] bash\tgit status\n{\"code\":\"timeout\"}"));
+        assert_eq!(
+            ApprovalReason::from_metadata(
+                r#"{"code":"reviewer","reason":"https://invalid.test/123"}"#
+            ),
+            Some(ApprovalReason::ReviewerAsk),
+        );
+        assert_eq!(ApprovalReason::from_metadata(r#"{"code":"unknown"}"#), None);
     }
 
     #[test]

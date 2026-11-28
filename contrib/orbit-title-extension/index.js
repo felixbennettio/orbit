@@ -8,10 +8,9 @@
  * title live and it survives reloads.
  *
  * The setting lives in `~/.orbit-pi/auto-title.json` and is read when a turn
- * settles, so a change in Orbit reaches sessions started afterwards (and any
- * session whose turn has not settled yet). The model is Orbit's choice
- * (`{provider, id}`) or, by default, the session's active model. The pure
- * pieces are in `title.js`.
+ * settles and before an automatic reply can rename the session. The model
+ * is Orbit's choice (`{provider, id}`) or, by default, the session's active
+ * model. The pure pieces are in `title.js`.
  *
  * Which sessions get a title: **any session that does not have a name yet.**
  * An existing name is the user's (or one set earlier), so it is never replaced
@@ -136,6 +135,12 @@ async function generate(pi, ctx, { manual = false } = {}) {
         sessionId: randomUUID(),
       },
     );
+    if (!manual) {
+      const current = readConfig();
+      if (!current.enabled || current.revision !== config.revision) {
+        return SKIP;
+      }
+    }
     const title = titleFromResponse(response);
     // Never clobber a name the user set while the request was in flight; the
     // automatic pass also never replaces an existing name. A manual request

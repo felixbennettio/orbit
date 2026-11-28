@@ -179,7 +179,7 @@ test("Plan and Ask cap every child at read, whatever the access mode", () => {
 test("Build intersects the access mode", () => {
   assert.equal(allowedCeiling("supervised", "build"), "read");
   assert.equal(allowedCeiling("auto-accept-edits", "build"), "edit");
-  assert.equal(allowedCeiling("auto-review", "build"), "edit");
+  assert.equal(allowedCeiling("auto-review", "build"), "all");
   assert.equal(allowedCeiling("full-access", "build"), "all");
 });
 
