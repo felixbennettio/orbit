@@ -122,6 +122,13 @@ impl OrbitApp {
             self.toast_warning(tr!("accounts.switch_in_progress"));
             return None;
         }
+        if matches!(
+            &body,
+            CommandBody::Prompt { .. } | CommandBody::FollowUp { .. } | CommandBody::Steer { .. }
+        ) && self.stop_reattach.is_some()
+        {
+            return None;
+        }
         if self.remote.is_none()
             && matches!(
                 &body,
@@ -234,6 +241,7 @@ impl OrbitApp {
         }
         self.client = None;
         self.stop_reattach = None;
+        self.access_transition = None;
         // The departing process owed us a stats reply that will never come.
         self.context_stats_in_flight = None;
         self.context_stats_pending = false;
@@ -646,11 +654,14 @@ impl OrbitApp {
             Ok(client) => {
                 self.adopt_client(client);
                 self.mcp_stamp = self.mcp.fingerprint_for(Some(&cwd));
-                self.send(CommandBody::GetState, "get_state");
-                self.refresh_catalogs();
-                // Capability probes queue after the state request.
-                self.probe_auth();
-                self.toast_info(tr!("runtime.pi_process_started"));
+                if let Some(path) = self.current_session_path.clone() {
+                    self.attach_session_file(&path, cx);
+                } else {
+                    self.send(CommandBody::GetState, "get_state");
+                    self.refresh_catalogs();
+                    self.probe_auth();
+                    self.toast_info(tr!("runtime.pi_process_started"));
+                }
             }
             Err(err) => {
                 let message = tr!("runtime.pi_spawn_failed", error = err);
@@ -702,7 +713,10 @@ impl OrbitApp {
                     if app.respawn_into_session(cx) {
                         app.toast_warning(tr!("runtime.pi_unresponsive_restart"));
                     }
-                } else if app.client.is_none() && app.current_session_path == path {
+                } else if app.client.is_none()
+                    && app.current_session_path == path
+                    && !app.runtime.exited
+                {
                     app.toast_info(tr!("runtime.pi_process_stopped"));
                 }
                 cx.notify();
@@ -727,7 +741,6 @@ impl OrbitApp {
             self.finish_turn(cx);
         }
         self.runtime_start(cx);
-        self.reattach_current_session();
     }
 
     /// Force a clean relaunch of the whole workbench: start a replacement
@@ -788,19 +801,9 @@ impl OrbitApp {
             Ok(client) => {
                 self.adopt_client(client);
                 self.mcp_stamp = self.mcp.fingerprint_for(Some(&workspace));
-                let request = self.send_tracked(
-                    CommandBody::SwitchSession {
-                        session_path: session_path.to_string_lossy().into_owned(),
-                    },
-                    "switch_session",
-                );
-                self.stop_reattach = request.map(|id| (id, Instant::now()));
-                if self.stop_reattach.is_none() {
-                    self.reap_active_client(false, cx);
-                    return false;
-                }
+                let attaching = self.attach_session_file(&session_path, cx);
                 cx.notify();
-                true
+                attaching
             }
             Err(err) => {
                 let message = tr!("runtime.pi_spawn_failed", error = err);
@@ -813,25 +816,33 @@ impl OrbitApp {
         }
     }
 
-    /// Point a just-spawned process back at the session the UI is showing. A
-    /// fresh launch opens a *new* session, so without this pi answers on an
-    /// empty one while the transcript still shows the old conversation and the
-    /// next prompt reaches a model with none of it — the same reattach the MCP
-    /// restart performs.
-    pub(super) fn reattach_current_session(&mut self) {
-        let Some(session_path) = self.current_session_path.clone() else {
-            return;
-        };
-        if self.client.is_none() {
-            // The spawn failed; its own banner says why.
-            return;
+    /// A fresh process has its own session until pi confirms the requested
+    /// file. Keep sends blocked and never park it under that file meanwhile.
+    pub(super) fn attach_session_file(&mut self, path: &Path, cx: &mut Context<Self>) -> bool {
+        self.stop_reattach = self
+            .send_tracked(
+                CommandBody::SwitchSession {
+                    session_path: path.to_string_lossy().into_owned(),
+                },
+                "switch_session",
+            )
+            .map(|id| (id, Instant::now()));
+        if self.stop_reattach.is_none() {
+            self.fail_session_attach(cx);
+            return false;
         }
-        self.send(
-            CommandBody::SwitchSession {
-                session_path: session_path.to_string_lossy().into_owned(),
-            },
-            "switch_session",
-        );
+        true
+    }
+
+    pub(super) fn fail_session_attach(&mut self, cx: &mut Context<Self>) {
+        if self.stop_recovery.is_some() {
+            // An earlier client's reap can still be in progress after navigation.
+            self.drop_client();
+        } else {
+            self.reap_active_client(false, cx);
+        }
+        self.runtime.exited = true;
+        cx.notify();
     }
 
     /// Decide whether an exit is worth respawning on its own, consuming one
@@ -901,7 +912,7 @@ impl OrbitApp {
     ///
     /// The line is redacted (MCP secret values never reach a banner) and
     /// clipped, so a stack trace cannot take over the bar.
-    fn process_exited_banner(&self) -> String {
+    pub(super) fn process_exited_banner(&self) -> String {
         let detail = self
             .client
             .as_ref()

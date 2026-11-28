@@ -1,12 +1,13 @@
 /**
  * Orbit guard policy — pure, offline-testable access decisions.
  *
- * Orbit runs with one of three access modes. For every tool call pi emits on
+ * Orbit runs with one of four access modes. For every tool call pi emits on
  * its `tool_call` hook, this module answers whether the call is allowed
  * outright, must be confirmed by the user, or is denied:
  *
  *   supervised        read/net → allow · edit/exec/other → ask
  *   auto-accept-edits read/net/edit → allow · exec/other → ask
+ *   auto-review       same defaults as auto-accept-edits, with review of default asks
  *   full-access       allow everything (no prompts)
  *
  * Two things narrow those defaults, and both are read fresh on every call so a
@@ -41,7 +42,7 @@ import path from "node:path";
 export const DEFAULT_MODE = "supervised";
 
 /** Every mode Orbit can write. Kept in sync with `crate::access::AccessMode`. */
-export const MODES = ["supervised", "auto-accept-edits", "full-access"];
+export const MODES = ["supervised", "auto-accept-edits", "auto-review", "full-access"];
 
 /**
  * Marker Orbit's dialog router looks for: a `select` whose title carries it is
@@ -166,7 +167,7 @@ export function defaultAction(mode, kind) {
   if (resolved === "full-access") return "allow";
   // Reads and fetches are non-mutating, so every confined mode allows them.
   if (kind === "read" || kind === "net") return "allow";
-  if (resolved === "auto-accept-edits" && kind === "edit") return "allow";
+  if ((resolved === "auto-accept-edits" || resolved === "auto-review") && kind === "edit") return "allow";
   return "ask";
 }
 

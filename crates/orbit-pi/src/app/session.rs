@@ -812,6 +812,12 @@ impl OrbitApp {
     /// kill — a live run on the next switch (issue #46).
     pub(super) fn park_active_session(&mut self) {
         self.account_clone_pending = false;
+        // A client that hasn't confirmed its session file cannot join the
+        // warm pool under the target's path.
+        if self.stop_reattach.is_some() {
+            self.drop_client();
+            return;
+        }
         // A remote session is not in the sidebar (pi keeps its file on the
         // host), so a parked remote process could never be resumed: stop it
         // and say so rather than leave it running out of reach.
@@ -993,7 +999,10 @@ impl OrbitApp {
     /// Send the composer's text in the lane the Enter preference does not
     /// pick (#131).
     pub(super) fn send_composer_alternate(&mut self, cx: &mut Context<Self>) {
-        if self.approval.is_some() || self.input.read(cx).is_composing() {
+        if self.stop_reattach.is_some()
+            || self.approval.is_some()
+            || self.input.read(cx).is_composing()
+        {
             return;
         }
         if self.commit_autocomplete_if_open(CompletionIntent::Send, cx) {
@@ -1010,7 +1019,10 @@ impl OrbitApp {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.approval.is_some() || self.input.read(cx).is_composing() {
+        if self.stop_reattach.is_some()
+            || self.approval.is_some()
+            || self.input.read(cx).is_composing()
+        {
             return;
         }
         if self.commit_autocomplete_if_open(CompletionIntent::Send, cx) {
@@ -1203,8 +1215,17 @@ impl OrbitApp {
     /// Runs on the heartbeat. Every way a run can end clears the timestamp, so a
     /// turn that settles normally never reaches this.
     pub(super) fn check_stalled_stop(&mut self, cx: &mut Context<Self>) {
-        if self.stop_reattach.as_ref().is_some_and(|(_, sent)| sent.elapsed() >= ABORT_GRACE) {
-            self.reap_active_client(false, cx);
+        if self
+            .stop_reattach
+            .as_ref()
+            .is_some_and(|(_, sent)| sent.elapsed() >= ABORT_GRACE)
+        {
+            self.fail_session_attach(cx);
+            self.on_command_failure(
+                "switch_session",
+                Some(&tr!("sidebar.status_unresponsive")),
+                cx,
+            );
             return;
         }
         let Some(sent_at) = self.abort_sent_at else {
@@ -1624,6 +1645,23 @@ impl OrbitApp {
         cx.notify();
     }
 
+    pub(super) fn take_warm_session(
+        &mut self,
+        path: &Path,
+        mcp_stamp: u64,
+    ) -> Option<ParkedSession> {
+        let mut parked = self.lives.remove(path)?;
+        // The child can exit between the last background tick and a click.
+        // Check it here even if it was busy, and recover its undelivered queue.
+        if parked.client.is_alive() && (parked.busy || parked.mcp_stamp == mcp_stamp) {
+            return Some(parked);
+        }
+        parked.execution.apply_event(&Event::ProcessExited);
+        self.remember_session_outcome(path.to_path_buf(), parked.execution.status());
+        self.stash_interrupted_queue(Some(path.to_path_buf()), parked.queue);
+        None
+    }
+
     /// Switch the live session. With `push`, the visit is recorded in the
     /// top-bar history (forward entries are dropped, like browser history).
     ///
@@ -1700,6 +1738,7 @@ impl OrbitApp {
             cx.notify();
             return;
         }
+        self.clear_error_from("switch_session");
         self.auth = AuthManager::new();
         self.quota = QuotaManager::new();
         self.provider_auth.clear();
@@ -1773,15 +1812,12 @@ impl OrbitApp {
                 local: None,
             });
             self.find_missing_worktree_local(session.cwd.clone(), session.path.clone(), cx);
-        } else if let Some(parked) = self
-            .lives
-            .remove(&session.path)
-            .filter(|parked| parked.busy || parked.mcp_stamp == mcp_stamp)
-        {
+        } else if let Some(parked) = self.take_warm_session(&session.path, mcp_stamp) {
             // Resume a background run. The parked transcript is already up
             // to date (its events drain every tick); anything buffered in
             // the process channel streams in from the next tick on.
             self.adopt_client(parked.client);
+            self.mcp_stamp = parked.mcp_stamp;
             self.transcript = parked.transcript;
             self.turns = parked.turns;
             self.push_turn_records(cx);
@@ -1845,12 +1881,7 @@ impl OrbitApp {
                 Ok(client) => {
                     self.adopt_client(client);
                     self.mcp_stamp = mcp_stamp;
-                    self.send(
-                        CommandBody::SwitchSession {
-                            session_path: session.path.to_string_lossy().into_owned(),
-                        },
-                        "switch_session",
-                    );
+                    self.attach_session_file(&session.path, cx);
                     // `get_state` and the capability probes are sent from
                     // the switch_session success handler: querying state
                     // eagerly here races the switch (pi answers with the
@@ -1861,8 +1892,12 @@ impl OrbitApp {
                 Err(err) => {
                     let message = tr!("runtime.pi_spawn_failed", error = err);
                     self.client = None;
-                    self.runtime.error = Some(message.clone());
-                    self.set_error_from("account_profiles", message);
+                    self.runtime = RuntimeStatus {
+                        exited: true,
+                        error: Some(message.clone()),
+                        ..RuntimeStatus::default()
+                    };
+                    self.set_error_from("switch_session", message);
                 }
             }
         }

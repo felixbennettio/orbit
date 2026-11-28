@@ -2357,11 +2357,7 @@ impl OrbitApp {
         // A remote host runs Supervised whatever this Mac's mode is (its
         // launch script pins it), so the chip shows that and says why.
         let remote = self.remote_host_name().map(str::to_owned);
-        let mode = if remote.is_some() {
-            AccessMode::Supervised
-        } else {
-            self.access_mode
-        };
+        let mode = self.effective_access_mode();
         let label = mode.label();
         let terse = mode == AccessMode::default();
         let tip = match &remote {
@@ -3771,8 +3767,16 @@ impl OrbitApp {
             })
     }
 
+    fn effective_access_mode(&self) -> AccessMode {
+        if self.remote.is_some() {
+            AccessMode::Supervised
+        } else {
+            self.access_mode
+        }
+    }
+
     /// Status bar under the composer: workspace / branch on the left,
-    /// sending hints followed by used-context percent + ring on the right.
+    /// status, send hints, access mode and context usage on the right.
     pub(super) fn status_bar(
         &self,
         workspace_label: &str,
@@ -3845,7 +3849,10 @@ impl OrbitApp {
             .trailing(
                 self.status_at
                     .is_some_and(|at| at.elapsed() < STATUS_MESSAGE_TTL)
-                    .then(|| status_message(ext_widgets::strip_ansi(&self.status, &theme), &theme)),
+                    .then(|| {
+                        status_message(ext_widgets::strip_ansi(&self.status, &theme), &theme)
+                            .debug_selector(|| "status-message".to_string())
+                    }),
             )
             // While a run is in flight the hints carry the one thing that is
             // not obvious from the composer: which chord steers the live turn
@@ -3853,6 +3860,19 @@ impl OrbitApp {
             // button a few pixels above, so they stay out of the chrome until
             // there is something to teach.
             .trailing(self.is_running().then(|| self.composer_send_hints(cx)))
+            // The remote launch pins Supervised. Locally, a saved selection
+            // is only effective if the guard is available.
+            .trailing(
+                (remote.is_some() || self.extensions.guard().is_some()).then(|| {
+                    let mode = self.effective_access_mode();
+                    let label = tr!("access.mode_set", mode = mode.label());
+                    status_message(label.clone(), &theme)
+                        .id("status-access-mode")
+                        .debug_selector(|| "status-access-mode".to_string())
+                        .min_w_0()
+                        .tip(label)
+                }),
+            )
             // A fresh task has no context to measure. Leave that space quiet
             // until pi supplies real usage instead of filling the footer with a
             // decorative zero; an active session still gets the neutral waiting

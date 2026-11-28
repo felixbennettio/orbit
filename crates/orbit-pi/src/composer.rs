@@ -1186,12 +1186,11 @@ impl ComposerInput {
     // ── editing ────────────────────────────────────────────────────────
 
     fn backspace(&mut self, _: &Backspace, window: &mut Window, cx: &mut Context<Self>) {
-        // Backspace in a live composition deletes a pinyin letter, and the IME
-        // keeps the session open with an empty preedit once the buffer runs
-        // out. Acting on it here would delete committed text and kill the
-        // composition (issue #100); the same guard sits at the top of the other
-        // editing and movement actions.
-        if self.is_composing() {
+        // Protect a real preedit and Windows' empty-preedit IME session (#100).
+        // On macOS GPUI offers Backspace to AppKit first. If the action still
+        // reaches us with no marked text, a lingering composition flag must
+        // not swallow the key. The replacement below clears that flag.
+        if self.is_composing() && (!cfg!(target_os = "macos") || self.marked_range.is_some()) {
             return;
         }
         if self.selected_range.is_empty() {
@@ -1764,11 +1763,9 @@ impl EntityInputHandler for ComposerInput {
         self.reset_prompt_nav();
         self.record_undo();
         let inserted = self.splice(range, new_text);
-        // Any composition update opens the session, an empty one included: the
-        // IME keeps the session (and its candidate window) alive when its
-        // preedit is emptied, so ending the session here would hand the next
-        // Enter/Backspace to the composer's bindings (issue #100). Only the
-        // span is cleared below; `end_composition` is what closes the session.
+        // Preserve the open session after an empty update for the Windows
+        // IME key gate (issue #100). Only the span is cleared below. On macOS,
+        // a Backspace that AppKit declined can still edit when no span remains.
         self.composing = true;
         if new_text.is_empty() {
             // An empty composition clears the preedit text rather than
@@ -4221,9 +4218,11 @@ mod geometry_tests {
                 "the session outlives its span"
             );
 
-            // Every key the IME owns is a no-op for the composer.
+            // Keep the IME-owned keys away from the draft. On macOS only a
+            // dispatched Backspace may fall through an empty preedit.
             input.update(cx, |input, cx| {
                 input.newline(&Newline, window, cx);
+                #[cfg(not(target_os = "macos"))]
                 input.backspace(&Backspace, window, cx);
                 input.delete(&Delete, window, cx);
                 input.left(&Left, window, cx);
@@ -4243,6 +4242,42 @@ mod geometry_tests {
             input.update(cx, |input, cx| input.backspace(&Backspace, window, cx));
             assert_eq!(input.read(cx).text(), "draft你");
         });
+    }
+
+    #[cfg(target_os = "macos")]
+    #[gpui::test]
+    fn macos_backspace_dispatch_edits_the_draft_after_an_empty_preedit(cx: &mut TestAppContext) {
+        let cx = cx.add_empty_window();
+        let input = ime_input(cx);
+        let harness = cx.update(|_, cx| {
+            cx.new(|_| Harness {
+                input: input.clone(),
+            })
+        });
+        draw(cx, &harness);
+        cx.update(|window, cx| {
+            window.focus(&input.read(cx).focus_handle(cx));
+            input.update(cx, |input, cx| {
+                input.set_text("draft", cx);
+                input.replace_and_mark_text_in_range(None, "ni", None, window, cx);
+            });
+        });
+        draw(cx, &harness);
+        cx.dispatch_action(Backspace);
+        assert_eq!(cx.update(|_, cx| input.read(cx).text()), "draftni");
+
+        cx.update(|window, cx| {
+            input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "", None, window, cx);
+            });
+            assert!(input.read(cx).is_composing());
+            assert_eq!(input.read(cx).platform_marked_range(false), None);
+        });
+        // AppKit declined the key. Start at GPUI action dispatch, where the
+        // composer must edit the committed text even without an unmark call.
+        cx.dispatch_action(Backspace);
+        assert_eq!(cx.update(|_, cx| input.read(cx).text()), "draf");
+        assert!(!cx.update(|_, cx| input.read(cx).is_composing()));
     }
 
     /// The composer guard alone would swallow Enter and Backspace; the IME has

@@ -298,7 +298,7 @@ fn process_exit_during_fork_point_fetch_clears_picker_and_reconnects_to_source(
             assert!(app.rewind_picker.is_none());
             app.drop_client();
             adopt_fake_pi(app, &replacement);
-            app.reattach_current_session();
+            assert!(app.attach_session_file(&source, cx));
         })
     });
     pump_until(&app, cx, |app| {
@@ -384,7 +384,7 @@ fn process_exit_during_fork_keeps_source_and_draft_on_reconnect(cx: &mut gpui::T
             assert_eq!(app.input.read(cx).text(), "unfinished draft");
             app.drop_client();
             adopt_fake_pi(app, &replacement);
-            app.reattach_current_session();
+            assert!(app.attach_session_file(&source, cx));
         })
     });
     pump_until(&app, cx, |app| {

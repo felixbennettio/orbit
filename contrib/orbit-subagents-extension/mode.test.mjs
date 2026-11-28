@@ -55,7 +55,7 @@ test("partial config keeps defaults and clamps the caps", () => {
   assert.equal(config.maxChildrenPerSession, DEFAULT_CONFIG.maxChildrenPerSession);
   assert.equal(config.maxTasksPerRun, 8);
   assert.equal(config.timeoutMinutes, 99);
-  assert.deepEqual(config.agents.worker, { enabled: true, mode: "build" });
+  assert.deepEqual(config.agents.worker, { enabled: true, mode: "build", access: "inherit" });
 });
 
 test("unknown agent modes fall back to inherit", () => {
@@ -63,6 +63,18 @@ test("unknown agent modes fall back to inherit", () => {
   const file = path.join(dir, "subagents.json");
   fs.writeFileSync(file, JSON.stringify({ agents: { worker: { mode: "sideways" } } }));
   assert.equal(loadConfig(file).agents.worker.mode, "inherit");
+});
+
+test("profile access defaults to inherit and malformed custom access is supervised", () => {
+  const file = path.join(tempDir(), "subagents.json");
+  fs.writeFileSync(file, JSON.stringify({ agents: {
+    worker: { access: "auto-review" }, reviewer: { access: "unknown" }, scout: { access: null },
+  } }));
+  const config = loadConfig(file);
+  assert.equal(agentEntry(config, "missing").access, "inherit");
+  assert.equal(agentEntry(config, "worker").access, "auto-review");
+  assert.equal(agentEntry(config, "reviewer").access, "supervised");
+  assert.equal(agentEntry(config, "scout").access, "supervised");
 });
 
 test("a disabled list wins over an agent entry", () => {
@@ -160,11 +172,14 @@ test("Plan and Ask cap every child at read, whatever the access mode", () => {
   assert.equal(allowedCeiling("full-access", "plan"), "read");
   assert.equal(allowedCeiling("full-access", "ask"), "read");
   assert.equal(allowedCeiling("auto-accept-edits", "ask"), "read");
+  assert.equal(allowedCeiling("auto-review", "plan"), "read");
+  assert.equal(allowedCeiling("auto-review", "ask"), "read");
 });
 
 test("Build intersects the access mode", () => {
   assert.equal(allowedCeiling("supervised", "build"), "read");
   assert.equal(allowedCeiling("auto-accept-edits", "build"), "edit");
+  assert.equal(allowedCeiling("auto-review", "build"), "edit");
   assert.equal(allowedCeiling("full-access", "build"), "all");
 });
 

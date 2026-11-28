@@ -63,8 +63,10 @@ fn export_tool_heading(tool: &ToolCall) -> String {
         .map(export_inline_code)
         .or_else(|| tool.path.as_ref().map(|path| export_inline_code(path)))
         .unwrap_or_else(|| tool.summary.clone());
-    label.push_str(" — ");
-    label.push_str(&detail);
+    if !detail.is_empty() {
+        label.push_str(" — ");
+        label.push_str(&detail);
+    }
     if tool.added > 0 || tool.removed > 0 {
         label.push_str(&format!(" (+{} −{})", tool.added, tool.removed));
     }
@@ -992,6 +994,9 @@ fn is_cancellation_text(message: &str) -> bool {
 }
 
 fn summarize_value(value: &Value) -> String {
+    if value.is_null() {
+        return String::new();
+    }
     let text = value.to_string();
     if text.len() > 160 {
         let mut out: String = text.chars().take(160).collect();
@@ -3509,6 +3514,24 @@ mod tests {
 
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn missing_tool_arguments_have_no_fallback_summary() {
+        for args in [None, Some(&Value::Null)] {
+            let tool = ToolCall::from_value("bash", args);
+            assert!(tool.summary.is_empty());
+            assert_eq!(export_tool_heading(&tool), "**bash**");
+        }
+    }
+
+    #[test]
+    fn literal_null_tool_arguments_are_preserved() {
+        let args = json!("null");
+        let tool = ToolCall::from_value("bash", Some(&args));
+        assert_eq!(tool.args.as_ref(), Some(&args));
+        assert_eq!(tool.summary, "\"null\"");
+        assert_eq!(export_tool_heading(&tool), "**bash** — \"null\"");
+    }
 
     /// Opening a session paints pi's on-disk preview, then `get_messages`
     /// delivers the same rows again. That second snapshot must remeasure in

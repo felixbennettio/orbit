@@ -2,8 +2,9 @@
 //! configuration, read fresh by the bundled extension on every call.
 //!
 //! Only the facts a portable agent file cannot hold live here (D-P): whether
-//! the agent is enabled, and which workflow mode it is pinned to. The limits
-//! are here too because they are Orbit's, not pi's. Everything else about an
+//! the agent is enabled, which workflow mode it is pinned to, and whether it
+//! inherits access from its parent. The limits are here too because they are
+//! Orbit's, not pi's. Everything else about an
 //! agent — name, description, model, thinking, tools, prompt — lives in the
 //! markdown file.
 //!
@@ -14,6 +15,7 @@ use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use crate::access::AccessMode;
 use serde_json::{json, Value};
 
 /// Hard maxima. Configuration may lower these, never raise them (D-I).
@@ -76,6 +78,27 @@ impl Config {
             .and_then(Value::as_str)
             .filter(|mode| AGENT_MODES.contains(mode))
             .unwrap_or("inherit")
+    }
+
+    /// A missing or explicitly inherited choice follows the parent live.
+    /// A malformed custom value falls back to Supervised.
+    pub(crate) fn agent_access(&self, name: &str) -> Option<AccessMode> {
+        let access = self.agents.get(name)?.get("access")?;
+        match access.as_str() {
+            Some("inherit") => None,
+            value => Some(AccessMode::from_wire(value.unwrap_or_default())),
+        }
+    }
+
+    pub(crate) fn set_access(&mut self, name: &str, access: Option<AccessMode>) {
+        let entry = self
+            .agents
+            .entry(name.to_string())
+            .or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        entry["access"] = json!(access.map_or("inherit", AccessMode::as_wire));
     }
 
     pub(crate) fn set_enabled(&mut self, name: &str, enabled: bool) {
@@ -406,6 +429,32 @@ mod tests {
         let mut config = Config::default();
         config.set_mode("scout", "sideways");
         assert_eq!(config.agent_mode("scout"), "inherit");
+    }
+
+    #[test]
+    fn profile_access_round_trips_and_invalid_values_are_supervised() {
+        let mut config = Config::default();
+        assert_eq!(config.agent_access("scout"), None);
+        config.agents.insert(
+            "scout".into(),
+            json!({ "access": "unknown", "mode": "ask" }),
+        );
+        assert_eq!(config.agent_access("scout"), Some(AccessMode::Supervised));
+        for mode in AccessMode::ALL {
+            config.set_access("scout", Some(mode));
+            assert_eq!(
+                config.to_value()["agents"]["scout"]["access"],
+                mode.as_wire()
+            );
+            let reloaded = Config::from_value(&config.to_value());
+            assert_eq!(reloaded.agent_access("scout"), Some(mode));
+        }
+        config.rename_agent("scout", "scout-2");
+        assert_eq!(config.agent_access("scout"), None);
+        assert_eq!(config.agent_access("scout-2"), Some(AccessMode::FullAccess));
+        config.set_access("scout-2", None);
+        assert_eq!(config.agent_access("scout-2"), None);
+        assert_eq!(config.agent_mode("scout-2"), "ask");
     }
 
     #[test]

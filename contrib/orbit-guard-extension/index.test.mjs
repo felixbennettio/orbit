@@ -107,6 +107,117 @@ function setReview(model, enabled = true) {
 }
 
 const sampleEdit = { toolName: "edit", input: { path: "example.txt", oldText: "old", newText: "new" } };
+const sampleCommand = { toolName: "bash", input: { command: "git status --short" } };
+
+test("Auto Review is per-session and uses the Auto-accept edits baseline", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const { ctx, calls, model } = reviewContext(pi);
+  setReview(model, false);
+  setMode("auto-review");
+  for (const event of [sampleEdit, { toolName: "read", input: { path: "example.txt" } }]) {
+    assert.equal(await pi.fire("tool_call", event, ctx), undefined);
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(selectCalls, 0);
+  assert.equal(await pi.fire("tool_call", sampleCommand, ctx), undefined);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0][0], model);
+  assert.equal(selectCalls, 0);
+  ctx.sessionManager.getSessionId = () => "session-b";
+  assert.equal(await pi.fire("tool_call", sampleCommand, ctx), undefined);
+  assert.equal(calls.length, 1);
+  assert.equal(selectCalls, 1);
+});
+
+test("Auto Review discards an in-flight verdict when access or workflow changes", async () => {
+  const pi = fakePi();
+  activate(pi);
+  selectResult = OPTION_DENY;
+  for (const change of ["access", "workflow"]) {
+    const { ctx, calls, model } = reviewContext(pi, { complete: () => {
+      if (change === "access") setMode("supervised");
+      else fs.writeFileSync(path.join(home, ".orbit-pi", "workflow.json"), JSON.stringify({ "session-a": "plan" }));
+      return { stopReason: "stop", content: [{ type: "text", text: "ALLOW" }] };
+    } });
+    setReview(model, false);
+    setMode("auto-review");
+    assert.equal((await pi.fire("tool_call", sampleCommand, ctx)).block, true);
+    assert.equal(calls.length, 1);
+  }
+  assert.equal(selectCalls, 2);
+});
+
+test("Auto Review leaves Plan, Ask, remote, and child approvals manual", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const { ctx, calls, model } = reviewContext(pi);
+  setReview(model, false);
+  setMode("auto-review");
+  const workflow = path.join(home, ".orbit-pi", "workflow.json");
+  for (const mode of ["plan", "ask"]) {
+    fs.writeFileSync(workflow, JSON.stringify({ "session-a": mode }));
+    await pi.fire("tool_call", sampleCommand, ctx);
+  }
+  fs.unlinkSync(workflow);
+  process.env.ORBIT_REMOTE_SESSION = "1";
+  try {
+    await pi.fire("tool_call", sampleCommand, ctx);
+  } finally {
+    delete process.env.ORBIT_REMOTE_SESSION;
+  }
+  process.env.ORBIT_SUBAGENT_CEILING = "edit";
+  process.env.ORBIT_SUBAGENT_PARENT = "session-a";
+  try {
+    assert.equal((await pi.fire("tool_call", sampleCommand, ctx)).block, true);
+    await pi.fire("tool_call", sampleEdit, ctx);
+  } finally {
+    delete process.env.ORBIT_SUBAGENT_CEILING;
+    delete process.env.ORBIT_SUBAGENT_PARENT;
+  }
+  assert.equal(calls.length, 0);
+  assert.equal(selectCalls, 3);
+});
+
+test("child access inherits live or stays custom under guard restrictions", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const ctx = fakeCtx({ hasUI: false });
+  const childEnv = {
+    ORBIT_SUBAGENT_AGENT: "worker",
+    ORBIT_SUBAGENT_CEILING: "exec",
+    ORBIT_SUBAGENT_PARENT: "session-a",
+  };
+  Object.assign(process.env, childEnv);
+  try {
+    setMode("supervised");
+    assert.equal((await pi.fire("tool_call", sampleEdit, ctx)).block, true);
+    setMode("full-access");
+    assert.equal(await pi.fire("tool_call", sampleEdit, ctx), undefined);
+
+    process.env.ORBIT_SUBAGENT_ACCESS = "supervised";
+    fs.writeFileSync(allowFile(), JSON.stringify({ supervised: ["edit"] }));
+    assert.equal((await pi.fire("tool_call", sampleEdit, ctx)).block, true, "custom ignores parent grants");
+    process.env.ORBIT_SUBAGENT_ACCESS = "auto-review";
+    assert.equal(await pi.fire("tool_call", sampleEdit, ctx), undefined);
+    assert.match((await pi.fire("tool_call", sampleCommand, ctx)).reason, /no UI/);
+
+    process.env.ORBIT_SUBAGENT_ACCESS = "full-access";
+    fs.writeFileSync(path.join(home, ".orbit-pi", "access-rules.json"), JSON.stringify({
+      rules: [{ scope: "agent:worker", target: "edit", pattern: "", action: "deny" }],
+    }));
+    assert.match((await pi.fire("tool_call", sampleEdit, ctx)).reason, /permission rule/);
+    process.env.ORBIT_SUBAGENT_CEILING = "read";
+    assert.match((await pi.fire("tool_call", sampleEdit, ctx)).reason, /read-only/);
+    process.env.ORBIT_SUBAGENT_CEILING = "exec";
+    process.env.ORBIT_REMOTE_SESSION = "1";
+    assert.match((await pi.fire("tool_call", sampleCommand, ctx)).reason, /no UI/);
+  } finally {
+    for (const name of [...Object.keys(childEnv), "ORBIT_SUBAGENT_ACCESS", "ORBIT_REMOTE_SESSION"]) {
+      delete process.env[name];
+    }
+  }
+});
 
 test("modes and remembered grants are isolated by session", async () => {
   const pi = fakePi();
@@ -166,8 +277,9 @@ test("review timeout falls back to human confirmation", async (t) => {
     started();
     return new Promise(() => {});
   } });
-  setReview(model);
-  const result = pi.fire("tool_call", sampleEdit, ctx);
+  setMode("auto-review");
+  setReview(model, false);
+  const result = pi.fire("tool_call", sampleCommand, ctx);
   await ready;
   t.mock.timers.tick(11_999);
   assert.equal(selectCalls, 0);
@@ -281,7 +393,8 @@ test("explicit Ask and Deny stay authoritative", async () => {
   const pi = fakePi();
   activate(pi);
   const { ctx, calls, model } = reviewContext(pi);
-  setReview(model);
+  setMode("auto-review");
+  setReview(model, false);
   for (const action of ["ask", "deny"]) {
     fs.writeFileSync(path.join(home, ".orbit-pi", "access-rules.json"), JSON.stringify({
       rules: [{ scope: "any", target: "any", pattern: "", action }],
@@ -296,19 +409,22 @@ test("explicit Ask and Deny stay authoritative", async () => {
 test("indeterminate, incomplete, and failed reviews fall back to manual approval", async () => {
   const pi = fakePi();
   activate(pi);
+  setMode("auto-review");
   for (const opts of [{ verdict: "ASK" }, { verdict: "ALLOW with reservations" }, { stopReason: "length" }, {
     complete: () => { throw new Error("offline"); },
   }]) {
     const { ctx, model, calls } = reviewContext(pi, opts);
-    setReview(model);
-    await pi.fire("tool_call", sampleEdit, ctx);
+    setReview(model, false);
+    await pi.fire("tool_call", sampleCommand, ctx);
     assert.equal(calls.length, 1);
   }
   const { ctx, calls } = reviewContext(pi);
-  setReview({ provider: "test-provider", id: "removed" });
-  await pi.fire("tool_call", sampleEdit, ctx);
+  for (const model of [null, { provider: "test-provider", id: "removed" }]) {
+    setReview(model, false);
+    await pi.fire("tool_call", sampleCommand, ctx);
+  }
   assert.equal(calls.length, 0);
-  assert.equal(selectCalls, 5);
+  assert.equal(selectCalls, 6);
 });
 
 test("an in-flight verdict cannot outrun a newly saved Deny or a disabled switch", async () => {

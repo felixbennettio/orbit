@@ -1,8 +1,8 @@
 # Permissions — per-command and per-agent rules
 
-Orbit's access mode (`~/.orbit-pi/access.json`) is one global dial: it decides
-whether *a whole class* of tool call asks first. That is not enough to express
-"`bash` may run, but `rm` must ask", and it cannot say anything per subagent.
+Orbit stores each session's access mode in `~/.orbit-pi/access-sessions/`. The
+mode decides whether a whole class of tool call asks first. Rules express
+exceptions such as “`bash` may run, but `rm` must ask” and can apply per subagent.
 
 Settings → **Permissions** writes the missing layer to
 `~/.orbit-pi/access-rules.json`. The bundled guard extension
@@ -87,7 +87,7 @@ Three consequences worth knowing:
 0. **Full access answers first.** The mode runs before the whole rule table:
    nothing asks and nothing is refused, whatever is stored. Rules exist for the
    confined modes, and the page says so instead of showing rows that cannot take
-   effect. Switch to Supervised or Auto-accept edits to use them.
+   effect. Use a confined mode such as Supervised, Auto-accept edits, or Auto Review.
 1. The subagent **ceiling** — derived from the agent's `tools:` line — is
    enforced first. No rule can widen it.
 2. Then scopes, **most specific first**: `agent:<name>` (only in that child),
@@ -114,17 +114,25 @@ broader — inside a confined mode. Under Full access no rule is consulted at al
 
 ## Auto Review
 
-In a local main session, open Settings → Permissions, choose a review model,
-and turn on Auto Review. It starts off, requires an explicit model, and applies
-to default Ask decisions. Explicit Ask and Deny rules retain their existing
-meaning. Remote sessions and subagents retain their existing approval flow.
+Choose an independent review model in Settings → Permissions. Then select
+**Auto Review** from the composer or the Permissions baseline for a local main
+session. The mode uses the same defaults as Auto-accept edits. In Build, it sends
+remaining default Ask requests to the reviewer. Explicit Ask still prompts you
+and Deny blocks the call. Plan and Ask retain their read-only limits, remote
+sessions stay Supervised, and delegated calls never reach the reviewer. Build
+subagents have the same ceiling as under Auto-accept edits.
 
 The selected model provider receives the proposed tool arguments and the text
-of the latest user message. A clear approval applies to that single request.
-Uncertain or invalid results, unavailable models, and timeouts fall back to
-manual confirmation. The guard rereads `~/.orbit-pi/auto-review.json` on each
-eligible request and checks the active rules and model again before using an
-approval.
+of the latest user message. An exact `ALLOW` applies to that single call. A
+missing model, timeout, or any other verdict falls back to manual confirmation.
+The guard rereads `~/.orbit-pi/auto-review.json` on each eligible request and
+checks the active access mode, workflow, rules, and model again before using
+an approval.
+
+If you previously opted into global review, it continues for eligible default
+Ask requests in Supervised and Auto-accept edits. You can turn off the legacy
+option in Settings → Permissions. Selecting a review model for the first time
+leaves review activation to the session's access mode.
 
 ## Storage and failure behaviour
 

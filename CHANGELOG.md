@@ -13,7 +13,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Stuck sessions.** The run status distinguishes a responsive stall, confirmed finalization, and an unresponsive Pi. Orbit can recover a missed settle with the Pi 1.6.1 RPC patch. An unanswered Stop reaps the old process off the UI thread and reconnects to the same saved session when available, preserving drafts.
 
-- **Auto Review.** Settings → Permissions offers an opt-in switch and a separate review model for default approval requests in local main sessions. Explicit rules take precedence, and a non-approval or model failure returns to manual confirmation.
+- **Subagent access profiles.** Settings → Subagents can follow the parent session’s access live or set a custom mode for new children. Tool ceilings, workflow restrictions, explicit denies, and remote restrictions still apply.
+
+- **Auto Review access mode.** Select it per session from the composer or Settings → Permissions. It uses the Auto-accept edits baseline and a separate model for default approval requests in local Build sessions. Explicit rules take precedence. Missing or inconclusive reviews return to manual confirmation. Existing global opt-ins are preserved and can be turned off in Settings.
 
 - **Read-only Bash chains in Plan and Ask.** Static commands such as `cd repo && git status` and `rg TODO src | head` pass when every stage is read-only. Runtime expansion and write redirections remain blocked.
 

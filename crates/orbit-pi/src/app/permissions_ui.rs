@@ -239,7 +239,7 @@ impl OrbitApp {
                 true
             }
             SettingsSelect::AutoReviewModel => {
-                if self.can_configure_auto_review() {
+                if self.remote_host_name().is_none() {
                     let mut next = self.auto_review.clone();
                     next.model = if ix == 0 {
                         None
@@ -260,14 +260,10 @@ impl OrbitApp {
         }
     }
 
-    fn can_configure_auto_review(&self) -> bool {
-        self.access_mode != AccessMode::FullAccess && self.remote_host_name().is_none()
-    }
-
-    fn toggle_auto_review(&mut self, cx: &mut Context<Self>) {
-        if self.can_configure_auto_review() {
+    fn disable_legacy_auto_review(&mut self, cx: &mut Context<Self>) {
+        if self.auto_review.enabled && self.remote_host_name().is_none() {
             let mut next = self.auto_review.clone();
-            next.enabled = !next.enabled;
+            next.enabled = false;
             self.save_auto_review(next, cx);
         }
     }
@@ -290,12 +286,14 @@ impl OrbitApp {
         this: Entity<OrbitApp>,
         cx: &Context<Self>,
     ) -> Vec<AnyElement> {
-        let mut sections = vec![self.permissions_baseline(theme, this.clone(), cx)];
+        let mut sections = vec![
+            self.permissions_baseline(theme, this.clone(), cx),
+            self.auto_review_section(theme, this.clone(), cx),
+        ];
         // Full access runs before the rules and has no requests to review.
         if self.access_mode == AccessMode::FullAccess {
             sections.push(self.full_access_statement(theme));
         } else {
-            sections.push(self.auto_review_section(theme, this.clone(), cx));
             sections.push(self.permissions_tools(theme, this));
         }
         sections
@@ -340,32 +338,37 @@ impl OrbitApp {
             this.clone(),
             cx,
         );
+        let mut rows = vec![self.setting_row(
+            theme,
+            &tr!("permissions.auto_review_model"),
+            model_hint.as_deref(),
+            None,
+            Some(picker),
+        )];
+        if self.auto_review.enabled {
+            rows.push(self.setting_row(
+                theme,
+                &tr!("permissions.auto_review_legacy"),
+                None,
+                None,
+                Some(self.settings_toggle(
+                    "auto-review-legacy-toggle",
+                    true,
+                    theme,
+                    this,
+                    Self::disable_legacy_auto_review,
+                )),
+            ));
+        }
         self.settings_section_desc(
             theme,
             &tr!("permissions.auto_review"),
-            Some(&tr!("permissions.auto_review_scope")),
-            vec![
-                self.setting_row(
-                    theme,
-                    &tr!("permissions.auto_review_enabled"),
-                    Some(&tr!("permissions.auto_review_disclosure")),
-                    None,
-                    Some(self.settings_toggle(
-                        "auto-review-toggle",
-                        self.auto_review.enabled,
-                        theme,
-                        this,
-                        Self::toggle_auto_review,
-                    )),
-                ),
-                self.setting_row(
-                    theme,
-                    &tr!("permissions.auto_review_model"),
-                    model_hint.as_deref(),
-                    None,
-                    Some(picker),
-                ),
-            ],
+            Some(&format!(
+                "{} {}",
+                tr!("permissions.auto_review_scope"),
+                tr!("permissions.auto_review_disclosure")
+            )),
+            rows,
         )
     }
 
@@ -385,7 +388,7 @@ impl OrbitApp {
         )
     }
 
-    /// The mode every `Inherit` falls back to, with the same three choices the
+    /// The mode every `Inherit` falls back to, with the same choices the
     /// composer chip offers.
     fn permissions_baseline(
         &self,

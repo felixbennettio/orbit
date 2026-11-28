@@ -39,7 +39,7 @@ JSONL events on stdout. Retire `agent/` (pi-coding-agent SDK daemon) and the SSE
 system is TUI/launch-flag territory; Waku sidesteps with `--approve`). **Resolved:** pi core has no
 per-tool permission surface in RPC mode and no sandbox, but an extension's `tool_call` hook can
 block/confirm and `ctx.ui.select` *does* surface over RPC as `extension_ui_request`. Orbit ships
-`contrib/orbit-guard-extension/` for its Supervised / Auto-accept edits / Full access modes rather
+`contrib/orbit-guard-extension/` for its Supervised / Auto-accept edits / Auto Review / Full access modes rather
 than faking a pi-native mode. `--approve` is project trust (a separate concern). The Node daemon is
 removed and is not a fallback.
 
@@ -361,9 +361,10 @@ contents never enter the parent's context. An agent is a markdown file in
 `~/.pi/agent/agents/*.md` (the path `pi-subagents` reads) with `name`, `description`, `model`,
 `thinking` and `tools`. The child's **ceiling** is derived from that `tools:` line, passed as
 `ORBIT_SUBAGENT_CEILING`, and the guard clamps every child tool call against it even under Full
-access. Before spawning, the extension intersects the ceiling with the session's access and workflow
-modes: a run that cannot finish is refused with the remedy instead of spending tokens and dying on
-its first denied call.
+access. The access baseline follows the parent live by default. Settings → Subagents can pin a
+custom mode for new children, with remote children still using Supervised. Before spawning, the
+extension checks the ceiling against the resolved access and workflow modes. Preflight can refuse
+a run before it spends tokens when the child cannot use its declared capabilities.
 **Rationale:** the parent's context and the user's money are the scarce resources. Delegation pays
 only when the child's reading stays in the child, so the report is capped at 4 KiB, the cost rides
 the tool result (pi folds it into session totals), and the child is a normal session in the same
@@ -372,8 +373,8 @@ down when another extension already owns the name (`pi-subagents`), because two 
 racing for one name is worse than one honest absence.
 **Consequence:** `subagent/1` is the `details` contract the transcript card parses (absent or foreign
 details degrade to the generic card). The guard classifies `subagent` as `delegate` and allows it in
-every mode: the child cannot exceed the mode and the extension refuses impossible runs, so a prompt
-would approve nothing. Depth is 1 and applies to Orbit's own tool; a third-party delegation extension
+every mode. Each child has its own access checks, so prompting on the delegation itself would
+approve nothing. Depth is 1 and applies to Orbit's own tool. A third-party delegation extension
 loaded in the child is not constrained by it. D23 scopes approval and exact MCP
 secret inheritance to the same canonical workspace; cross-workspace children
 use `--no-approve` and drop those secrets.
@@ -922,7 +923,8 @@ current step, the run's usage and mode, a blocked/refused banner, and — expand
 steps and its report). The parent's working line names the child while it runs, and the turn header
 counts delegations instead of "Ran 1 tool". Settings → Subagents manages the whole
 library in-app: the list groups builtins and user files, and the detail column edits the capability
-tier (which writes the `tools:` line and derives the child's ceiling), the workflow mode, the model,
+tier (which writes the `tools:` line and derives the child's ceiling), the workflow mode, access
+(inherit the parent live or pin a custom mode for new children), the model,
 the thinking level, the description and the prompt. Saves are surgical — only the five keys Orbit
 owns change, and a file edited elsewhere is never clobbered without an explicit overwrite; a user
 agent can be created, duplicated, renamed, disabled, deleted (Undo restores the exact bytes) and
@@ -951,11 +953,15 @@ approval window) is refused.
 `permissions.rs` covers the store, and `app/permissions_ui_tests.rs` covers the
 page. `docs/permissions.md` is the reference.
 
-Auto Review extends the same guard for default Ask decisions in local main
-sessions. The opt-in setting and explicit Pi model selection live in
-`~/.orbit-pi/auto-review.json`. The guard sends the tool arguments and latest
-user text to the selected model and accepts a one-call approval only while the
-policy and model selection still permit it. Other outcomes use the approval bar.
+Auto Review is a per-session access mode available in the composer and Settings
+→ Permissions. It shares the Auto-accept edits defaults and uses the explicitly
+selected Pi model for default Ask decisions in local main sessions in Build.
+Explicit Ask stays manual and Deny blocks. The guard sends tool arguments and
+the latest user text to the selected provider and accepts an exact `ALLOW` for
+one call only while the policy and model selection still permit it. Other
+outcomes use the approval bar. The model preference and the old opt-in live in
+`~/.orbit-pi/auto-review.json`. Existing opt-ins continue to cover Supervised and
+Auto-accept edits in eligible sessions and have a one-way Settings opt-out.
 
 The Report a bug draft generator has a searchable model selector. It defaults to the active session model and saves an independent override in `~/.orbit-pi/bug-report-model.json`, leaving both the session and commit-message model unchanged.
 

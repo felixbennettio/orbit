@@ -90,6 +90,7 @@ export function buildEnv({
   parentEnv = {},
   sameWorkspace = false,
   parentSessionId = "",
+  access = "inherit",
   agentName = "",
   ceiling = "exec",
   workflowMode = "build",
@@ -130,6 +131,7 @@ export function buildEnv({
     ORBIT_SUBAGENT_AGENT: agentName,
     ORBIT_SUBAGENT_DEPTH: String(LIMITS.depth),
     ORBIT_SUBAGENT_PARENT: parentSessionId,
+    ORBIT_SUBAGENT_ACCESS: access,
   });
   return env;
 }

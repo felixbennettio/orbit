@@ -7,8 +7,8 @@
 //! - the app persists one mode file per pi session id under `~/.orbit-pi/access-sessions/`
 //! - the extension reads that file fresh on every tool call, including in workers
 //!
-//! Modes mirror the workbench convention (Supervised / Auto-accept edits /
-//! Full access). `Supervised` is the default, and it is also what every
+//! Modes are Supervised, Auto-accept edits, Auto Review, and Full access.
+//! `Supervised` is the default, and it is also what every
 //! unreadable or unrecognised state resolves to: the guard is a confirmation
 //! boundary, so a missing, truncated, or hand-edited file has to fall back to
 //! *asking*, never to allowing. The extension applies the same rule
@@ -27,13 +27,20 @@ pub enum AccessMode {
     Supervised,
     /// Auto-approve edits; ask before commands and other actions.
     AutoAcceptEdits,
+    /// Auto-approve edits and use the selected reviewer for default asks.
+    AutoReview,
     /// Allow commands and edits without prompts.
     FullAccess,
 }
 
 impl AccessMode {
     /// Every mode, in picker order.
-    pub const ALL: [AccessMode; 3] = [Self::Supervised, Self::AutoAcceptEdits, Self::FullAccess];
+    pub const ALL: [AccessMode; 4] = [
+        Self::Supervised,
+        Self::AutoAcceptEdits,
+        Self::AutoReview,
+        Self::FullAccess,
+    ];
 
     /// The wire/persistence id. Kept in sync with `MODES` in the extension's
     /// `policy.js`.
@@ -41,6 +48,7 @@ impl AccessMode {
         match self {
             Self::Supervised => "supervised",
             Self::AutoAcceptEdits => "auto-accept-edits",
+            Self::AutoReview => "auto-review",
             Self::FullAccess => "full-access",
         }
     }
@@ -51,6 +59,7 @@ impl AccessMode {
         match value {
             "supervised" => Self::Supervised,
             "auto-accept-edits" => Self::AutoAcceptEdits,
+            "auto-review" => Self::AutoReview,
             "full-access" => Self::FullAccess,
             _ => Self::default(),
         }
@@ -61,6 +70,7 @@ impl AccessMode {
         match self {
             Self::Supervised => tr!("access.supervised"),
             Self::AutoAcceptEdits => tr!("access.auto_accept_edits"),
+            Self::AutoReview => tr!("access.auto_review"),
             Self::FullAccess => tr!("access.full_access"),
         }
     }
@@ -70,6 +80,7 @@ impl AccessMode {
         match self {
             Self::Supervised => tr!("access.supervised_hint"),
             Self::AutoAcceptEdits => tr!("access.auto_accept_edits_hint"),
+            Self::AutoReview => tr!("access.auto_review_hint"),
             Self::FullAccess => tr!("access.full_access_hint"),
         }
     }
@@ -77,7 +88,7 @@ impl AccessMode {
     /// The bundled icon path for the chip and picker row.
     pub fn icon(self) -> &'static str {
         match self {
-            Self::Supervised | Self::FullAccess => "icons/lock.svg",
+            Self::Supervised | Self::AutoReview | Self::FullAccess => "icons/lock.svg",
             Self::AutoAcceptEdits => "icons/compose.svg",
         }
     }

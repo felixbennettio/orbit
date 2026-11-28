@@ -421,6 +421,59 @@ fn sending_hints_match_footer_metrics_and_share_the_context_row(cx: &mut gpui::T
     }
 }
 
+#[gpui::test]
+fn access_mode_stays_in_the_footer_without_replacing_other_status(cx: &mut gpui::TestAppContext) {
+    use crate::theme::{Theme, ThemeId};
+
+    cx.update(|cx| cx.set_global(Theme::for_id(ThemeId::Orbit)));
+    let cx = cx.add_empty_window();
+    let app = cx.update(|_, cx| {
+        cx.new(|cx| {
+            let mut app = OrbitApp::new(cx);
+            app.branch = None;
+            app.current_workspace = None;
+            app.set_status("Attachment too large");
+            let status_at = app.status_at;
+            app.set_access_mode(AccessMode::AutoAcceptEdits, cx);
+            assert_eq!(app.access_mode, AccessMode::AutoAcceptEdits);
+            assert_eq!(app.status, "Attachment too large");
+            assert_eq!(app.status_at, status_at);
+            app
+        })
+    });
+
+    for (width, with_status) in [(600., true), (320., false)] {
+        if !with_status {
+            app.update(cx, |app, _| app.status_at = None);
+        }
+        let width = px(width);
+        let _ = cx.draw(
+            point(px(0.), px(0.)),
+            gpui::size(width, px(80.)),
+            |_, cx| {
+                cx.new(|_| ComposerStatusProbe {
+                    app: app.clone(),
+                    width,
+                })
+            },
+        );
+        let mode = cx.debug_bounds("status-access-mode").expect("access mode");
+        let context = cx
+            .debug_bounds("composer-context-indicator")
+            .expect("context indicator");
+        let workspace = cx.debug_bounds("status-workspace").expect("workspace");
+        assert!(mode.size.width > px(0.));
+        assert!(workspace.right() <= mode.left());
+        assert!(mode.right() <= context.left());
+        assert_eq!(context.right(), width);
+        if with_status {
+            let status = cx.debug_bounds("status-message").expect("transient status");
+            assert!(status.size.width > px(0.));
+            assert!(status.right() <= mode.left());
+        }
+    }
+}
+
 /// The hints teach the steering chords, and those exist only while a run is in
 /// flight. Idle, they restate the send button a few pixels above, so they stay
 /// out of the chrome and the context indicator carries the right edge alone.
@@ -539,6 +592,7 @@ fn the_access_chip_names_the_mode_only_when_it_is_not_the_default(cx: &mut gpui:
     for (mode, labelled) in [
         (AccessMode::Supervised, false),
         (AccessMode::AutoAcceptEdits, true),
+        (AccessMode::AutoReview, true),
         (AccessMode::FullAccess, true),
     ] {
         let window = cx.add_empty_window();

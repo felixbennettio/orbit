@@ -55,19 +55,15 @@ offered, and the access guard blocks anything above the ceiling even under Full
 access. `--tools` alone is a declaration, not a boundary — pi keeps MCP tools
 reachable through `codemode`, which is why the guard clamp exists.
 
-The session's own modes intersect it. Plan and Ask cap every child at `read`,
-whatever the access mode says:
+The parent workflow and the child's resolved access mode govern launch. Plan and Ask cap every child at `read`:
 
 | Access mode | Build | Plan / Ask |
 |---|---|---|
 | Supervised | read | read |
-| Auto-accept edits | edit | read |
+| Auto-accept edits or Auto Review | edit | read |
 | Full access | exec / all | read |
 
-A delegation the session mode cannot finish is **refused before it spawns** —
-`worker is a command-running agent; this session is Build · Supervised. Switch
-the session to Build + Full access, or delegate to a read-only agent.` No
-process, no tokens, no half-done work.
+If neither a matching permission grant nor a manual approval route supports the declared capability, preflight can refuse the delegation before spawning.
 
 A child is a normal `pi` in the same workspace and trust context, with the same
 project instructions and skills. It also loads the extensions pi discovers for
@@ -76,8 +72,7 @@ only when the child's canonical cwd equals the parent's trusted workspace; a
 model-supplied different cwd gets `--no-approve` and no MCP secrets, and Orbit's
 guardrail variables are re-applied after secret removal. Workflow resolution
 mirrors the parent (store → env → newest valid session entry), so missing or
-invalid state cannot turn a resumed Plan/Ask into Build. This is a **guard, not
-a sandbox**: a child in Full access can do what the parent could do.
+invalid state cannot turn a resumed Plan/Ask into Build. The access guard applies to individual tool calls. It does not sandbox child processes.
 
 ## The three shapes
 
@@ -167,6 +162,7 @@ one:
   list rather than silently narrowed.
 - **Mode** — inherit the session, or pin Plan / Build / Ask. The more
   restrictive of this and the session's mode wins.
+- **Access** — Inherit follows the parent session live, including its remembered grants. A custom mode applies to new children and uses its own baseline without the parent’s remembered grants. Auto Review sends child approval requests to the parent’s manual approval bar. Tool ceilings, Plan and Ask, explicit denies, and remote Supervised access still apply.
 - **Model and thinking** — leave empty to inherit the session's; otherwise
   `provider/model` and a level from `off` to `max`.
 - **Description** — paid for on every turn of every session, so the page counts

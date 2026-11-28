@@ -90,6 +90,7 @@ export function loadConfig(filePath = configPath()) {
       agents[name] = {
         enabled: entry?.enabled !== false,
         mode: ["inherit", "plan", "build", "ask"].includes(entry?.mode) ? entry.mode : "inherit",
+        access: Object.hasOwn(entry ?? {}, "access") ? normalizeAgentAccess(entry.access) : "inherit",
       };
     }
   }
@@ -112,10 +113,15 @@ export function loadConfig(filePath = configPath()) {
   };
 }
 
+function normalizeAgentAccess(access) {
+  return ["inherit", "supervised", "auto-accept-edits", "auto-review", "full-access"].includes(access)
+    ? access : DEFAULT_ACCESS_MODE;
+}
+
 /** The per-agent Orbit-only facts, with the builtin defaults. */
 export function agentEntry(config, name) {
-  if (config.disabled.includes(name)) return { enabled: false, mode: "inherit" };
-  return config.agents[name] ?? { enabled: true, mode: "inherit" };
+  if (config.disabled.includes(name)) return { enabled: false, mode: "inherit", access: "inherit" };
+  return config.agents[name] ?? { enabled: true, mode: "inherit", access: "inherit" };
 }
 
 /** The access mode Orbit's guard would use, read from its own store. */
@@ -123,7 +129,7 @@ export function readAccessMode(sessionId, directory = orbitDir()) {
   if (typeof sessionId !== "string" || !/^[a-zA-Z0-9_-]{1,128}$/.test(sessionId)) return DEFAULT_ACCESS_MODE;
   const raw = readJson(path.join(directory, "access-sessions", `${sessionId}.json`));
   const mode = raw?.mode;
-  return ["supervised", "auto-accept-edits", "full-access"].includes(mode) ? mode : DEFAULT_ACCESS_MODE;
+  return ["supervised", "auto-accept-edits", "auto-review", "full-access"].includes(mode) ? mode : DEFAULT_ACCESS_MODE;
 }
 
 function validWorkflowMode(raw) {
@@ -177,7 +183,7 @@ export function allowedCeiling(accessMode, workflowMode) {
   const workflow = ["plan", "ask", "build"].includes(workflowMode) ? workflowMode : DEFAULT_WORKFLOW_MODE;
   if (workflow !== "build") return "read";
   if (accessMode === "full-access") return "all";
-  if (accessMode === "auto-accept-edits") return "edit";
+  if (accessMode === "auto-accept-edits" || accessMode === "auto-review") return "edit";
   return "read";
 }
 
@@ -284,6 +290,7 @@ export function modeLabel(accessMode, workflowMode) {
   const access = {
     supervised: "Supervised",
     "auto-accept-edits": "Auto-accept edits",
+    "auto-review": "Auto Review",
     "full-access": "Full access",
   }[accessMode] ?? "Supervised";
   const workflow = { plan: "Plan", build: "Build", ask: "Ask" }[workflowMode] ?? "Build";

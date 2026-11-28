@@ -420,13 +420,13 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
   }
 
   const orbitDir = path.join(deps.home ?? os.homedir(), ".orbit-pi");
-  const accessMode = readAccessMode(sessionId, orbitDir);
+  const remote = Boolean(deps.env?.ORBIT_REMOTE_SESSION);
   const extensions = parseBundledExtensions(deps.env?.ORBIT_BUNDLED_EXTENSIONS);
   const workflowIndex = extensions.findIndex((file) => path.basename(path.dirname(file)) === "workflow-extension");
   // Pi runs tool-call hooks in extension order. Let the workflow block
   // restricted calls before they can open a review or approval.
   if (workflowIndex > 0) extensions.unshift(...extensions.splice(workflowIndex, 1));
-  const canRelay = !deps.env?.ORBIT_REMOTE_SESSION && ctx?.hasUI && extensions.some((file) =>
+  const canRelay = !remote && ctx?.hasUI && extensions.some((file) =>
     path.basename(file) === "index.js" && path.basename(path.dirname(file)) === "guard-extension") &&
     typeof pi?.events?.emit === "function";
   const workflowMode = resolveWorkflowMode({
@@ -457,7 +457,8 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
         workflowMode,
       });
     }
-    if (!agentEntry(config, agent.name).enabled) {
+    const profile = agentEntry(config, agent.name);
+    if (!profile.enabled) {
       return refusal(
         agent.name,
         task.task,
@@ -466,6 +467,8 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
       );
     }
     const childMode = agentMode(agent);
+    const access = profile.access ?? "inherit";
+    const accessMode = remote ? "supervised" : access === "inherit" ? readAccessMode(sessionId, orbitDir) : access;
     const effective = effectiveCeiling({
       agentName: agent.name,
       allowed: allowedCeiling(accessMode, childMode),
@@ -473,15 +476,18 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
       rules,
     });
     if (!(canRelay && childMode === "build") && !ceilingAllowed(agent.ceiling, effective)) {
+      const modeSource = remote ? "this remote session" : access === "inherit" ? "this session" : "this profile";
+      const nextStep = remote || childMode !== "build"
+        ? "Delegate to a read-only agent."
+        : remedy(agent.ceiling, access !== "inherit");
       return refusal(
         agent.name,
         task.task,
-        `${agent.name} is ${capabilityPhrase(agent.ceiling)}; this session is ${modeLabel(accessMode, workflowMode)}. ` +
-          `${remedy(agent.ceiling)}`,
+        `${agent.name} is ${capabilityPhrase(agent.ceiling)}; ${modeSource} is ${modeLabel(accessMode, childMode)}. ${nextStep}`,
         { mode: request.mode, cwd, now: now(), workflowMode },
       );
     }
-    resolved.push({ agent, task: task.task });
+    resolved.push({ agent, task: task.task, access });
   }
 
   if (resolved.length > Math.min(config.maxTasksPerRun, HARD_CAPS.maxTasksPerRun)) {
@@ -510,7 +516,7 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
   // are cleared first. Both are display-only and never fail the run.
   const runId = `${now().toString(36)}${randomUUID().replaceAll("-", "").slice(0, 12)}`;
   pruneLogs({ home: deps.home, now: now() });
-  const runOne = async (agent, task) => {
+  const runOne = async (agent, task, access) => {
     const state = newChildState({
       id: `c${children.length + 1}`,
       agent,
@@ -527,6 +533,7 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
       signal,
       timeoutMinutes: config.timeoutMinutes,
       sessionId,
+      access,
       parentModel: modelId(ctx?.model),
       parentThinking: typeof ctx?.thinkingLevel === "string" ? ctx.thinkingLevel : null,
       parentCwd: ctx?.cwd,
@@ -545,18 +552,19 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
 
   if (request.mode === "chain") {
     let previous = "";
-    for (const { agent, task } of resolved) {
+    for (const { agent, task, access } of resolved) {
       const expanded = task.replaceAll("{previous}", previous);
-      const state = await runOne(agent, expanded);
+      const state = await runOne(agent, expanded, access);
       if (state.status !== "done") break;
       previous = state.report ?? "";
     }
   } else if (request.mode === "parallel") {
-    await runPool(resolved, Math.min(config.maxConcurrent, LIMITS.concurrent), ({ agent, task }) =>
-      runOne(agent, task),
+    await runPool(resolved, Math.min(config.maxConcurrent, LIMITS.concurrent), ({ agent, task, access }) =>
+      runOne(agent, task, access),
     );
   } else {
-    await runOne(resolved[0].agent, resolved[0].task);
+    const { agent, task, access } = resolved[0];
+    await runOne(agent, task, access);
   }
   // The result below is the last word; nothing may update the card after it.
   progress.stop();
@@ -616,20 +624,23 @@ function capabilityPhrase(ceiling) {
   return "a command-running agent";
 }
 
-function remedy(ceiling) {
+function remedy(ceiling, customAccess) {
   if (ceiling === "read") return "Its tool list is below this mode's limit, so this should not happen.";
+  const changeAccess = customAccess ? "Set this profile's Access in Settings → Subagents to" : "Switch the session to";
   if (ceiling === "edit")
-    return "Switch the session to Build + Auto-accept edits or Full access, allow File edits for this agent in Settings → Permissions, or delegate to a read-only agent.";
+    return `${changeAccess} Auto-accept edits or Full access, allow File edits for this agent in Settings → Permissions, or delegate to a read-only agent.`;
   if (ceiling === "all")
-    return "Switch the session to Build + Full access, allow the tool family for this agent in Settings → Permissions, or delegate to an agent whose tools are file tools only.";
-  return "Switch the session to Build + Full access, allow Commands for this agent in Settings → Permissions, or delegate to a read-only agent.";
+    return `${changeAccess} Full access, allow the tool family for this agent in Settings → Permissions, or delegate to an agent whose tools are file tools only.`;
+  return `${changeAccess} Full access, allow Commands for this agent in Settings → Permissions, or delegate to a read-only agent.`;
 }
 
 function safeSessionId(ctx) {
   try {
-    return ctx?.sessionManager?.getSessionId?.() ?? "unknown";
+    const id = ctx?.sessionManager?.getSessionId?.();
+    // Never use a valid-looking placeholder to access another session's policy.
+    return typeof id === "string" && /^[a-zA-Z0-9_-]{1,128}$/.test(id) ? id : null;
   } catch {
-    return "unknown";
+    return null;
   }
 }
 
@@ -818,6 +829,7 @@ export async function runChild(state, {
   signal,
   timeoutMinutes,
   sessionId,
+  access,
   parentModel,
   parentThinking,
   parentCwd,
@@ -859,7 +871,8 @@ export async function runChild(state, {
   const env = buildEnv({
     parentEnv: deps.env,
     sameWorkspace,
-    parentSessionId: sessionId,
+    parentSessionId: sessionId ?? "",
+    access,
     agentName: state.agent,
     ceiling: state.capability,
     workflowMode: state.workflowMode,

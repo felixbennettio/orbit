@@ -39,7 +39,7 @@ jobs:
       - name: Test Orbit regressions
         run: |
           result=0
-          for filter in file_link markdown_links editor_file auto_review queue_edit_tests cancel_tests stop_escalation_tests session_status session_park_tests pi_network pending_approval composer_draft_tests null_edit_result retry; do
+          for filter in file_link markdown_links editor_file auto_review queue_edit_tests cancel_tests stop_escalation_tests session_status session_park_tests pi_network pending_approval composer_draft_tests access_mode_stays_in_the_footer macos_backspace_dispatch literal_null_tool_arguments profile_access_round_trips null_edit_result retry; do
             cargo test --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin "$filter" || result=1
           done
           cargo test --locked --release -p orbit-rpc --target aarch64-apple-darwin --lib state_heartbeat || result=1

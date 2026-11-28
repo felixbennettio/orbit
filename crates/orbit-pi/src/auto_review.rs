@@ -12,6 +12,8 @@ pub(crate) struct ReviewModel {
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
 pub(crate) struct AutoReviewConfig {
+    /// The existing opt-in for Supervised and Auto-accept edits. The UI can
+    /// clear it, while the per-session Auto Review mode only needs `model`.
     pub enabled: bool,
     /// Without an explicit choice, permission requests stay manual.
     pub model: Option<ReviewModel>,

@@ -114,6 +114,137 @@ fn pump_until(
     }
 }
 
+#[gpui::test]
+fn dead_busy_park_is_skipped_before_the_background_tick(cx: &mut gpui::TestAppContext) {
+    let app = test_app(cx);
+    let fake = FakePi::install("dead-park", "#!/bin/sh\nexit 0\n".into());
+    let path = fake.dir.join("session.jsonl");
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            let client = spawn_fake(app, &fake);
+            app.adopt_client(client);
+            app.current_session_path = Some(path.clone());
+            app.busy = true;
+            app.queue
+                .stage(QueueLane::FollowUp, "parked follow-up".into(), vec![]);
+            app.park_active_session();
+        });
+    });
+    cx.update(|cx| {
+        app.update(cx, |app, _| {
+            let parked = app.lives.get_mut(&path).expect("process is still parked");
+            assert!(parked.busy);
+            let stamp = parked.mcp_stamp;
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while parked.client.is_alive() {
+                assert!(Instant::now() < deadline, "fake pi did not exit");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(app.take_warm_session(&path, stamp).is_none());
+            assert_eq!(app.drafts[&path].text, "parked follow-up");
+        });
+    });
+}
+
+#[gpui::test]
+fn opening_a_cold_session_blocks_send_until_pi_accepts_the_switch(cx: &mut gpui::TestAppContext) {
+    let app = test_app(cx);
+    let fake = FakePi::start("attach-success");
+    let path = fake.dir.join("session.jsonl");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let client = spawn_fake(app, &fake);
+            app.adopt_client(client);
+            app.current_session_path = Some(path.clone());
+            app.input
+                .update(cx, |input, cx| input.set_text("target draft", cx));
+            assert!(app.attach_session_file(&path, cx));
+            let id = app.access_transition.clone().expect("switch request");
+
+            app.submit("target draft".into(), cx);
+            assert_eq!(app.input.read(cx).text(), "target draft");
+            assert!(app.prompt_in_flight.is_none());
+
+            app.on_response("switch_session", true, None, None, &id, &mut false, cx);
+            app.submit("target draft".into(), cx);
+            assert!(app.prompt_in_flight.is_some());
+            assert!(app.input.read(cx).text().is_empty());
+        });
+    });
+}
+
+#[gpui::test]
+fn rejected_or_cancelled_switch_leaves_the_target_draft_and_disconnects(
+    cx: &mut gpui::TestAppContext,
+) {
+    let app = test_app(cx);
+    let fake = FakePi::start("attach-failure");
+    let path = fake.dir.join("session.jsonl");
+    for (success, data) in [
+        (false, None),
+        (true, Some(serde_json::json!({"cancelled": true}))),
+    ] {
+        cx.update(|cx| {
+            app.update(cx, |app, cx| {
+                let client = spawn_fake(app, &fake);
+                app.adopt_client(client);
+                app.current_session_path = Some(path.clone());
+                app.input
+                    .update(cx, |input, cx| input.set_text("target draft", cx));
+                app.pasted_texts
+                    .push(PastedText::new("pasted draft".into()));
+                assert!(app.attach_session_file(&path, cx));
+                let id = app.access_transition.clone().expect("switch request");
+                app.on_response(
+                    "switch_session",
+                    success,
+                    data.as_ref(),
+                    None,
+                    &id,
+                    &mut false,
+                    cx,
+                );
+
+                assert!(app.client.is_none());
+                assert!(app.runtime.exited, "failed attachment can be reconnected");
+                app.submit("target draft".into(), cx);
+                assert_eq!(app.input.read(cx).text(), "target draft");
+                assert_eq!(app.pasted_texts[0].content, "pasted draft");
+                assert_eq!(app.current_session_path.as_deref(), Some(path.as_path()));
+                assert!(app.prompt_in_flight.is_none());
+            });
+        });
+        pump_until(cx, &app, Duration::from_secs(5), |app| {
+            app.stop_recovery.is_none()
+        });
+        cx.update(|cx| assert!(app.read(cx).stop_recovery.is_none()));
+    }
+}
+
+#[gpui::test]
+fn navigating_away_does_not_park_an_unconfirmed_session(cx: &mut gpui::TestAppContext) {
+    let app = test_app(cx);
+    let fake = FakePi::start("attach-navigate-away");
+    let path = fake.dir.join("session.jsonl");
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            let client = spawn_fake(app, &fake);
+            app.adopt_client(client);
+            app.current_session_path = Some(path.clone());
+            app.restore_composer_draft(Some(&path), cx);
+            app.input
+                .update(cx, |input, cx| input.set_text("keep for later", cx));
+            assert!(app.attach_session_file(&path, cx));
+
+            app.save_composer_draft(cx);
+            app.park_active_session();
+            assert!(!app.lives.contains_key(&path));
+            assert!(app.pending_parks.is_empty());
+            assert_eq!(app.drafts[&path].text, "keep for later");
+        });
+    });
+}
+
 /// A claimed session parks straight into the warm pool, as before.
 #[gpui::test]
 fn claimed_running_session_parks_into_the_warm_pool(cx: &mut gpui::TestAppContext) {

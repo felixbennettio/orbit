@@ -1278,9 +1278,8 @@ impl OrbitApp {
     }
 
     /// Apply an access mode: persist it (the guard extension reads the file
-    /// on every tool call, so this re-arms live sessions) and report it. When
-    /// the guard extension could not be installed the mode has no effect, and
-    /// the status line says so rather than implying it took.
+    /// on every tool call, so this re-arms live sessions). The footer reads
+    /// the current mode directly. Warn if the guard could not be installed.
     pub(super) fn set_access_mode(&mut self, mode: AccessMode, cx: &mut Context<Self>) {
         if self.remote.is_some() {
             return;
@@ -1298,8 +1297,6 @@ impl OrbitApp {
         self.clear_follow_up_suggestions();
         if self.extensions.guard().is_none() {
             self.toast_warning(tr!("access.mode_set_unavailable", mode = mode.label()));
-        } else {
-            self.set_status(tr!("access.mode_set", mode = mode.label()));
         }
         cx.notify();
     }

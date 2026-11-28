@@ -46,6 +46,7 @@ pub(super) enum SubagentAction {
     UseDefaultTools,
     ToggleTool(String),
     SetMode(&'static str),
+    SetAccess(Option<AccessMode>),
     SetThinking(String),
     SetLimit(SubagentLimit, i32),
     /// Show the machine-wide delegation limits in the detail pane.
@@ -89,6 +90,7 @@ pub(super) struct SubagentEditor {
     pub prompt: Entity<ComposerInput>,
     pub tools: Option<Vec<String>>,
     pub mode: &'static str,
+    pub access: Option<AccessMode>,
     pub path: Option<PathBuf>,
     pub loaded_hash: Option<u64>,
     pub is_new: bool,
@@ -107,6 +109,7 @@ struct Baseline {
     prompt: String,
     tools: Option<Vec<String>>,
     mode: &'static str,
+    access: Option<AccessMode>,
 }
 
 impl SubagentEditor {
@@ -131,7 +134,8 @@ impl SubagentEditor {
             && same(&self.thinking, &self.baseline.thinking)
             && same(&self.prompt, &self.baseline.prompt)
             && self.tools == self.baseline.tools
-            && self.mode == self.baseline.mode)
+            && self.mode == self.baseline.mode
+            && self.access == self.baseline.access)
     }
 }
 
@@ -631,7 +635,9 @@ impl OrbitApp {
         sections = sections.child(self.subagent_identity_section(&theme, editor, cx));
         sections = sections.child(self.subagent_prompt_section(&theme, editor));
         sections = sections.child(self.subagent_tools_section(&theme, this.clone(), editor));
-        sections = sections.child(self.subagent_mode_section(&theme, this.clone(), editor));
+        sections = sections
+            .child(self.subagent_mode_section(&theme, this.clone(), editor))
+            .child(self.subagent_access_section(&theme, this.clone(), editor, cx));
         sections = sections.child(self.subagent_model_section(&theme, this.clone(), editor, cx));
         if let Some(file) = self.subagent_file_section(
             &theme,
@@ -1258,6 +1264,50 @@ impl OrbitApp {
         self.settings_section(
             *theme,
             &tr!("subagents_ui.mode"),
+            vec![row.into_any_element()],
+        )
+    }
+
+    fn subagent_access_section(
+        &self,
+        theme: &Theme,
+        this: Entity<OrbitApp>,
+        editor: &SubagentEditor,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let mut options = vec![tr!("subagents_ui.inherit")];
+        options.extend(AccessMode::ALL.map(AccessMode::label));
+        let selected = AccessMode::ALL
+            .iter()
+            .position(|mode| Some(*mode) == editor.access)
+            .map_or(0, |index| index + 1);
+        let row = div()
+            .px(DynamicSpacing::Base16.px(theme))
+            .py(DynamicSpacing::Base12.px(theme))
+            .flex()
+            .flex_col()
+            .items_start()
+            .gap(input::gap(theme))
+            .child(self.select_control(
+                "subagent-access-select",
+                SettingsSelect::SubagentAccess,
+                options[selected].clone(),
+                options,
+                selected,
+                *theme,
+                this,
+                cx,
+            ))
+            .child(
+                div()
+                    .text_size(TextSize::XSmall.px(theme))
+                    .text_color(theme.text_muted)
+                    .whitespace_normal()
+                    .child(tr!("subagents_ui.access_hint")),
+            );
+        self.settings_section(
+            *theme,
+            &tr!("subagents_ui.access"),
             vec![row.into_any_element()],
         )
     }
@@ -2233,6 +2283,7 @@ impl OrbitApp {
             agent.fields.thinking.clone(),
             agent.fields.tools.clone(),
             mode,
+            self.subagent_config.agent_access(agent.name()),
             agent.fields.body.clone(),
             agent.path.clone(),
             agent.hash(),
@@ -2250,6 +2301,7 @@ impl OrbitApp {
         thinking: Option<String>,
         tools: Option<Vec<String>>,
         mode: &'static str,
+        access: Option<AccessMode>,
         prompt: String,
         path: Option<PathBuf>,
         loaded_hash: Option<u64>,
@@ -2325,6 +2377,7 @@ impl OrbitApp {
             prompt: prompt_input,
             tools: tools.clone(),
             mode,
+            access,
             path,
             loaded_hash,
             is_new,
@@ -2336,6 +2389,7 @@ impl OrbitApp {
                 prompt,
                 tools,
                 mode,
+                access,
             },
             _field_subs: subs,
         }
@@ -2353,6 +2407,7 @@ impl OrbitApp {
             None,
             Some(Tier::Read.tools()),
             "inherit",
+            None,
             tr!("subagents_ui.prompt_skeleton"),
             None,
             None,
@@ -2393,6 +2448,7 @@ impl OrbitApp {
             agent.fields.thinking.clone(),
             agent.fields.tools.clone(),
             mode,
+            self.subagent_config.agent_access(agent.name()),
             agent.fields.body.clone(),
             None,
             None,
@@ -2597,6 +2653,12 @@ impl OrbitApp {
                     }
                 }
             }
+            SubagentAction::SetAccess(access) => {
+                if let Some(editor) = self.subagent_editor.as_mut() {
+                    editor.access = access;
+                    cx.notify();
+                }
+            }
             SubagentAction::SetMode(mode) => {
                 if let Some(editor) = self.subagent_editor.as_mut() {
                     editor.mode = mode;
@@ -2715,6 +2777,7 @@ impl OrbitApp {
                     }
                 }
                 config.set_mode(&name, editor.mode);
+                config.set_access(&name, editor.access);
                 if let Err(error) = subagents::save(&config) {
                     self.subagent_error = Some(error);
                     return;

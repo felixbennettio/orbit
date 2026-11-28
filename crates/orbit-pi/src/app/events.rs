@@ -466,7 +466,9 @@ impl OrbitApp {
                     // not a failure to leave on screen — see `on_process_exited`.
                     let was_reattaching = self.stop_reattach.take().is_some();
                     if was_reattaching {
-                        self.reap_active_client(false, cx);
+                        let message = self.process_exited_banner();
+                        self.fail_session_attach(cx);
+                        self.set_error_from("switch_session", message);
                     } else {
                         self.on_process_exited(cx);
                     }
@@ -537,6 +539,11 @@ impl OrbitApp {
             }
             if self.transcript.apply_event(event) {
                 cx.notify();
+            }
+            // A rejected attachment dropped the client. Its remaining buffered
+            // events must not update the visible session.
+            if self.client.is_none() {
+                break;
             }
         }
         if !processed_events {
@@ -1087,10 +1094,14 @@ impl OrbitApp {
                 .and_then(Value::as_bool)
                 == Some(true);
             if !success || cancelled {
-                if !success {
-                    self.on_command_failure(command, error, cx);
-                }
-                self.reap_active_client(false, cx);
+                self.pending_session_rename = None;
+                self.session_rename_ready = false;
+                self.pending_session_branch = None;
+                self.session_branch_ready = false;
+                self.default_model_armed = false;
+                self.fail_session_attach(cx);
+                let cancellation = cancelled.then(|| tr!("status.cancelled"));
+                self.on_command_failure(command, error.or(cancellation.as_deref()), cx);
                 return;
             }
         }
@@ -1204,6 +1215,26 @@ impl OrbitApp {
         // follow-up state refresh, so they are matched BEFORE the
         // data-required branch below.
         match command {
+            "switch_session" => {
+                // A resumed session keeps the model in its file (D-D).
+                self.default_model_armed = false;
+                // Keep the preview and settled turn clock visible until the
+                // incoming snapshot arrives. Only an open turn belonged to
+                // the process that was replaced.
+                if self.turns.open {
+                    self.reset_turns(cx);
+                } else {
+                    self.reset_turn_surfaces();
+                }
+                self.reset_queue();
+                self.sync_review_context(cx);
+                // Load before the potentially slower auth/quota probes.
+                self.send(CommandBody::GetMessages, "get_messages");
+                self.send(CommandBody::GetState, "get_state");
+                self.refresh_catalogs();
+                self.probe_auth();
+                return;
+            }
             "set_model" => {
                 self.send(CommandBody::GetState, "get_state");
                 self.send(
@@ -1531,33 +1562,6 @@ impl OrbitApp {
                 self.session_usage = SessionUsage::from_stats(data);
                 if let Some(file) = data.get("sessionFile").and_then(Value::as_str) {
                     self.adopt_session_file(PathBuf::from(file));
-                }
-            }
-            "switch_session" => {
-                if success {
-                    // A resumed session keeps the model in its file (D-D).
-                    self.default_model_armed = false;
-                    // The session is already on screen, painted from disk by
-                    // the preview or left there by the process this one
-                    // replaces, and its turn clock with it. Dropping a settled
-                    // clock took the changed-files card and Last Turn down
-                    // until `get_messages` put the same ones back a round trip
-                    // later. Only an open turn has to go: its run ended with
-                    // the process that owned it.
-                    if self.turns.open {
-                        self.reset_turns(cx);
-                    } else {
-                        self.reset_turn_surfaces();
-                    }
-                    self.reset_queue();
-                    self.sync_review_context(cx);
-                    // Load the session *before* the slower auth/quota probes,
-                    // which would otherwise queue ahead of `get_messages` and
-                    // push the transcript out by a network round trip.
-                    self.send(CommandBody::GetMessages, "get_messages");
-                    self.send(CommandBody::GetState, "get_state");
-                    self.refresh_catalogs();
-                    self.probe_auth();
                 }
             }
             "new_session" => {

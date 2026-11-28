@@ -16,6 +16,8 @@ import os from "node:os";
 import path from "node:path";
 import test, { beforeEach } from "node:test";
 
+import activateGuard from "../orbit-guard-extension/index.js";
+import activateWorkflow from "../orbit-workflow-extension/index.js";
 import activate, {
   PARAMETERS,
   PROMPT_SNIPPET,
@@ -146,7 +148,7 @@ async function callTool(
   pi,
   spawn,
   params,
-  { signal, onUpdate, sessionId = "session-a", cwd = "/repo", branch = [], counts = new Map() } = {},
+  { signal, onUpdate, sessionId = "session-a", cwd = "/repo", branch = [], counts = new Map(), env } = {},
 ) {
   return executeTool({
     params,
@@ -154,7 +156,7 @@ async function callTool(
     onUpdate,
     ctx: ctx(sessionId, cwd, branch),
     pi,
-    deps: deps(spawn),
+    deps: deps(spawn, env ? { env } : {}),
     counts,
   });
 }
@@ -607,6 +609,110 @@ test("an impossible delegation is refused before it spends anything (D-Z)", asyn
   assert.match(result.content[0].text, /worker is a command-running agent; this session is Build · Supervised/);
   assert.match(result.content[0].text, /Full access/);
   assert.equal(result.usage.input, 0);
+});
+
+test("custom access applies per profile, with remote and Ask restrictions", async () => {
+  writeOrbitFile("subagents.json", { agents: { worker: { access: "full-access" } } });
+  const spawn = fakeSpawn(successfulChild);
+  const pi = fakePi();
+  const worker = { agent: "worker", task: "fix it" };
+  await callTool(pi, spawn, worker);
+  assert.equal(spawn.calls.length, 1);
+  assert.equal(spawn.calls[0].options.env.ORBIT_SUBAGENT_ACCESS, "full-access");
+  assert.equal(spawn.calls[0].options.env.ORBIT_SUBAGENT_CEILING, "exec");
+  await callTool(pi, spawn, { agent: "scout", task: "map it" });
+  assert.equal(spawn.calls[1].options.env.ORBIT_SUBAGENT_ACCESS, "inherit");
+
+  await callTool(pi, spawn, worker, { env: { ORBIT_REMOTE_SESSION: "1" } });
+  assert.equal(spawn.calls.length, 2, "remote preflight must use Supervised");
+  writeOrbitFile("workflow.json", { "session-a": "ask" });
+  await callTool(pi, spawn, worker);
+  assert.equal(spawn.calls.length, 2, "Ask workflow stays read-only");
+});
+
+test("worker launch passes the live parent access identity to the child guard", async () => {
+  writeOrbitFile("access-sessions/session-a.json", { mode: "full-access" });
+  // An unrelated record must not become an implicit fallback identity.
+  writeOrbitFile("access-sessions/unknown.json", { mode: "full-access" });
+  const edit = { toolName: "edit", input: { path: "notes.md" } };
+  const env = {
+    HOME: home,
+    PATH: process.env.PATH ?? "",
+    ORBIT_BUNDLED_EXTENSIONS: JSON.stringify(["/bundled/guard-extension/index.js", "/bundled/workflow-extension/index.js"]),
+  };
+  const approvals = [];
+  const events = new EventEmitter();
+  events.on("orbit:child-approval", ({ request, accept, resolve }) => {
+    approvals.push(request.tool);
+    accept();
+    resolve(null);
+  });
+
+  async function launch(manager, check) {
+    const pi = fakePi({ events });
+    let handled;
+    const spawn = fakeSpawn((child, _argv, { env: childEnv }) => {
+      handled = (async () => {
+        const parentEnv = process.env;
+        process.env = childEnv;
+        try {
+          const childPi = fakePi();
+          activateGuard(childPi);
+          activateWorkflow(childPi);
+          const childCtx = { ...ctx("child-own-id", home), hasUI: false, signal: AbortSignal.timeout(2000) };
+          const guard = childPi.handlers.get("tool_call")[0];
+          const workflow = childPi.handlers.get("tool_call")[1];
+          await check(childEnv, (event = edit) => workflow(event, childCtx) ?? guard(event, childCtx));
+        } finally {
+          process.env = parentEnv;
+          successfulChild(child);
+        }
+      })().then(() => null, (error) => error);
+    });
+    await executeTool({
+      params: { agent: "worker", task: "edit notes" },
+      ctx: { cwd: home, sessionManager: manager, hasUI: true },
+      pi,
+      deps: deps(spawn, { env }),
+      counts: new Map(),
+    });
+    assert.equal(spawn.calls.length, 1);
+    const error = await handled;
+    if (error) throw error;
+  }
+
+  await launch(ctx().sessionManager, async (childEnv, toolCall) => {
+    assert.equal(childEnv.ORBIT_SUBAGENT_PARENT, "session-a");
+    assert.equal(childEnv.ORBIT_SUBAGENT_ACCESS, "inherit");
+    assert.equal(await toolCall(), undefined);
+    assert.deepEqual(approvals, []);
+    writeOrbitFile("access-sessions/session-a.json", { mode: "supervised" });
+    assert.match((await toolCall()).reason, /Denied in Orbit/);
+    assert.deepEqual(approvals, ["edit"]);
+    writeOrbitFile("access-sessions/session-a.json", { mode: "full-access" });
+    assert.equal(await toolCall(), undefined);
+    writeOrbitFile("access-rules.json", {
+      rules: [{ scope: "agent:worker", target: "edit", pattern: "", action: "deny" }],
+    });
+    assert.match((await toolCall()).reason, /permission rule/);
+    fs.unlinkSync(path.join(home, ".orbit-pi", "access-rules.json"));
+  });
+
+  for (const manager of [
+    undefined,
+    { getSessionId: () => { throw new Error("unavailable"); } },
+    ctx("../session-a").sessionManager,
+  ]) {
+    await launch(manager, async (childEnv, toolCall) => {
+      assert.equal(childEnv.ORBIT_SUBAGENT_PARENT, "");
+      assert.match((await toolCall())?.reason ?? "", /Denied in Orbit/);
+    });
+  }
+  await launch(ctx("stale-id").sessionManager, async (childEnv, toolCall) => {
+    assert.equal(childEnv.ORBIT_SUBAGENT_PARENT, "stale-id");
+    assert.match((await toolCall())?.reason ?? "", /Denied in Orbit/);
+  });
+  assert.deepEqual(approvals, Array(5).fill("edit"));
 });
 
 test("Plan caps an editing agent even under Full access", async () => {

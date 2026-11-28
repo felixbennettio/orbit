@@ -7743,6 +7743,7 @@ impl OrbitApp {
                 "%",
             ),
             SettingsSelect::Language
+            | SettingsSelect::SubagentAccess
             | SettingsSelect::SuggestionsModel
             | SettingsSelect::ReportModel
             | SettingsSelect::UiFontFamily
@@ -8400,6 +8401,17 @@ impl OrbitApp {
                 cx.notify();
                 return true;
             }
+            SettingsSelect::SubagentAccess => {
+                let access = match ix {
+                    0 => None,
+                    _ => match AccessMode::ALL.get(ix - 1) {
+                        Some(mode) => Some(*mode),
+                        None => return true,
+                    },
+                };
+                self.apply_subagent_action(subagents_ui::SubagentAction::SetAccess(access), cx);
+                return true;
+            }
             SettingsSelect::SubagentModel => {
                 // Index 0 inherits the session's model; the rest are this
                 // machine's catalog, written as the file's `provider/id`.
@@ -8491,6 +8503,7 @@ impl OrbitApp {
                 ui.spacing_density = SPACING_DENSITIES.get(ix).copied().unwrap_or(100);
             }
             SettingsSelect::SuggestionsModel
+            | SettingsSelect::SubagentAccess
             | SettingsSelect::ReportModel
             | SettingsSelect::UiFontFamily
             | SettingsSelect::CodeFontFamily

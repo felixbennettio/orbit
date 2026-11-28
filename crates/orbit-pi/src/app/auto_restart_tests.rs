@@ -236,7 +236,7 @@ fn a_restart_points_the_new_process_back_at_the_session(cx: &mut gpui::TestAppCo
     let fake = LoggingPi::start();
     let session = fake.dir.join("session.jsonl");
     cx.update(|cx| {
-        app.update(cx, |app, _| {
+        app.update(cx, |app, cx| {
             let workspace = app
                 .current_workspace
                 .clone()
@@ -248,7 +248,7 @@ fn a_restart_points_the_new_process_back_at_the_session(cx: &mut gpui::TestAppCo
             app.adopt_client(client);
             app.current_session_path = Some(session.clone());
             // What `runtime_restart` does once the new process is up.
-            app.reattach_current_session();
+            assert!(app.attach_session_file(&session, cx));
         });
     });
 

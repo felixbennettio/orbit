@@ -171,7 +171,9 @@ impl Target {
             // Reads and fetches are non-mutating, so every mode allows them.
             // A rule is the only way to gate a fetch.
             Self::Read | Self::Net => Action::Allow,
-            Self::Edit if mode == AccessMode::AutoAcceptEdits => Action::Allow,
+            Self::Edit if matches!(mode, AccessMode::AutoAcceptEdits | AccessMode::AutoReview) => {
+                Action::Allow
+            }
             _ if mode == AccessMode::FullAccess => Action::Allow,
             _ => Action::Ask,
         }
@@ -573,7 +575,7 @@ mod tests {
         let expected = |mode: AccessMode, target: Target| match (mode, target) {
             (_, Target::Read | Target::Net | Target::Delegate) => Action::Allow,
             (FullAccess, _) => Action::Allow,
-            (AutoAcceptEdits, Target::Edit) => Action::Allow,
+            (AutoAcceptEdits | AutoReview, Target::Edit) => Action::Allow,
             _ => Action::Ask,
         };
         for mode in AccessMode::ALL {
