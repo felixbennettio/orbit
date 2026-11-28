@@ -206,6 +206,7 @@ fn rejected_or_cancelled_switch_leaves_the_target_draft_and_disconnects(
                 );
 
                 assert!(app.client.is_none());
+                assert_eq!(app.stop_recovery, Some(false));
                 assert!(app.runtime.exited, "failed attachment can be reconnected");
                 app.submit("target draft".into(), cx);
                 assert_eq!(app.input.read(cx).text(), "target draft");
@@ -214,10 +215,18 @@ fn rejected_or_cancelled_switch_leaves_the_target_draft_and_disconnects(
                 assert!(app.prompt_in_flight.is_none());
             });
         });
-        pump_until(cx, &app, Duration::from_secs(5), |app| {
-            app.stop_recovery.is_none()
+        // Orbit's heartbeat drains RPC events. GPUI must run both the background
+        // child reap and the foreground task that clears the recovery state.
+        cx.run_until_parked();
+        cx.update(|cx| {
+            let app = app.read(cx);
+            assert!(app.stop_recovery.is_none());
+            assert!(app.client.is_none());
+            assert!(app.runtime.exited);
+            assert_eq!(app.input.read(cx).text(), "target draft");
+            assert_eq!(app.pasted_texts[0].content, "pasted draft");
+            assert_eq!(app.current_session_path.as_deref(), Some(path.as_path()));
         });
-        cx.update(|cx| assert!(app.read(cx).stop_recovery.is_none()));
     }
 }
 
