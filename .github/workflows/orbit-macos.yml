@@ -1,6 +1,11 @@
 name: Build Orbit Pi for Apple Silicon
 on:
   workflow_dispatch:
+    inputs:
+      full_test_optimization:
+        description: Build the Orbit test harness at the standard release optimization level
+        type: boolean
+        default: false
   push:
     paths:
       - '.github/workflows/orbit-macos.yml'
@@ -41,10 +46,12 @@ jobs:
           npm install --prefix "$RUNNER_TEMP/orbit-pi-contract" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.6.1
           ORBIT_PI_AGENT_SESSION_MODULE="$RUNNER_TEMP/orbit-pi-contract/node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js" node --test scripts/test-pi-image-content.mjs
       - name: Test Orbit regressions
+        env:
+          ORBIT_TEST_OPT_LEVEL: ${{ inputs.full_test_optimization && '3' || '1' }}
         run: |
           result=0
           # Most of the cold build is optimizing the large orbit-pi test harness.
-          orbit_test_config='profile.release.package.orbit-pi.opt-level=1'
+          orbit_test_config="profile.release.package.orbit-pi.opt-level=$ORBIT_TEST_OPT_LEVEL"
           mkdir -p "$RUNNER_TEMP/orbit-cargo-timings"
           for filter in file_link markdown_links editor_file auto_review queue_edit_tests cancel_tests stop_escalation_tests session_status session_park_tests pi_network pending_approval composer_draft_tests access_mode_stays_in_the_footer macos_backspace_dispatch literal_null_tool_arguments profile_access_round_trips null_edit_result retry; do
             timing=()
