@@ -43,11 +43,13 @@ jobs:
       - name: Test Orbit regressions
         run: |
           result=0
+          # Most of the cold build is optimizing the large orbit-pi test harness.
+          orbit_test_config='profile.release.package.orbit-pi.opt-level=1'
           mkdir -p "$RUNNER_TEMP/orbit-cargo-timings"
           for filter in file_link markdown_links editor_file auto_review queue_edit_tests cancel_tests stop_escalation_tests session_status session_park_tests pi_network pending_approval composer_draft_tests access_mode_stays_in_the_footer macos_backspace_dispatch literal_null_tool_arguments profile_access_round_trips null_edit_result retry; do
             timing=()
             if [ "$filter" = file_link ]; then timing=(--timings); fi
-            cargo test --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin "${timing[@]}" "$filter" || result=1
+            cargo test --config "$orbit_test_config" --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin "${timing[@]}" "$filter" || result=1
             if [ "$filter" = file_link ] && [ -f target/cargo-timings/cargo-timing.html ]; then
               cp target/cargo-timings/cargo-timing.html "$RUNNER_TEMP/orbit-cargo-timings/orbit-pi-tests.html"
             fi
