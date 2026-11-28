@@ -1560,6 +1560,7 @@ impl Render for OrbitApp {
                                         // Command/protocol failures, above the
                                         // queue and composer.
                                         .children(self.error_banner(theme, cx))
+                                        .children(self.retry_failure_banner(theme, cx))
                                         // In-flight retry / compaction state —
                                         // persistent while active, never a
                                         // transient status line.
@@ -6031,6 +6032,98 @@ impl OrbitApp {
             self.toast_warning(tr!("perf.no_frames"));
         }
         cx.notify();
+    }
+
+    fn can_draft_retry_continuation(&self, cx: &Context<Self>) -> bool {
+        let input = self.input.read(cx);
+        !self.is_running()
+            && !self.is_stopping()
+            && !self.queue.has_pending_work()
+            && !input.is_composing()
+            && input.text().is_empty()
+            && self.attachment_slots_used() == 0
+    }
+
+    pub(super) fn draft_retry_continuation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.execution.retry_failure().is_none() || !self.can_draft_retry_continuation(cx) {
+            return;
+        }
+        self.input.update(cx, |input, cx| {
+            input.insert_at_caret(&tr!("view.retry_continue_prompt"), cx);
+        });
+        self.input.read(cx).focus(window);
+        cx.notify();
+    }
+
+    fn retry_failure_banner(&self, theme: Theme, cx: &Context<Self>) -> Option<AnyElement> {
+        self.execution.retry_failure()?;
+        let can_continue = self.can_draft_retry_continuation(cx);
+        let hint = if can_continue {
+            tr!("view.retry_continue_hint")
+        } else {
+            tr!("view.retry_continue_blocked")
+        };
+        let actions = div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap_1()
+            .child(
+                Button::new("retry-continue", ButtonVariant::Glass)
+                    .size(ButtonSize::Default)
+                    .focus(&self.retry_continue_focus)
+                    .label(tr!("view.retry_continue"))
+                    .disabled(!can_continue)
+                    .on_click(
+                        &theme,
+                        cx.listener(|this, _, window, cx| {
+                            this.draft_retry_continuation(window, cx);
+                        }),
+                    ),
+            )
+            .child(
+                Button::new("retry-diagnostics", ButtonVariant::Secondary)
+                    .size(ButtonSize::Default)
+                    .focus(&self.retry_diagnostics_focus)
+                    .label(tr!("view.retry_copy_diagnostics"))
+                    .on_click(
+                        &theme,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(failure) = this.execution.retry_failure() {
+                                cx.write_to_clipboard(ClipboardItem::new_string(
+                                    failure.diagnostics(),
+                                ));
+                            }
+                        }),
+                    ),
+            )
+            .child(
+                Button::new("retry-dismiss", ButtonVariant::Secondary)
+                    .size(ButtonSize::Default)
+                    .focus(&self.retry_dismiss_focus)
+                    .label(tr!("common.dismiss"))
+                    .on_click(
+                        &theme,
+                        cx.listener(|this, _, window, cx| {
+                            this.execution.dismiss_retry_failure();
+                            this.input.read(cx).focus(window);
+                            cx.notify();
+                        }),
+                    ),
+            );
+        Some(
+            div()
+                .w_full()
+                .mb(DynamicSpacing::Base08.px(&theme))
+                .child(error_state(
+                    theme,
+                    &tr!("events.retries_exhausted"),
+                    None,
+                    Some(&hint),
+                    Some(actions.into_any_element()),
+                ))
+                .into_any_element(),
+        )
     }
 
     pub(super) fn error_banner(&self, theme: Theme, cx: &Context<Self>) -> Option<AnyElement> {

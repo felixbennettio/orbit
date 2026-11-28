@@ -205,7 +205,7 @@ fn queue_bar_is_one_compact_grouped_surface(cx: &mut gpui::TestAppContext) {
 
     let width = px(600.);
     let draw = |queue: PendingQueue, cx: &mut gpui::VisualTestContext| {
-        app.update(cx, |app, _| app.queue = QueueState::seed(queue);
+        app.update(cx, |app, _| app.queue = QueueState::seed(queue));
         let _ = cx.draw(
             point(px(0.), px(0.)),
             gpui::size(width, px(400.)),

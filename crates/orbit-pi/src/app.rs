@@ -612,6 +612,9 @@ pub struct OrbitApp {
     approval_highlight: usize,
     /// Tab stop that carries the `Approval` key context while the bar is open.
     approval_focus: FocusHandle,
+    retry_continue_focus: FocusHandle,
+    retry_diagnostics_focus: FocusHandle,
+    retry_dismiss_focus: FocusHandle,
     /// Restore composer focus on paint if a finished approval owned it.
     approval_focus_pending: bool,
     /// The id of the running `ask_user_question` tool call, if any. Set on
@@ -2597,6 +2600,9 @@ impl OrbitApp {
             approval: None,
             approval_highlight: 0,
             approval_focus: cx.focus_handle().tab_stop(true),
+            retry_continue_focus: cx.focus_handle().tab_stop(true),
+            retry_diagnostics_focus: cx.focus_handle().tab_stop(true),
+            retry_dismiss_focus: cx.focus_handle().tab_stop(true),
             approval_focus_pending: false,
             ask_tool_id: None,
             ask_questions: Vec::new(),

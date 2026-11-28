@@ -37,6 +37,8 @@ summary sparkline to read that day across the whole row:
 
 **Chat and transcript**
 
+- **API retry recovery** — after a failed retry settles, Continue drafts a new message using the current session history when the composer and queue are empty. Copy diagnostics shares the retry outcome and any available attempt count.
+
 - Chat-style agent sessions — composer with model selection, thinking effort, follow-up queueing, mid-run steering, cancel, and streaming replies
 - The idle send control expands to name its action when a draft is ready; Reduce Motion shows the final state immediately.
 - Tooltips and update-notice actions use subtle transitions that respect Reduce Motion.

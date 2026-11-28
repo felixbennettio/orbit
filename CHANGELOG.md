@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Continue after an API retry failure.** Once the session settles, Continue prepares a new message in an empty composer for review and sending. Copy diagnostics includes the outcome and available retry count.
+
 - **Pi network defaults.** Settings → Runtime exposes Pi’s model transport preference, HTTP idle timeout, WebSocket connection timeout, and agent retry attempts and delays. Clearing a retry field removes its user override and preserves provider retry settings. Changes apply to subsequent starts of local Pi processes, including the CLI.
 
 - **Stuck sessions.** The run status distinguishes a responsive stall, confirmed finalization, and an unresponsive Pi. Orbit can recover a missed settle with the Pi 1.6.1 RPC patch. An unanswered Stop reaps the old process off the UI thread and reconnects to the same saved session when available, preserving drafts.

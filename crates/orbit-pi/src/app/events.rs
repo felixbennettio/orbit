@@ -304,20 +304,9 @@ impl OrbitApp {
                 Event::AutoRetryEnd { value } => {
                     self.retrying = false;
                     self.retry_detail = None;
-                    let cancelled = session_status::retry_cancelled(value);
-                    let success = value.get("success").and_then(Value::as_bool);
-                    // A retry the user stopped is a cancel, not a failed retry:
-                    // pi answers the abort with `success: false` and
-                    // `finalError: "Retry cancelled"`, and raising a banner for
-                    // it would report a failure the user asked for (issue #76).
-                    if success == Some(false) && !cancelled {
-                        let error = value
-                            .get("finalError")
-                            .and_then(|v| v.as_str())
-                            .map(str::to_string)
-                            .unwrap_or_else(|| tr!("events.retries_exhausted"));
-                        self.set_error(tr!("events.auto_retry_failed", error = error));
-                    } else if cancelled {
+                    // A retry the user stopped is a quiet stop. The reducer
+                    // exposes exhausted retries only after agent_settled.
+                    if session_status::retry_cancelled(value) {
                         // A retry the user stopped is a quiet stop, not the
                         // failure the attempt before it left behind: retire
                         // both its card and the held error so the settle that
@@ -357,7 +346,7 @@ impl OrbitApp {
                     // `session_info_changed`, so drop the in-flight flag here.
                     self.title_generating = false;
                 }
-                Event::AgentSettled { aborted } => {
+                Event::AgentSettled { .. } => {
                     // A remote session joins its server's sidebar list once
                     // it has a message; refetch that server.
                     self.refresh_active_remote_sessions(cx);
@@ -377,7 +366,9 @@ impl OrbitApp {
                     // is reported — never per attempt. A stop the user asked
                     // for is not a failure, and its held error is dropped
                     // (issue #96).
-                    match (aborted, self.pending_agent_error.take()) {
+                    let stopped = self.execution.status() == SessionStatus::Stopped;
+                    let retry_failed = self.execution.retry_failure().is_some();
+                    match (stopped || retry_failed, self.pending_agent_error.take()) {
                         (false, Some(error)) => self.set_error_from(
                             AGENT_ERROR_SOURCE,
                             tr!("events.agent_error", error = error),
@@ -405,7 +396,7 @@ impl OrbitApp {
                         .clone()
                         .or_else(|| self.session_name.clone());
                     let summary = self.transcript.latest_turn_summary();
-                    if !aborted {
+                    if !stopped {
                         self.notify_turn_finished(
                             path.as_deref(),
                             title.as_deref(),
@@ -832,7 +823,7 @@ impl OrbitApp {
                 Event::AgentStart => parked.busy = true,
                 // `agent_settled` is the real settle (queued steering /
                 // follow-up / retry can continue past `agent_end`).
-                Event::AgentSettled { aborted } => {
+                Event::AgentSettled { .. } => {
                     parked.busy = false;
                     parked.interaction = ParkedInteraction::default();
                     parked.retry_detail = None;
@@ -843,7 +834,9 @@ impl OrbitApp {
                     // A pending session has no sidebar row yet, so there is
                     // no path to name in a notification; it is re-keyed
                     // moments later and notices from then on.
-                    if let Some(path) = path.filter(|_| !aborted) {
+                    if let Some(path) =
+                        path.filter(|_| parked.execution.status() != SessionStatus::Stopped)
+                    {
                         finished.push((
                             path.to_path_buf(),
                             sessions
@@ -905,7 +898,12 @@ impl OrbitApp {
                     }
                     continue;
                 }
-                Event::AutoRetryEnd { .. } => parked.retry_detail = None,
+                Event::AutoRetryEnd { value } => {
+                    parked.retry_detail = None;
+                    if session_status::retry_cancelled(value) {
+                        parked.transcript.mark_turn_aborted();
+                    }
+                }
                 Event::TurnStart => parked.interaction = ParkedInteraction::default(),
                 Event::ToolExecutionStart { value } => {
                     if value

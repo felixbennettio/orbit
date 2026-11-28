@@ -592,6 +592,12 @@ legacy app today:
 
 ### Implementation status (living)
 
+After an API retry fails and the run settles, the composer offers Continue
+and Copy diagnostics. Continue drafts a history-based prompt in an empty
+composer for the user to review and send. Diagnostics contain the event,
+outcome, and available numeric retry count. Pi-confirmed cancellations are
+reported as stops.
+
 Settings → Runtime edits Pi 1.6.1’s user-level `transport`,
 `httpIdleTimeoutMs`, `websocketConnectTimeoutMs`, and agent retry settings
 (`retry.maxRetries`, `retry.baseDelayMs`, `retry.maxAgentDelayMs`) in the local

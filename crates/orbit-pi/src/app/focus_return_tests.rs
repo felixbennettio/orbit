@@ -389,6 +389,41 @@ fn answering_approval_outside_the_bar_preserves_sidebar_focus(cx: &mut gpui::Tes
     });
 }
 
+#[gpui::test]
+fn retry_continue_drafts_only_when_composer_and_queue_are_empty(cx: &mut gpui::TestAppContext) {
+    let (app, cx) = open_app(cx);
+    app.update_in(cx, |app, window, cx| {
+        app.execution.apply_event(&orbit_rpc::Event::AgentStart);
+        app.execution.apply_event(&orbit_rpc::Event::AutoRetryEnd {
+            value: serde_json::json!({"success": false, "attempt": 2}),
+        });
+        app.draft_retry_continuation(window, cx);
+        assert!(app.input.read(cx).text().is_empty());
+        app.execution
+            .apply_event(&orbit_rpc::Event::AgentSettled { aborted: false });
+
+        app.input
+            .update(cx, |input, cx| input.set_text("draft\nmore", cx));
+        app.draft_retry_continuation(window, cx);
+        assert_eq!(app.input.read(cx).text(), "draft\nmore");
+
+        app.input.update(cx, |input, cx| input.set_text("", cx));
+        app.queue
+            .stage(orbit_rpc::QueueLane::FollowUp, "queued".into(), Vec::new());
+        app.draft_retry_continuation(window, cx);
+        assert!(app.input.read(cx).text().is_empty());
+        assert!(app.queue.has_pending_work());
+
+        app.queue = QueueState::default();
+        app.draft_retry_continuation(window, cx);
+        assert_eq!(app.input.read(cx).text(), tr!("view.retry_continue_prompt"));
+        assert!(app.input.read(cx).focus_handle(cx).is_focused(window));
+        assert!(!app.is_running());
+        assert!(!app.queue.has_pending_work());
+        assert!(app.prompt_in_flight.is_none());
+    });
+}
+
 /// The main composer keeps Tab as focus traversal when no modal is open.
 #[gpui::test]
 fn without_a_modal_tab_still_leaves_the_composer(cx: &mut gpui::TestAppContext) {

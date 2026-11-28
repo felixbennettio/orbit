@@ -69,9 +69,28 @@ pub(super) struct PendingSessionRequest {
     approval: bool,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RetryFailure {
+    attempt: Option<u64>,
+    settled: bool,
+}
+
+impl RetryFailure {
+    pub(super) fn diagnostics(self) -> String {
+        // Allowlist numeric metadata. Provider errors can contain secrets,
+        // request bodies, or workspace data and must never be copied here.
+        let mut text = String::from("Orbit: auto_retry_end\nOutcome: failed (settled)");
+        if let Some(attempt) = self.attempt {
+            text.push_str(&format!("\nRetry attempts: {attempt}"));
+        }
+        text
+    }
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct SessionExecution {
     running: bool,
+    retry_failure: Option<RetryFailure>,
     pub retrying: bool,
     pub compacting: bool,
     outcome: SessionStatus,
@@ -116,8 +135,18 @@ impl SessionExecution {
         }
     }
 
+    pub(super) fn retry_failure(&self) -> Option<RetryFailure> {
+        self.retry_failure
+            .filter(|failure| failure.settled && self.status() == SessionStatus::Failed)
+    }
+
+    pub(super) fn dismiss_retry_failure(&mut self) {
+        self.retry_failure = None;
+    }
+
     pub fn start(&mut self) {
         if !self.running {
+            self.retry_failure = None;
             self.running = true;
             self.outcome = SessionStatus::Idle;
             self.progress();
@@ -261,6 +290,12 @@ impl SessionExecution {
                 self.terminal_message = false;
                 self.terminal_end = false;
             }
+            Event::TurnStart => {
+                // A queued turn may start within the same run.
+                if self.retry_failure.take().is_some() {
+                    self.outcome = SessionStatus::Idle;
+                }
+            }
             Event::AgentEnd { will_retry } => self.terminal_end = !will_retry,
             Event::ToolExecutionStart { value } => {
                 self.terminal_message = false;
@@ -319,21 +354,34 @@ impl SessionExecution {
                 } else {
                     self.outcome
                 };
+                let retry_failure = self.retry_failure;
                 *self = Self::from_status(outcome);
+                if outcome == SessionStatus::Failed {
+                    self.retry_failure = retry_failure.map(|failure| RetryFailure {
+                        settled: true,
+                        ..failure
+                    });
+                }
             }
             Event::AutoRetryStart { .. } => {
+                self.retry_failure = None;
                 self.retrying = true;
                 self.terminal_end = false;
                 self.terminal_message = false;
             }
             Event::AutoRetryEnd { value } => {
                 self.retrying = false;
+                self.retry_failure = None;
                 if value.get("success").and_then(Value::as_bool) == Some(false) {
-                    self.outcome = if retry_cancelled(value) {
-                        SessionStatus::Stopped
+                    if retry_cancelled(value) {
+                        self.outcome = SessionStatus::Stopped;
                     } else {
-                        SessionStatus::Failed
-                    };
+                        self.outcome = SessionStatus::Failed;
+                        self.retry_failure = Some(RetryFailure {
+                            attempt: value.get("attempt").and_then(Value::as_u64),
+                            settled: false,
+                        });
+                    }
                 }
             }
             Event::CompactionStart { .. } => self.compacting = true,
@@ -548,6 +596,65 @@ mod tests {
         state.start();
         state.apply_event(&Event::AgentSettled { aborted: true });
         assert_eq!(state.status(), SessionStatus::Stopped);
+    }
+
+    #[test]
+    fn retry_recovery_requires_settlement_and_copies_only_allowlisted_fields() {
+        let mut state = SessionExecution::default();
+        state.apply_event(&Event::AgentStart);
+        state.apply_event(&Event::AutoRetryStart {
+            value: json!({"errorMessage": "secret"}),
+        });
+        assert!(state.retry_failure().is_none());
+        state.apply_event(&Event::AutoRetryEnd {
+            value: json!({"success": false, "attempt": 3, "finalError": "private response body"}),
+        });
+        assert!(state.retry_failure().is_none());
+        state.apply_event(&Event::AgentSettled { aborted: false });
+        assert_eq!(state.status(), SessionStatus::Failed);
+        assert_eq!(
+            state.retry_failure().unwrap().diagnostics(),
+            "Orbit: auto_retry_end\nOutcome: failed (settled)\nRetry attempts: 3"
+        );
+        state.apply_event(&Event::AgentStart);
+        assert!(state.retry_failure().is_none());
+    }
+
+    #[test]
+    fn later_queued_turn_clears_the_earlier_retry_failure() {
+        let mut state = SessionExecution::default();
+        state.start();
+        state.apply_event(&Event::AutoRetryEnd {
+            value: json!({"success": false}),
+        });
+        state.apply_event(&Event::TurnStart);
+        state.apply_event(&Event::AgentSettled { aborted: false });
+        assert_eq!(state.status(), SessionStatus::Completed);
+        assert!(state.retry_failure().is_none());
+    }
+
+    #[test]
+    fn stopped_retry_and_other_failures_offer_no_retry_recovery() {
+        for (wire_error, aborted, expected) in [
+            ("Retry cancelled", false, SessionStatus::Stopped),
+            ("provider error", true, SessionStatus::Stopped),
+            ("provider error", false, SessionStatus::Failed),
+        ] {
+            let mut state = SessionExecution::default();
+            state.start();
+            if expected == SessionStatus::Stopped {
+                state.apply_event(&Event::AutoRetryEnd {
+                    value: json!({"success": false, "finalError": wire_error}),
+                });
+            } else {
+                state.apply_event(&Event::MessageEnd {
+                    value: json!({"message": {"role": "assistant", "stopReason": "error"}}),
+                });
+            }
+            state.apply_event(&Event::AgentSettled { aborted });
+            assert_eq!(state.status(), expected);
+            assert!(state.retry_failure().is_none());
+        }
     }
 
     #[test]
