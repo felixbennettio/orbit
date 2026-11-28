@@ -220,32 +220,20 @@ fn archived_sessions_keyboard_reaches_and_restores_the_last_row(cx: &mut gpui::T
         cx.set_global(theme::Theme::for_id(theme::ThemeId::Orbit));
         crate::bind_keys(cx);
     });
-    let cx = cx.add_empty_window();
-    let app = cx.update(|_, cx| {
-        cx.new(|cx| {
-            let mut app = OrbitApp::new(cx);
-            app.setup_open = false;
-            app.settings_open = true;
-            app.settings_section = SettingsSection::ArchivedSessions;
-            app.sessions = sessions.clone();
-            app
-        })
+    // Keyboard dispatch redraws the window root when focus changes.
+    let (app, cx) = cx.add_window_view(|_, cx| {
+        let mut app = OrbitApp::new(cx);
+        app.setup_open = false;
+        app.settings_open = true;
+        app.settings_section = SettingsSection::ArchivedSessions;
+        app.sessions = sessions.clone();
+        app
     });
-    let draw = |cx: &mut gpui::VisualTestContext| {
-        let _ = cx.draw(
-            point(px(0.), px(0.)),
-            gpui::size(px(1200.), px(640.)),
-            |_, _| app.clone(),
-        );
-    };
-    draw(cx);
+    cx.simulate_resize(gpui::size(px(1200.), px(640.)));
     cx.update(|window, cx| app.read(cx).archived_sessions_search.read(cx).focus(window));
-    draw(cx);
     cx.simulate_keystrokes("tab");
-    draw(cx);
     cx.update(|window, cx| assert!(app.read(cx).archived_sessions_focus.is_focused(window)));
     cx.simulate_keystrokes("end");
-    draw(cx);
     cx.update(|_, cx| {
         let app = app.read(cx);
         assert_eq!(app.archived_sessions_cursor, sessions.len() - 1);

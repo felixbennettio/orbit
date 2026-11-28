@@ -4490,7 +4490,19 @@ fn render_subagent_card(
     // GPUI clips to a rectangle, so a fill on the last element would
     // otherwise square off the card's corners.
     let several = children_len > 1;
-    let has_footer = several || run.usage().is_some();
+    let has_footer = several;
+    let usage_label = run.usage().map(|usage| {
+        let mut label = format!(
+            "↑{} ↓{}",
+            crate::context_meter::format_tokens(usage.input),
+            crate::context_meter::format_tokens(usage.output)
+        );
+        if let Some(cost) = usage.cost.filter(|cost| *cost > 0.0) {
+            label.push_str(" · ");
+            label.push_str(&crate::context_meter::format_cost(cost));
+        }
+        SharedString::from(label)
+    });
     let strips = subagent_reason_lines(run);
     let rows_end_card = !open && !has_footer && strips.is_empty();
     for (ix, child) in run.children.iter().enumerate() {
@@ -4625,9 +4637,28 @@ fn render_subagent_card(
             div()
                 .flex_1()
                 .min_w_0()
-                .truncate()
-                .text_color(theme.text_secondary)
-                .child(SharedString::from(middle)),
+                .flex()
+                .items_center()
+                .gap(DynamicSpacing::Base08.px(&theme))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(theme.text_secondary)
+                        .child(SharedString::from(middle)),
+                )
+                .when_some(usage_label.as_ref().filter(|_| !several), |state, usage| {
+                    state.child(
+                        div()
+                            .debug_selector(|| "subagent-row-usage".to_string())
+                            .min_w_0()
+                            .truncate()
+                            .font(crate::ui::style::text::num_font())
+                            .text_size(TextSize::Small.px(&theme))
+                            .text_color(theme.text_muted)
+                            .child(usage.clone()),
+                    )
+                }),
         );
         // The counts are columns, not trailing words: each cell is always
         // drawn at a fixed minimum and right-aligned in tabular figures, so a
@@ -4768,21 +4799,12 @@ fn render_subagent_card(
         ));
     }
     footer = footer.child(div().flex_1());
-    if let Some(usage) = run.usage() {
-        let mut label = format!(
-            "↑{} ↓{}",
-            crate::context_meter::format_tokens(usage.input),
-            crate::context_meter::format_tokens(usage.output)
-        );
-        if let Some(cost) = usage.cost.filter(|cost| *cost > 0.0) {
-            label.push_str(" · ");
-            label.push_str(&crate::context_meter::format_cost(cost));
-        }
+    if let Some(label) = usage_label.filter(|_| several) {
         footer = footer.child(
             div()
                 .flex_none()
                 .font(crate::ui::style::text::num_font())
-                .child(SharedString::from(label)),
+                .child(label),
         );
     }
     if has_footer {
@@ -14694,20 +14716,22 @@ mod tests {
         assert_eq!(format_kib(SUBAGENT_PARENT_REPORT_BYTES + 1), "5 KiB");
     }
 
-    /// One child's row already shows its count and clock: the footer is only
-    /// drawn for what the row cannot say, the cost.
+    /// A single child's usage sits beside its state, so a collapsed card
+    /// never needs a second row just for token counts.
     #[gpui::test]
-    fn a_single_childs_footer_only_carries_the_cost(cx: &mut gpui::TestAppContext) {
+    fn subagent_single_usage_stays_in_the_status_row(cx: &mut gpui::TestAppContext) {
         let child = serde_json::json!({
             "agent": "scout", "status": "done", "tools": 3,
-            "startedAt": 1_000, "endedAt": 9_000
+            "startedAt": 1_000, "endedAt": 9_000,
+            "usage": {"input": 124_200, "output": 3_200, "cost": 0.0123}
         });
-        let [footer] = subagent_paints(
+        let [usage, footer] = subagent_paints(
             cx,
             serde_json::json!({"orbit": "subagent/1", "mode": "single", "children": [child]}),
-            ["subagent-footer"],
+            ["subagent-row-usage", "subagent-footer"],
         );
-        assert!(!footer, "no cost: the row is the whole card");
+        assert!(usage, "usage is visible on the agent row");
+        assert!(!footer, "the agent row is the whole card");
     }
 
     /// A parallel run reads as a table: the clock column lines up even when
