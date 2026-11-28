@@ -538,6 +538,7 @@ fn a_delivered_message_closes_its_editor(cx: &mut gpui::TestAppContext) {
 
             // pi delivered the first follow-up: only the survivor remains.
             app.queue.update(&serde_json::json!({"steering": [], "followUp": ["still queued"]}));
+            app.pump_queue(cx);
 
             assert!(
                 app.queue_edit.is_none(),

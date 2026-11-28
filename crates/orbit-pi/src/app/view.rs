@@ -4602,7 +4602,11 @@ impl OrbitApp {
         if self.focus_traversal_blocked() {
             return;
         }
-        window.focus_prev();
+        if self.approval.is_some() && self.input.read(cx).focus_handle(cx).is_focused(window) {
+            self.approval_focus.focus(window);
+        } else {
+            window.focus_prev();
+        }
         cx.notify();
     }
 

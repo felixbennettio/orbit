@@ -436,8 +436,11 @@ fn parked_session_cancels_custom_ui_with_a_top_level_flag(cx: &mut gpui::TestApp
     let script = format!(
         r#"#!/bin/sh
 printf '%s\n' '{{"type":"extension_ui_request","id":"req-1","method":"custom"}}'
-IFS= read -r line
-printf '%s\n' "$line" > "{out}"
+while IFS= read -r line; do
+    case "$line" in
+        *extension_ui_response*) printf '%s\n' "$line" > "{out}"; break ;;
+    esac
+done
 exec cat >/dev/null
 "#,
         out = out.display()
