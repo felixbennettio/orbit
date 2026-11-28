@@ -234,13 +234,12 @@ fn the_scope_chips_wrap_inside_the_page(cx: &mut gpui::TestAppContext) {
 /// A saved review model remains selected after the picker has been hidden.
 #[gpui::test]
 fn review_model_picker_follows_the_active_access_mode(cx: &mut gpui::TestAppContext) {
-    let cx = cx.add_empty_window();
     let app = open_page(cx);
     let model = crate::auto_review::ReviewModel {
         provider: "example".into(),
         id: "saved-model".into(),
     };
-    cx.update(|_, cx| app.update(cx, |app, _| app.auto_review.model = Some(model.clone())));
+    cx.update(|cx| app.update(cx, |app, _| app.auto_review.model = Some(model.clone())));
     for mode in [
         AccessMode::AutoReview,
         AccessMode::Supervised,
@@ -248,19 +247,23 @@ fn review_model_picker_follows_the_active_access_mode(cx: &mut gpui::TestAppCont
         AccessMode::FullAccess,
         AccessMode::AutoReview,
     ] {
-        cx.update(|_, cx| {
+        // GPUI retains debug selector bounds in its reused frames. Use a
+        // fresh window for each draw, keeping one app to test model retention.
+        let window = cx.add_empty_window();
+        window.update(|_, cx| {
             app.update(cx, |app, cx| {
                 app.access_mode = mode;
                 cx.notify();
             });
         });
         let viewport = gpui::size(px(960.), px(640.));
-        cx.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
+        window.draw(point(px(0.), px(0.)), viewport, |_, _| app.clone());
         assert_eq!(
-            cx.debug_bounds("auto-review-model-select").is_some(),
+            window.debug_bounds("auto-review-model-select").is_some(),
             mode == AccessMode::AutoReview,
+            "review model picker visibility for {mode:?}",
         );
-        cx.update(|_, cx| assert_eq!(app.read(cx).auto_review.model.as_ref(), Some(&model)));
+        window.update(|_, cx| assert_eq!(app.read(cx).auto_review.model.as_ref(), Some(&model)));
     }
 }
 
