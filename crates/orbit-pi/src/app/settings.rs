@@ -8123,7 +8123,7 @@ impl OrbitApp {
                     let chip = match model_provider {
                         None if kind == SettingsSelect::AccessMode => {
                             let access = self.access_mode;
-                            chip.leading(icon_dyn(
+                            chip.leading(icon(
                                 access.icon(),
                                 context_menu::ICON.px(&theme),
                                 access.icon_tint(&theme).unwrap_or(theme.text_muted),
@@ -8327,7 +8327,7 @@ impl OrbitApp {
                                         .then(|| AccessMode::ALL.get(orig_ix).copied())
                                         .flatten(),
                                     |row, access| {
-                                        row.child(icon_dyn(
+                                        row.child(icon(
                                             access.icon(),
                                             context_menu::ICON.px(&theme),
                                             access.icon_tint(&theme).unwrap_or(theme.text_muted),
