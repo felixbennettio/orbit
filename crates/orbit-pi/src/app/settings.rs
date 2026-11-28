@@ -331,6 +331,11 @@ const SETTINGS_SEARCH_INDEX: &[(SettingsSection, &str, &str)] = &[
     ),
     (
         SettingsSection::Runtime,
+        "runtime.network",
+        "pi network provider model transport sse websocket http idle timeout connection",
+    ),
+    (
+        SettingsSection::Runtime,
         "settings.last_error",
         "runtime error stderr last",
     ),
@@ -4971,7 +4976,7 @@ impl OrbitApp {
         &self,
         theme: Theme,
         this: Entity<OrbitApp>,
-        _cx: &Context<Self>,
+        cx: &Context<Self>,
     ) -> Vec<AnyElement> {
         let state = self.runtime_state();
         let (state_label, state_color) = match state {
@@ -5128,7 +5133,10 @@ impl OrbitApp {
             ));
         }
 
-        let mut rows = vec![self.settings_section(theme, &tr!("settings.process"), process)];
+        let mut rows = vec![
+            self.settings_section(theme, &tr!("settings.process"), process),
+            self.pi_network_section(theme, cx),
+        ];
 
         // Background sessions — each owns its own pi process.
         if !self.lives.is_empty() {

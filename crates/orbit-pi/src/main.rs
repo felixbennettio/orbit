@@ -116,6 +116,7 @@ mod rewind_picker;
 mod right_dock;
 mod rpc_patches;
 mod server_clone;
+mod pi_network;
 mod session_defaults;
 mod session_retention;
 mod sessions;

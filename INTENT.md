@@ -592,6 +592,12 @@ legacy app today:
 
 ### Implementation status (living)
 
+Settings → Runtime edits Pi 1.6.1’s user-level `transport`,
+`httpIdleTimeoutMs`, and `websocketConnectTimeoutMs` in the local agent
+directory’s `settings.json`, shared with the CLI. Trusted project values can
+override these defaults. Each process loads the values at startup, and SSH
+sessions manage their settings on the host.
+
 Plan and Ask assess each simple command in a static Bash chain or pipeline.
 They allow `cd` with a literal path and file input redirection, and block
 runtime expansion, output redirection, and unsupported shell syntax.

@@ -7,6 +7,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Pi network defaults.** Settings → Runtime exposes Pi’s model transport preference, HTTP idle timeout, and WebSocket connection timeout. Changes apply to subsequent starts of local Pi processes, including the CLI.
+
 - **Stuck sessions.** The run status distinguishes a responsive stall, confirmed finalization, and an unresponsive Pi. Orbit can recover a missed settle with the Pi 1.6.1 RPC patch. An unanswered Stop reaps the old process off the UI thread and reconnects to the same saved session when available, preserving drafts.
 
 - **Auto Review.** Settings → Permissions offers an opt-in switch and a separate review model for default approval requests in local main sessions. Explicit rules take precedence, and a non-approval or model failure returns to manual confirmation.

@@ -658,6 +658,9 @@ pub struct OrbitApp {
     settings_open: bool,
     /// Active section within the settings surface.
     settings_section: SettingsSection,
+    pi_network_editor: pi_network_ui::EditorState,
+    pi_network_action_focus: FocusHandle,
+    pi_network_cancel_focus: FocusHandle,
     /// Settings → About: the user's star on Orbit's repository, via `gh`.
     repo_star: repo_star::RepoStar,
     repo_star_task: Option<gpui::Task<()>>,
@@ -2610,6 +2613,9 @@ impl OrbitApp {
             session_menu: None,
             settings_open: false,
             settings_section: SettingsSection::General,
+            pi_network_editor: pi_network_ui::EditorState::Closed,
+            pi_network_action_focus: cx.focus_handle().tab_stop(true),
+            pi_network_cancel_focus: cx.focus_handle().tab_stop(true),
             repo_star: repo_star::RepoStar::Unknown,
             repo_star_task: None,
             settings_back_focus: cx.focus_handle().tab_stop(true),
@@ -4805,6 +4811,7 @@ mod server_clone_ui;
 mod ssh_auth_ui;
 use remote_ui::{remote_unavailable, TaskPlace};
 mod retention_ui;
+mod pi_network_ui;
 mod rewind_ui;
 mod queue;
 use queue::{QueueClear, QueueEntry, QueueState};
