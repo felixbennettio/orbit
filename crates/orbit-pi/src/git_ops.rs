@@ -11,7 +11,9 @@
 
 use std::path::{Path, PathBuf};
 
-use crate::git::{command, run_git, RefKind};
+#[cfg(test)]
+use crate::git::command;
+use crate::git::{repository_command, run_git, run_git_at_root, RefKind};
 
 /// A Git operation Git has left half-finished, waiting for the user.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -45,7 +47,7 @@ impl InProgress {
 /// The `.git` directory for `cwd`, resolved through Git so linked worktrees and
 /// submodules land in the right place.
 fn git_dir(cwd: &Path) -> Option<PathBuf> {
-    let raw = run_git(cwd, &["rev-parse", "--git-dir"]).ok()?;
+    let raw = run_git_at_root(cwd, &["rev-parse", "--git-dir"]).ok()?;
     if raw.is_empty() {
         return None;
     }
@@ -84,7 +86,7 @@ pub fn operation_state(cwd: &Path) -> Option<InProgress> {
 /// Files with unresolved conflicts, in Git's own order. Empty when there is no
 /// operation (or nothing is conflicted).
 pub fn conflicted_files(cwd: &Path) -> Vec<String> {
-    run_git(
+    run_git_at_root(
         cwd,
         &[
             "-c",
@@ -110,7 +112,7 @@ const NO_EDITOR: &[(&str, &str)] = &[("GIT_EDITOR", ":"), ("GIT_SEQUENCE_EDITOR"
 /// Run a `git` command in `cwd` with extra environment, returning trimmed
 /// stdout or the trimmed stderr.
 fn run(cwd: &Path, args: &[&str], envs: &[(&str, &str)]) -> Result<String, String> {
-    let mut command = command(cwd);
+    let mut command = repository_command(cwd);
     for (key, value) in envs {
         command.env(key, value);
     }
@@ -304,7 +306,7 @@ pub struct StashEntry {
 
 /// The stash stack, newest first.
 pub fn list_stashes(cwd: &Path) -> Vec<StashEntry> {
-    let out = run_git(cwd, &["stash", "list", "--format=%gd%x1f%gs"]).unwrap_or_default();
+    let out = run_git_at_root(cwd, &["stash", "list", "--format=%gd%x1f%gs"]).unwrap_or_default();
     out.lines()
         .filter_map(|line| {
             let (rev, message) = line.split_once('\u{1f}')?;

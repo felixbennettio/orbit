@@ -582,7 +582,9 @@ impl OrbitApp {
             pane.set_turn_records(records, cx);
             pane.set_turn_running(running, cx);
         });
+        let git_workspace = self.local_git_workspace();
         self.git_panel.update(cx, |panel, cx| {
+            panel.set_workspace(git_workspace, cx);
             panel.set_review_turn_context(session, latest, cx);
         });
     }
@@ -1367,15 +1369,21 @@ impl OrbitApp {
         cx.notify();
     }
 
-    /// Start a GitHub task without sending it or discarding either draft.
+    /// Start a GitHub task in the Git page's repository without sending it
+    /// or discarding either draft.
     pub(super) fn start_github_task(
         &mut self,
-        workspace: PathBuf,
+        root: PathBuf,
         prompt: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if self.rewind_transition_pending(cx) {
+            return;
+        }
+        if self.account_switching {
+            self.toast_warning(tr!("accounts.switch_in_progress"));
+            cx.notify();
             return;
         }
         let stored_draft = self
@@ -1404,12 +1412,12 @@ impl OrbitApp {
             return;
         }
         if self.guard_subagent_navigation(
-            subagents_ui::SubagentAction::NewGithubTask(workspace.clone(), prompt.clone()),
+            subagents_ui::SubagentAction::NewGithubTask(root.clone(), prompt.clone()),
             cx,
         ) {
             return;
         }
-        self.on_new_session_in_workspace(workspace, window, cx);
+        self.on_new_session_in_workspace(root, window, cx);
         self.input
             .update(cx, |input, cx| input.set_text(prompt, cx));
         cx.notify();
@@ -1525,14 +1533,14 @@ impl OrbitApp {
         self.reset_session_access();
         self.workflow_pending = None;
         self.workflow_mode = WorkflowMode::default();
+        // A new task from ⌘N is local: remote tasks start from a host row in
+        // the folder picker. Set this before publishing the new workspace.
+        self.remote = None;
         self.add_workspace(cwd.clone(), cx);
         self.set_current_workspace(cwd.clone(), cx);
         // The New Task page has no file — its draft lives in its own slot.
         self.restore_composer_draft(None, cx);
 
-        // A new task from ⌘N is local: remote tasks start from a host row in
-        // the folder picker.
-        self.remote = None;
         let spawned = self.spawn_pi(&cwd, true);
         match spawned {
             Ok(client) => {
@@ -2150,7 +2158,16 @@ impl OrbitApp {
         // page; opening Git replaces it. Opening Review closes Git in turn
         // (see `close_git_for_review`).
         self.sidepane.update(cx, |pane, cx| pane.close(cx));
-        self.git_panel.update(cx, |panel, cx| panel.show(cx));
+        let workspace = self.local_git_workspace();
+        self.git_panel.update(cx, |panel, cx| {
+            if workspace.is_none() {
+                panel.hide(cx);
+            }
+            panel.set_workspace(workspace.clone(), cx);
+            if workspace.is_some() {
+                panel.show(cx);
+            }
+        });
         if self.remote.is_some() {
             self.refresh_remote_git(cx);
         }
@@ -2158,8 +2175,7 @@ impl OrbitApp {
         cx.notify();
     }
 
-    /// Open the Git page on its **Changes** tab. The dirty-tree counts chip
-    /// calls this so the files behind the `+N −N` are the first thing shown.
+    /// Open the Git page on its **Changes** tab from the toolbar counts.
     pub(super) fn open_git_changes(&mut self, cx: &mut Context<Self>) {
         self.open_git(cx);
         self.git_panel.update(cx, |panel, cx| panel.set_tab(0, cx));

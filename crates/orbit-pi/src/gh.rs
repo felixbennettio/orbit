@@ -120,7 +120,20 @@ pub(crate) fn command(cwd: &Path) -> Command {
 
 /// Run `gh` with `args`, returning trimmed stdout or the trimmed stderr.
 fn run(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let output = command(cwd)
+    run_command(command(cwd), args)
+}
+
+fn run_in_repository(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    // gh invokes Git to resolve implicit remotes and to check out or delete
+    // branches. Bind those subprocesses to the dashboard's working tree.
+    let mut command = command(cwd);
+    command.env("GIT_DIR", cwd.join(".git"));
+    command.env("GIT_WORK_TREE", cwd);
+    run_command(command, args)
+}
+
+fn run_command(mut command: Command, args: &[&str]) -> Result<String, String> {
+    let output = command
         .args(args)
         .output()
         .map_err(|err| tr!("git_panel.gh_not_available", error = err))?;
@@ -337,7 +350,7 @@ pub fn list_issues(cwd: &Path, filter: &IssueFilter) -> Result<Vec<GhIssue>, Str
             args.push(value);
         }
     }
-    parse_json(&run(cwd, &args)?)
+    parse_json(&run_in_repository(cwd, &args)?)
 }
 
 /// The repository's `owner/name`, as `gh` resolves it for `cwd`. The Git
@@ -392,7 +405,7 @@ pub fn open_stamps(
 /// One issue with its comments.
 pub fn view_issue(cwd: &Path, number: u64) -> Result<GhIssue, String> {
     let number = number.to_string();
-    let mut issue: GhIssue = parse_json(&run(
+    let mut issue: GhIssue = parse_json(&run_in_repository(
         cwd,
         &["issue", "view", &number, "--json", ISSUE_VIEW_FIELDS],
     )?)?;
@@ -415,7 +428,8 @@ pub fn create_issue(
     attachments: &[PathBuf],
 ) -> Result<String, String> {
     let mut args: Vec<String> = vec!["issue".into(), "create".into()];
-    if let Some(repo) = repo.map(str::trim).filter(|repo| !repo.is_empty()) {
+    let repo = repo.map(str::trim).filter(|repo| !repo.is_empty());
+    if let Some(repo) = repo {
         args.push("--repo".into());
         args.push(repo.to_string());
     }
@@ -436,13 +450,17 @@ pub fn create_issue(
         args.push(assignee.clone());
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run(cwd, &refs)
+    if repo.is_some() {
+        run(cwd, &refs)
+    } else {
+        run_in_repository(cwd, &refs)
+    }
 }
 
 /// Add a comment to an issue.
 pub fn comment_issue(cwd: &Path, number: u64, body: &str) -> Result<String, String> {
     let number = number.to_string();
-    run(cwd, &["issue", "comment", &number, "--body", body])?;
+    run_in_repository(cwd, &["issue", "comment", &number, "--body", body])?;
     Ok(tr!("git_panel.gh_comment_added"))
 }
 
@@ -464,7 +482,7 @@ pub fn edit_issue_labels(
         args.push(label.clone());
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run(cwd, &refs)?;
+    run_in_repository(cwd, &refs)?;
     Ok(tr!("git_panel.gh_labels_updated"))
 }
 
@@ -476,20 +494,20 @@ pub fn close_issue(cwd: &Path, number: u64, reason: Option<&str>) -> Result<Stri
         args.push("--reason");
         args.push(reason);
     }
-    run(cwd, &args)?;
+    run_in_repository(cwd, &args)?;
     Ok(tr!("git_panel.gh_issue_closed"))
 }
 
 /// Reopen a closed issue.
 pub fn reopen_issue(cwd: &Path, number: u64) -> Result<String, String> {
     let number = number.to_string();
-    run(cwd, &["issue", "reopen", &number])?;
+    run_in_repository(cwd, &["issue", "reopen", &number])?;
     Ok(tr!("git_panel.gh_issue_reopened"))
 }
 
 /// Every label in the repository, for the label picker.
 pub fn list_labels(cwd: &Path) -> Result<Vec<GhLabel>, String> {
-    parse_json(&run(
+    parse_json(&run_in_repository(
         cwd,
         &[
             "label",
@@ -1196,7 +1214,7 @@ pub fn list_pulls(cwd: &Path, filter: &PrFilter) -> Result<Vec<GhPull>, String> 
             args.push(value);
         }
     }
-    parse_json(&run(cwd, &args)?)
+    parse_json(&run_in_repository(cwd, &args)?)
 }
 
 /// GitHub serializes an absent rollup as either an empty list or `null`.
@@ -1212,7 +1230,7 @@ where
 /// One pull request with its description, comments, reviews, commits, and files.
 pub fn view_pull(cwd: &Path, number: u64) -> Result<GhPull, String> {
     let number = number.to_string();
-    let mut pull: GhPull = parse_json(&run(
+    let mut pull: GhPull = parse_json(&run_in_repository(
         cwd,
         &["pr", "view", &number, "--json", PR_VIEW_FIELDS],
     )?)?;
@@ -1249,13 +1267,13 @@ pub fn create_pull(
         args.push(label.clone());
     }
     let refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    run(cwd, &refs)
+    run_in_repository(cwd, &refs)
 }
 
 /// Add a comment to a pull request.
 pub fn comment_pull(cwd: &Path, number: u64, body: &str) -> Result<String, String> {
     let number = number.to_string();
-    run(cwd, &["pr", "comment", &number, "--body", body])?;
+    run_in_repository(cwd, &["pr", "comment", &number, "--body", body])?;
     Ok(tr!("git_panel.gh_comment_added"))
 }
 
@@ -1272,7 +1290,7 @@ pub fn review_pull(
         args.push("--body");
         args.push(body);
     }
-    run(cwd, &args)?;
+    run_in_repository(cwd, &args)?;
     Ok(tr!("git_panel.gh_review_submitted"))
 }
 
@@ -1288,21 +1306,21 @@ pub fn merge_pull(
     if delete_branch {
         args.push("--delete-branch");
     }
-    run(cwd, &args)?;
+    run_in_repository(cwd, &args)?;
     Ok(tr!("git_panel.gh_pr_merged"))
 }
 
 /// Close a pull request without merging.
 pub fn close_pull(cwd: &Path, number: u64) -> Result<String, String> {
     let number = number.to_string();
-    run(cwd, &["pr", "close", &number])?;
+    run_in_repository(cwd, &["pr", "close", &number])?;
     Ok(tr!("git_panel.gh_pr_closed"))
 }
 
 /// Reopen a closed pull request.
 pub fn reopen_pull(cwd: &Path, number: u64) -> Result<String, String> {
     let number = number.to_string();
-    run(cwd, &["pr", "reopen", &number])?;
+    run_in_repository(cwd, &["pr", "reopen", &number])?;
     Ok(tr!("git_panel.gh_pr_reopened"))
 }
 
@@ -1310,7 +1328,7 @@ pub fn reopen_pull(cwd: &Path, number: u64) -> Result<String, String> {
 /// the worktree is dirty or mid-operation.
 pub fn checkout_pull(cwd: &Path, number: u64) -> Result<String, String> {
     let number = number.to_string();
-    run(cwd, &["pr", "checkout", &number])?;
+    run_in_repository(cwd, &["pr", "checkout", &number])?;
     Ok(tr!("git_panel.gh_pr_checked_out"))
 }
 

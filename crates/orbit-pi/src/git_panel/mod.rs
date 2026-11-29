@@ -65,6 +65,7 @@ use crate::ui::prelude::TipExt;
 use crate::ui::tooltip::Tooltip;
 
 mod failure;
+mod repository;
 pub(crate) mod widgets;
 
 use failure::{ActionError, RecoveryAction};
@@ -214,7 +215,19 @@ enum PendingAfterStage {
 pub struct GitPanel {
     open: bool,
     tab: GitTab,
+    // The session folder owns the preference. Only Git uses the resolved root.
     workspace: Option<PathBuf>,
+    repository: Option<PathBuf>,
+    repository_choices: repository::RepositoryChoices,
+    repo_generation: u64,
+    repo_loading: bool,
+    repo_picker_open: bool,
+    repo_choose_focus: FocusHandle,
+    repo_reset_focus: FocusHandle,
+    repo_init_focus: FocusHandle,
+    repo_saving: bool,
+    repo_choice_error: Option<String>,
+    repo_watcher: Option<crate::watch::WorkspaceWatcher>,
     /// Provider/model used for one-shot commit-message generation.
     provider: String,
     model: String,
@@ -605,6 +618,17 @@ impl GitPanel {
             open: false,
             tab: GitTab::Changes,
             workspace: None,
+            repository: None,
+            repository_choices: repository::RepositoryChoices::load(),
+            repo_generation: 0,
+            repo_loading: false,
+            repo_picker_open: false,
+            repo_choose_focus: cx.focus_handle().tab_stop(true),
+            repo_reset_focus: cx.focus_handle().tab_stop(true),
+            repo_init_focus: cx.focus_handle().tab_stop(true),
+            repo_saving: false,
+            repo_choice_error: None,
+            repo_watcher: None,
             provider: String::new(),
             model: String::new(),
             context_window: None,
@@ -748,14 +772,13 @@ impl GitPanel {
 
     pub fn show(&mut self, cx: &mut Context<Self>) {
         self.open = true;
-        // Wake the embedded review browser; it loads the diff on demand.
-        self.review.update(cx, |pane, cx| pane.show_review(cx));
-        self.refresh_all(cx);
+        self.load_repository(cx);
         cx.notify();
     }
 
     pub fn hide(&mut self, cx: &mut Context<Self>) {
         self.open = false;
+        self.repo_watcher = None;
         // Park the embedded review browser so it stops reloading while the
         // Git page is off screen.
         self.review.update(cx, |pane, cx| pane.close(cx));
@@ -843,8 +866,12 @@ impl GitPanel {
     /// open, on their own actions, and via the panel's refresh button.
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.open {
-            self.refresh_status(cx);
-            self.refresh_branch(cx);
+            if self.repository.is_some() {
+                self.refresh_status(cx);
+                self.refresh_branch(cx);
+            } else {
+                self.load_repository(cx);
+            }
             cx.notify();
         }
     }
@@ -859,67 +886,132 @@ impl GitPanel {
         models: Vec<ModelEntry>,
         cx: &mut Context<Self>,
     ) {
-        if workspace != self.workspace {
-            self.workspace = workspace;
-            self.not_a_repo = false;
-            self.init_busy = false;
-            self.commit_model_menu_open = false;
-            // The embedded review browser follows the workspace too, so its
-            // diff reloads for the new repository.
-            let review_workspace = self.workspace.clone();
-            self.review
-                .update(cx, |pane, cx| pane.set_workspace(review_workspace, cx));
-            self.staged.clear();
-            self.unstaged.clear();
-            // The old tree's per-section actions must not linger on the new
-            // one.
-            self.review
-                .update(cx, |pane, cx| pane.set_section_actions(None, cx));
-            self.history.clear();
-            self.graph.clear();
-            self.remote_web = None;
-            self.status = None;
-            self.selected_commit = None;
-            self.commit_detail = None;
-            self.commit_github.clear();
-            self.history_filter = git::HistoryFilter::default();
-            self.file_menu = None;
-            self.issues.clear();
-            self.selected_issue = None;
-            self.issue_detail = None;
-            self.issue_detail_loading = false;
-            self.issue_comment_owner = None;
-            self.issue_comment_drafts.clear();
-            self.issue_comment.update(cx, |input, cx| input.clear(cx));
-            self.label_menu = None;
-            self.issue_new_open = false;
-            self.issue_generating = false;
-            self.issue_filter = gh::IssueFilter::default();
-            self.pulls.clear();
-            self.selected_pr = None;
-            self.pr_detail = None;
-            self.pr_detail_loading = false;
-            self.pr_detail_error = None;
-            self.pr_comment_owner = None;
-            self.pr_comment_drafts.clear();
-            self.pr_comment.update(cx, |input, cx| input.clear(cx));
-            self.pr_new_open = false;
-            self.pr_generating = false;
-            self.pr_filter = gh::PrFilter::default();
-            self.issue_templates.clear();
-            self.pr_templates.clear();
-            self.issue_template = None;
-            self.pr_template = None;
-            self.template_menu = None;
-            self.gh_probed = false;
-            if self.open {
-                self.refresh_all(cx);
-            }
-        }
+        self.set_workspace(workspace, cx);
         self.provider = provider;
         self.model = model;
         self.context_window = context_window;
         self.models = models;
+    }
+
+    pub(crate) fn set_workspace(&mut self, workspace: Option<PathBuf>, cx: &mut Context<Self>) {
+        if workspace != self.workspace {
+            self.workspace = workspace;
+            self.clear_repository(cx);
+            if self.open {
+                self.load_repository(cx);
+            }
+        }
+    }
+
+    /// Invalidate reads and follow-up actions from the old repository, even
+    /// when switching away and back to the same path.
+    fn clear_repository(&mut self, cx: &mut Context<Self>) {
+        self.repo_generation = self.repo_generation.wrapping_add(1);
+        self.repository = None;
+        self.repo_loading = false;
+        self.repo_picker_open = false;
+        self.repo_choice_error = None;
+        self.repo_watcher = None;
+        self.not_a_repo = false;
+        self.init_busy = false;
+        self.pending = None;
+        self.generating = false;
+        self.stage_prompt = None;
+        self.pending_confirm = None;
+        self.last_action = None;
+        self.operation_busy = false;
+        self.changes_loading = false;
+        self.changes_error = None;
+        self.failure = None;
+        self.pending_discard = None;
+        self.git_operation = None;
+        self.conflicts.clear();
+        self.history_loading = false;
+        self.history_error = None;
+        self.commit_detail_loading = false;
+        self.graph_loading = false;
+        self.graph_error = None;
+        self.refs.clear();
+        self.ref_menu = None;
+        self.branch_prompt = None;
+        self.stashes.clear();
+        self.sync_menu_open = false;
+        self.issues_loading = false;
+        self.issues_error = None;
+        self.issue_busy = false;
+        self.issue_labels.clear();
+        self.pulls_loading = false;
+        self.pulls_error = None;
+        self.pr_busy = false;
+        self.branch = None;
+        self.ahead_behind = None;
+        self.has_commits = false;
+        self.branches.clear();
+        self.recent_branches.clear();
+        self.branch_menu_open = false;
+        self.branch_more_open = false;
+        self.branch_operation = false;
+        self.list_cursor = None;
+        self.generate_attempt = 0;
+        self.last_generated = None;
+        self.commit_model_menu_open = false;
+        self.review.update(cx, |pane, cx| {
+            pane.close(cx);
+            pane.set_workspace(None, cx);
+            pane.set_file_actions(std::rc::Rc::new(|_, _| None), cx);
+            pane.set_section_actions(None, cx);
+        });
+        self.staged.clear();
+        self.unstaged.clear();
+        self.history.clear();
+        self.graph.clear();
+        self.remote_web = None;
+        self.status = None;
+        self.selected_commit = None;
+        self.commit_detail = None;
+        self.commit_github.clear();
+        self.history_filter = git::HistoryFilter::default();
+        self.file_menu = None;
+        self.issues.clear();
+        self.selected_issue = None;
+        self.issue_detail = None;
+        self.issue_detail_loading = false;
+        self.issue_comment_owner = None;
+        self.issue_comment_drafts.clear();
+        self.label_menu = None;
+        self.issue_new_open = false;
+        self.issue_generating = false;
+        self.issue_filter = gh::IssueFilter::default();
+        self.pulls.clear();
+        self.selected_pr = None;
+        self.pr_detail = None;
+        self.pr_detail_loading = false;
+        self.pr_detail_error = None;
+        self.pr_comment_owner = None;
+        self.pr_comment_drafts.clear();
+        self.pr_new_open = false;
+        self.pr_generating = false;
+        self.pr_new_base = None;
+        self.pr_filter = gh::PrFilter::default();
+        self.issue_templates.clear();
+        self.pr_templates.clear();
+        self.issue_template = None;
+        self.pr_template = None;
+        self.template_menu = None;
+        self.gh_probed = false;
+        for input in [
+            &self.message,
+            &self.issue_comment,
+            &self.issue_new_title,
+            &self.issue_new_body,
+            &self.issue_new_hint,
+            &self.pr_comment,
+            &self.pr_new_title,
+            &self.pr_new_body,
+            &self.pr_new_hint,
+        ] {
+            input.update(cx, |input, cx| input.clear(cx));
+        }
     }
 
     /// Install the callback that opens a changed file's diff in Review.
@@ -949,7 +1041,7 @@ impl GitPanel {
         let Some(start) = self.on_start_github_task.clone() else {
             return;
         };
-        let Some(workspace) = self.workspace.clone() else {
+        let Some(root) = self.cwd() else {
             self.set_status(tr!("git_panel.status_no_workspace"));
             cx.notify();
             return;
@@ -965,7 +1057,7 @@ impl GitPanel {
         } else {
             format!("Fix this issue: {url}")
         };
-        window.defer(cx, move |window, cx| start(workspace, prompt, window, cx));
+        window.defer(cx, move |window, cx| start(root, prompt, window, cx));
     }
 
     /// Keep the embedded review browser's session id and turn number current.
@@ -1178,9 +1270,7 @@ impl GitPanel {
     }
 
     fn cwd(&self) -> Option<PathBuf> {
-        self.workspace
-            .clone()
-            .or_else(|| std::env::current_dir().ok())
+        self.repository.clone()
     }
 
     // ── data loading ───────────────────────────────────────────────────
@@ -1205,7 +1295,7 @@ impl GitPanel {
     fn refresh_from_button(&mut self, cx: &mut Context<Self>) {
         // The manual refresh re-probes `gh` (auth may have changed since).
         self.gh_probed = false;
-        self.refresh_all(cx);
+        self.load_repository(cx);
         self.refresh_spin_until = Some(Instant::now() + REFRESH_FEEDBACK);
         cx.spawn(async move |this, cx| {
             cx.background_executor().timer(REFRESH_FEEDBACK).await;
@@ -1252,7 +1342,7 @@ impl GitPanel {
         self.spawn_data(
             cx,
             move || {
-                if !git::is_repo(&cwd) {
+                if git::working_tree_root(&cwd).as_ref().ok() != Some(&cwd) {
                     return Ok(None);
                 }
                 let rows = git::status_rows(&cwd)?;
@@ -1265,13 +1355,10 @@ impl GitPanel {
             },
             |panel, result, cx| {
                 panel.changes_loading = false;
-                panel.not_a_repo = matches!(result, Ok(None));
                 match result {
                     Ok(None) => {
-                        panel.staged.clear();
-                        panel.unstaged.clear();
-                        panel.git_operation = None;
-                        panel.conflicts.clear();
+                        panel.clear_repository(cx);
+                        panel.load_repository(cx);
                     }
                     Ok(Some((rows, operation, conflicts))) => {
                         let staged: Vec<StatusRow> =
@@ -2120,6 +2207,7 @@ impl GitPanel {
         self.issue_generating = true;
         self.set_status(tr!("git_panel.generating_draft"));
         cx.notify();
+        let generation = self.repo_generation;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -2147,6 +2235,9 @@ impl GitPanel {
                 })
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                if panel.repo_generation != generation {
+                    return;
+                }
                 panel.issue_generating = false;
                 set_composer_text(
                     &panel.issue_new_title,
@@ -2436,6 +2527,7 @@ impl GitPanel {
         self.pr_generating = true;
         self.set_status(tr!("git_panel.generating_draft"));
         cx.notify();
+        let generation = self.repo_generation;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -2463,6 +2555,9 @@ impl GitPanel {
                 })
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                if panel.repo_generation != generation {
+                    return;
+                }
                 panel.pr_generating = false;
                 set_composer_text(
                     &panel.pr_new_title,
@@ -2780,11 +2875,7 @@ impl GitPanel {
 
     /// Reveal a workspace-relative path in the OS file manager.
     fn reveal_path(&self, path: &str) {
-        let Some(base) = self
-            .workspace
-            .clone()
-            .or_else(|| std::env::current_dir().ok())
-        else {
+        let Some(base) = self.cwd() else {
             return;
         };
         crate::platform::reveal_in_file_manager(&base.join(path));
@@ -2835,9 +2926,14 @@ impl GitPanel {
         work: impl FnOnce() -> Result<T, String> + Send + 'static,
         apply: impl FnOnce(&mut Self, Result<T, String>, &mut Context<Self>) + Send + 'static,
     ) {
+        let generation = self.repo_generation;
         cx.spawn(async move |this, cx| {
             let result = cx.background_executor().spawn(async move { work() }).await;
-            let _ = this.update(cx, |panel, cx| apply(panel, result, cx));
+            let _ = this.update(cx, |panel, cx| {
+                if panel.repo_generation == generation {
+                    apply(panel, result, cx);
+                }
+            });
         })
         .detach();
     }
@@ -2906,53 +3002,89 @@ impl GitPanel {
 
     /// Initialize Git in the workspace, then load the page as a repository.
     fn init_repository(&mut self, cx: &mut Context<Self>) {
-        let Some(cwd) = self.cwd() else { return };
-        if self.init_busy {
+        let Some(cwd) = self.workspace.clone() else { return };
+        if !self.not_a_repo
+            || self.init_busy
+            || self.chosen_repository().is_some()
+            || self.repo_picker_open
+            || self.repo_saving
+            || self.repo_loading
+        {
             return;
         }
         self.init_busy = true;
         cx.notify();
         self.spawn_data(
             cx,
-            move || git::init_repository(&cwd),
+            move || {
+                // Recheck in case another tool created a repository after the empty state painted.
+                if git::working_tree_root(&cwd).is_ok() {
+                    return Ok(false);
+                }
+                // A bare repository or the inside of a Git metadata directory
+                // is not a working tree, but it is also not safe to initialize here.
+                if git::run_git(&cwd, &["rev-parse", "--absolute-git-dir"]).is_ok() {
+                    return Err(tr!("git_panel.repo_choice_invalid"));
+                }
+                git::init_repository(&cwd).map(|()| true)
+            },
             |panel, result, cx| {
                 panel.init_busy = false;
-                if result.is_ok() {
-                    panel.not_a_repo = false;
+                match result {
+                    Ok(initialized) => {
+                        panel.clear_failure();
+                        if initialized {
+                            panel.set_status(tr!("git_panel.repo_initialized"));
+                        }
+                        panel.load_repository(cx);
+                    }
+                    Err(err) => panel.set_failure(err),
                 }
-                panel.after_git(result, &tr!("git_panel.repo_initialized"), cx);
+                cx.notify();
             },
         );
     }
 
-    /// The page body outside a repository: what is wrong and the one action
-    /// that fixes it.
+    /// The page body outside a repository offers only explicit actions.
     fn not_a_repo_state(&self, theme: Theme, cx: &mut Context<Self>) -> AnyElement {
-        let folder = self
-            .cwd()
-            .map(|cwd| cwd.display().to_string())
+        let chosen = self.chosen_repository();
+        let folder = chosen
+            .or(self.workspace.as_deref())
+            .map(|path| path.display().to_string())
             .unwrap_or_default();
-        let detail = tr!("git_panel.not_a_repo_detail", folder = folder);
-        let init = Button::new("git-init-repository", ButtonVariant::Primary)
-            .label(if self.init_busy {
-                tr!("git_panel.initializing")
-            } else {
-                tr!("git_panel.init_repo")
-            })
-            .icon("icons/git-commit.svg")
-            .disabled(self.init_busy)
-            .on_click(
-                &theme,
-                cx.listener(|this, _: &ClickEvent, _, cx| this.init_repository(cx)),
-            )
-            .into_any_element();
+        let detail = if chosen.is_some() {
+            tr!("git_panel.repo_choice_unavailable", folder = folder)
+        } else {
+            tr!("git_panel.not_a_repo_detail", folder = folder)
+        };
+        let actions = (self.workspace.is_some() && chosen.is_none()).then(|| {
+            div()
+                .flex()
+                .flex_wrap()
+                .justify_center()
+                .gap(DynamicSpacing::Base08.px(&theme))
+                .child(
+                    Button::new("git-init-repository", ButtonVariant::Primary)
+                        .label(tr!("git_panel.init_repo"))
+                        .focus(&self.repo_init_focus)
+                        .icon("icons/git-commit.svg")
+                        .loading(self.init_busy)
+                        .disabled(self.repo_picker_open || self.repo_saving || self.repo_loading)
+                        .on_click(
+                            &theme,
+                            cx.listener(|this, _: &ClickEvent, _, cx| this.init_repository(cx)),
+                        ),
+                )
+                .child(self.choose_button(theme, cx))
+                .into_any_element()
+        });
         empty_state_with_action(
             theme,
             "icons/sidebar-git.svg",
             &tr!("git_panel.fail_not_a_repo"),
             Some(&detail),
             EmptyFill::Grow,
-            Some(init),
+            actions,
         )
     }
 
@@ -3044,25 +3176,18 @@ impl GitPanel {
             return;
         };
         let Some(cwd) = self.cwd() else { return };
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { git::stage_all(&cwd) })
-                .await;
-            let _ = this.update(cx, |panel, cx| {
-                match result {
-                    Ok(()) => {
-                        panel.clear_failure();
-                        panel.set_status(tr!("git_panel.staged_all_changes"));
-                        panel.refresh_status(cx);
-                        panel.perform_pending(pending, cx);
-                    }
-                    Err(err) => panel.set_failure(err),
+        self.spawn_data(cx, move || git::stage_all(&cwd), move |panel, result, cx| {
+            match result {
+                Ok(()) => {
+                    panel.clear_failure();
+                    panel.set_status(tr!("git_panel.staged_all_changes"));
+                    panel.refresh_status(cx);
+                    panel.perform_pending(pending, cx);
                 }
-                cx.notify();
-            });
-        })
-        .detach();
+                Err(err) => panel.set_failure(err),
+            }
+            cx.notify();
+        });
     }
 
     /// Prompt choice: generate from whatever is already staged.
@@ -3153,6 +3278,7 @@ impl GitPanel {
         let include_unstaged = self.include_unstaged;
         let attempt = self.generate_attempt;
         let previous = self.last_generated.clone();
+        let generation = self.repo_generation;
         cx.spawn(async move |this, cx| {
             let result: Result<(String, Option<String>), String> = cx
                 .background_executor()
@@ -3192,6 +3318,9 @@ impl GitPanel {
                 })
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                if panel.repo_generation != generation {
+                    return;
+                }
                 panel.generating = false;
                 match result {
                     Ok((message, warning)) => {
@@ -3542,6 +3671,7 @@ impl GitPanel {
         self.last_action = Some((action, message.clone()));
         cx.notify();
         let include_unstaged = self.include_unstaged;
+        let generation = self.repo_generation;
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
@@ -3561,6 +3691,9 @@ impl GitPanel {
                 })
                 .await;
             let _ = this.update(cx, |panel, cx| {
+                if panel.repo_generation != generation {
+                    return;
+                }
                 panel.pending = None;
                 match result {
                     Ok(note) => {
@@ -3641,8 +3774,8 @@ impl GitPanel {
         }
     }
 
-    /// Open the first conflicted file in the Files editor. Conflicts are
-    /// resolved there; the operation bar then continues the merge/rebase.
+    /// Open the first conflicted file for editing, then let the user return to
+    /// the operation bar to continue the merge or rebase.
     fn open_conflicts(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(path) = self.conflicts.first().cloned() else {
             self.set_status(tr!("git_panel.no_conflicts"));
@@ -3652,20 +3785,31 @@ impl GitPanel {
         self.open_path(path, window, cx);
     }
 
-    /// Open a workspace-relative path in the Files editor (installed by the
-    /// app). No-op when the callback is missing.
+    /// Open the file's working-tree diff without sending an alternate
+    /// repository's paths into the conversation Review pane.
+    fn open_file_diff(&mut self, path: String, window: &mut Window, cx: &mut Context<Self>) {
+        if self.repository == self.workspace {
+            if let Some(on_open) = &self.on_open_file {
+                on_open(path, window, cx);
+            }
+        } else if self.repository.is_some() {
+            self.set_tab(0, cx);
+            self.review.update(cx, |pane, cx| pane.show_file(path, cx));
+        }
+    }
+
+    /// The Files editor is watched from the session workspace. Use the
+    /// system open action for another repository so Orbit never autosaves it.
     fn open_path(&self, relative: String, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(on_open) = self.on_open_path.clone() else {
+        let Some(base) = self.cwd() else {
             return;
         };
-        let Some(base) = self
-            .workspace
-            .clone()
-            .or_else(|| std::env::current_dir().ok())
-        else {
-            return;
-        };
-        on_open(base.join(&relative), relative, window, cx);
+        let path = base.join(&relative);
+        if self.workspace.as_ref() != Some(&base) {
+            crate::platform::open_path_default(&path);
+        } else if let Some(on_open) = &self.on_open_path {
+            on_open(path, relative, window, cx);
+        }
     }
 
     fn continue_operation(&mut self, cx: &mut Context<Self>) {
@@ -3804,7 +3948,7 @@ impl GitPanel {
         match prompt {
             BranchPrompt::New => self.run_operation(
                 move |cwd| {
-                    git::create_and_checkout_branch(cwd, &name)?;
+                    git::create_and_checkout_branch_at_root(cwd, &name)?;
                     Ok(tr!("git_panel.branch_created", name = name))
                 },
                 cx,
@@ -3929,7 +4073,7 @@ impl GitPanel {
                 if remote {
                     git::checkout_remote_branch(&cwd, &branch)
                 } else {
-                    git::checkout_branch(&cwd, &branch)
+                    git::checkout_branch_at_root(&cwd, &branch)
                 }
             },
             |panel, result, cx| {
@@ -5716,9 +5860,7 @@ impl GitPanel {
                     let path = path.clone();
                     move |this, _: &ClickEvent, window, cx| {
                         this.close_file_menu(cx);
-                        if let Some(on_open) = this.on_open_file.clone() {
-                            on_open(path.clone(), window, cx);
-                        }
+                        this.open_file_diff(path.clone(), window, cx);
                     }
                 }),
             ))
@@ -7315,9 +7457,7 @@ impl GitPanel {
                             cx.listener({
                                 let path = path.clone();
                                 move |this, _: &ClickEvent, window, cx| {
-                                    if let Some(on_open) = this.on_open_file.clone() {
-                                        on_open(path.clone(), window, cx);
-                                    }
+                                    this.open_file_diff(path.clone(), window, cx);
                                 }
                             }),
                         ))),
@@ -8416,7 +8556,7 @@ impl Render for GitPanel {
         }
         let theme = *theme::get(cx);
         self.list_focused = self.list_focus.is_focused(window);
-        if self.not_a_repo {
+        if self.not_a_repo || (self.repo_loading && self.repository.is_none()) {
             return div()
                 .id("git-page")
                 .flex_1()
@@ -8427,8 +8567,13 @@ impl Render for GitPanel {
                 .font_family(theme::ui_font_family())
                 .flex()
                 .flex_col()
+                .child(self.repository_bar(theme, cx))
                 .children(self.failure_banner(theme, cx))
-                .child(self.not_a_repo_state(theme, cx))
+                .child(if self.not_a_repo {
+                    self.not_a_repo_state(theme, cx)
+                } else {
+                    empty_note(theme, "icons/sidebar-git.svg", &tr!("git_panel.loading"), None)
+                })
                 .into_any_element();
         }
         let content = match self.tab {
@@ -8451,6 +8596,7 @@ impl Render for GitPanel {
             .flex()
             .flex_col()
             .child(self.tab_bar(theme, cx))
+            .child(self.repository_bar(theme, cx))
             // The branch / sync row sits under the tabs: the reference keeps
             // the branch context off the tab row so neither crowds the other.
             .child(self.branch_bar(theme, cx))
@@ -10948,6 +11094,30 @@ mod tests {
             panel.read_with(cx, |panel, _| (panel.not_a_repo, panel.init_busy));
         assert!(!not_a_repo && !busy, "the page loads as a repository");
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[gpui::test]
+    fn returning_to_a_repository_drops_results_from_its_previous_visit(cx: &mut gpui::TestAppContext) {
+        let panel = cx.update(|cx| cx.new(GitPanel::new));
+        let repo = std::env::temp_dir().join("orbit-test-repository");
+        cx.update(|cx| {
+            panel.update(cx, |panel, cx| {
+                panel.set_workspace(Some(repo.clone()), cx);
+                panel.spawn_data(cx, || Ok("old branch".to_owned()), |panel, result, _| {
+                    panel.branch = result.ok();
+                });
+                // Simulate leaving for a remote session and returning to the
+                // original local folder before the old callback is polled.
+                panel.set_workspace(None, cx);
+                panel.set_workspace(Some(repo), cx);
+                panel.branch = Some("current branch".to_owned());
+            });
+        });
+        cx.run_until_parked();
+        assert_eq!(
+            panel.read_with(cx, |panel, _| panel.branch.clone()).as_deref(),
+            Some("current branch"),
+        );
     }
 
     /// The History list's keyboard cursor: arrows and `j`/`k` step it without

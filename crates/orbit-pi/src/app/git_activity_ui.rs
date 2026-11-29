@@ -17,12 +17,19 @@ impl OrbitApp {
     /// start a check when one is due — every [`git_activity::POLL_INTERVAL`],
     /// and at once for a workspace not checked yet.
     pub(super) fn tick_git_activity(&mut self, cx: &mut Context<Self>) {
-        self.mark_open_github_tab_seen(cx);
-        let moved = self.github_checked_for != self.current_workspace;
-        if moved && (self.git_activity.new_issues > 0 || self.git_activity.new_pulls > 0) {
-            // The counts belong to the repository just left.
-            self.set_github_new(0, 0, cx);
+        let target = self.github_git_target(cx).map(|(cwd, _)| cwd);
+        let moved = self.github_checked_for != target;
+        if moved {
+            self.git_host_tab = None;
+            if self.git_activity.new_issues > 0 || self.git_activity.new_pulls > 0 {
+                self.set_github_new(0, 0, cx);
+            }
+            if target.is_none() {
+                self.github_checked_for = None;
+                self.github_checked_at = None;
+            }
         }
+        self.mark_open_github_tab_seen(cx);
         let due = moved
             || self
                 .github_checked_at
@@ -30,6 +37,15 @@ impl OrbitApp {
         if due {
             self.check_github(cx);
         }
+    }
+
+    fn github_git_target(&self, cx: &App) -> Option<(PathBuf, bool)> {
+        let workspace = self.local_git_workspace()?;
+        let chosen = self.git_panel.read(cx).chosen_repository_for(&workspace);
+        Some(match chosen {
+            Some(root) => (root.to_path_buf(), true),
+            None => (workspace, false),
+        })
     }
 
     /// The window came forward: check again, unless a check ran within
@@ -52,11 +68,7 @@ impl OrbitApp {
         if cfg!(test) || !self.git_activity_store.github_checks || self.github_checking {
             return;
         }
-        // A remote session's folder is on another machine.
-        if self.remote.is_some() {
-            return;
-        }
-        let Some(cwd) = self.current_workspace.clone() else {
+        let Some((cwd, explicit)) = self.github_git_target(cx) else {
             return;
         };
         self.github_checking = true;
@@ -69,9 +81,13 @@ impl OrbitApp {
             .map(|(_, name)| name.clone());
         let known_login = self.github_login.clone();
         cx.spawn(async move |this, cx| {
+            let requested = cwd.clone();
             let result: Option<CheckResult> = cx
                 .background_executor()
                 .spawn(async move {
+                    if explicit && crate::git::working_tree_root(&cwd).as_ref().ok() != Some(&cwd) {
+                        return None;
+                    }
                     let repo = match known_repo {
                         Some(repo) => repo,
                         None => crate::gh::repo_name(&cwd).ok()?,
@@ -83,22 +99,24 @@ impl OrbitApp {
                     Some((cwd, repo, login, issues, pulls))
                 })
                 .await;
-            let _ = this.update(cx, |app, cx| app.apply_github_check(result, cx));
+            let _ = this.update(cx, |app, cx| {
+                app.github_checking = false;
+                if app.github_git_target(cx) != Some((requested, explicit)) {
+                    // The next tick checks whichever target replaced this one.
+                    app.github_checked_at = None;
+                    return;
+                }
+                app.apply_github_check(result, cx);
+            });
         })
         .detach();
     }
 
     fn apply_github_check(&mut self, result: Option<CheckResult>, cx: &mut Context<Self>) {
-        self.github_checking = false;
         let Some((cwd, repo, login, issues, pulls)) = result else {
             self.set_github_new(0, 0, cx);
             return;
         };
-        // The user switched workspace while `gh` ran; the next tick checks
-        // the new one.
-        if self.current_workspace.as_ref() != Some(&cwd) {
-            return;
-        }
         self.github_repo = Some((cwd, repo.clone()));
         if login.is_some() {
             self.github_login = login;
@@ -134,10 +152,11 @@ impl OrbitApp {
         let Some(kind) = tab else {
             return;
         };
+        let target = self.github_git_target(cx).map(|(cwd, _)| cwd);
         let Some(repo) = self
             .github_repo
             .as_ref()
-            .filter(|(path, _)| Some(path) == self.current_workspace.as_ref())
+            .filter(|(path, _)| Some(path) == target.as_ref())
             .map(|(_, name)| name.clone())
         else {
             return;

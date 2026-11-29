@@ -47,6 +47,41 @@ pub(crate) fn command(cwd: &Path) -> Command {
     command
 }
 
+/// Bind each invocation to this working tree, including linked worktrees
+/// whose `.git` is a pointer file. A removed `.git` must fail in Git itself,
+/// since a prior root check would leave a race before the command runs.
+pub(crate) fn repository_command(cwd: &Path) -> Command {
+    let mut command = command(cwd);
+    command.args(["--git-dir=.git", "--work-tree=."]);
+    command
+}
+
+/// Discover the actual working-tree root. A linked worktree resolves to its
+/// own checkout, and a bare repository or a directory under `.git` fails.
+pub(crate) fn working_tree_root(cwd: &Path) -> Result<PathBuf, String> {
+    let output = command(cwd)
+        .args(["rev-parse", "--is-inside-work-tree", "--show-toplevel"])
+        .output()
+        .map_err(|err| tr!("git.not_available", error = err))?;
+    if !output.status.success() {
+        return Err(command_error(&output));
+    }
+    // Strip only Git's line ending, not spaces in the folder name. Reject
+    // paths we cannot represent losslessly in the JSON preference store.
+    let stdout = String::from_utf8(output.stdout).map_err(|err| err.to_string())?;
+    let (_, path) = stdout
+        .split_once('\n')
+        .filter(|(inside, _)| inside.trim_end_matches('\r') == "true")
+        .ok_or_else(|| tr!("git_panel.repo_choice_invalid"))?;
+    let path = path.strip_suffix('\n').unwrap_or(path);
+    #[cfg(windows)]
+    let path = path.strip_suffix('\r').unwrap_or(path);
+    let root = std::fs::canonicalize(path).map_err(|err| err.to_string())?;
+    // `canonicalize` returns a verbatim UNC path on Windows. Normalize it
+    // the same way Orbit normalizes local workspace paths for its Git CLI.
+    Ok(crate::sessions::canonical_workspace_path(&root))
+}
+
 /// Whether `cwd` sits inside a Git work tree.
 pub fn is_repo(cwd: &Path) -> bool {
     run_git(cwd, &["rev-parse", "--is-inside-work-tree"])
@@ -124,10 +159,22 @@ pub(crate) fn parse_branch_entry(line: &str) -> BranchEntry {
 
 /// Switch to an existing branch, keeping the working tree when possible.
 pub fn checkout_branch(cwd: &Path, branch: &str) -> Result<(), String> {
-    if run_git(cwd, &["switch", branch]).is_ok() {
+    checkout_branch_using(cwd, branch, run_git)
+}
+
+pub(crate) fn checkout_branch_at_root(cwd: &Path, branch: &str) -> Result<(), String> {
+    checkout_branch_using(cwd, branch, run_git_at_root)
+}
+
+fn checkout_branch_using(
+    cwd: &Path,
+    branch: &str,
+    run: fn(&Path, &[&str]) -> Result<String, String>,
+) -> Result<(), String> {
+    if run(cwd, &["switch", branch]).is_ok() {
         return Ok(());
     }
-    run_git(cwd, &["checkout", branch]).map(|_| ())
+    run(cwd, &["checkout", branch]).map(|_| ())
 }
 
 /// Branches most recently checked out, newest first. Derived from the HEAD
@@ -160,19 +207,32 @@ pub fn recent_branches(cwd: &Path) -> Vec<String> {
 /// checkout.
 pub fn checkout_remote_branch(cwd: &Path, remote_ref: &str) -> Result<(), String> {
     let Some((_, short)) = remote_ref.split_once('/') else {
-        return checkout_branch(cwd, remote_ref);
+        return checkout_branch_at_root(cwd, remote_ref);
     };
-    if list_branches(cwd)?.iter().any(|b| b == short) {
-        return checkout_branch(cwd, short);
+    let branch_ref = format!("refs/heads/{short}");
+    if run_git_at_root(cwd, &["show-ref", "--verify", "--quiet", &branch_ref]).is_ok() {
+        return checkout_branch_at_root(cwd, short);
     }
-    if run_git(cwd, &["switch", "--track", "-c", short, remote_ref]).is_ok() {
+    if run_git_at_root(cwd, &["switch", "--track", "-c", short, remote_ref]).is_ok() {
         return Ok(());
     }
-    run_git(cwd, &["checkout", "-b", short, "--track", remote_ref]).map(|_| ())
+    run_git_at_root(cwd, &["checkout", "-b", short, "--track", remote_ref]).map(|_| ())
 }
 
 /// Create a branch from HEAD and check it out, carrying uncommitted changes.
 pub fn create_and_checkout_branch(cwd: &Path, name: &str) -> Result<(), String> {
+    create_branch_using(cwd, name, run_git)
+}
+
+pub(crate) fn create_and_checkout_branch_at_root(cwd: &Path, name: &str) -> Result<(), String> {
+    create_branch_using(cwd, name, run_git_at_root)
+}
+
+fn create_branch_using(
+    cwd: &Path,
+    name: &str,
+    run: fn(&Path, &[&str]) -> Result<String, String>,
+) -> Result<(), String> {
     let name = name.trim();
     if name.is_empty() {
         return Err(tr!("git.branch_name_empty"));
@@ -180,10 +240,10 @@ pub fn create_and_checkout_branch(cwd: &Path, name: &str) -> Result<(), String> 
     if name.contains([' ', '\t', '~', '^', ':', '?', '*', '[']) || name.contains("..") {
         return Err(tr!("git.branch_name_invalid"));
     }
-    if run_git(cwd, &["switch", "-c", name]).is_ok() {
+    if run(cwd, &["switch", "-c", name]).is_ok() {
         return Ok(());
     }
-    run_git(cwd, &["checkout", "-b", name]).map(|_| ())
+    run(cwd, &["checkout", "-b", name]).map(|_| ())
 }
 
 /// Commit the staged changes with `message`. With `include_unstaged`, stage
@@ -194,14 +254,14 @@ pub fn commit(cwd: &Path, message: &str, include_unstaged: bool) -> Result<Strin
         return Err(tr!("git.enter_commit_message"));
     }
     if include_unstaged {
-        run_git(cwd, &["add", "-A", "--", "."])?;
+        run_git_at_root(cwd, &["add", "-A", "--", "."])?;
     } else {
-        let staged = run_git(cwd, &["diff", "--cached", "--name-only"]).unwrap_or_default();
+        let staged = run_git_at_root(cwd, &["diff", "--cached", "--name-only"])?;
         if staged.trim().is_empty() {
             return Err(tr!("git.no_staged_changes"));
         }
     }
-    run_git(cwd, &["commit", "-m", message])?;
+    run_git_at_root(cwd, &["commit", "-m", message])?;
     Ok(tr!("git.committed"))
 }
 
@@ -209,30 +269,34 @@ pub fn commit(cwd: &Path, message: &str, include_unstaged: bool) -> Result<Strin
 pub fn push(cwd: &Path) -> Result<String, String> {
     // With an upstream, a plain push is the only correct command (a failure is
     // auth/network, not a missing upstream).
-    if run_git(cwd, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_ok() {
-        run_git(cwd, &["push"])?;
+    if run_git_at_root(cwd, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_ok() {
+        run_git_at_root(cwd, &["push"])?;
         return Ok(tr!("git.pushed"));
     }
-    match current_branch(cwd) {
+    match branch_to_push(cwd) {
         Some(branch) => {
-            run_git(cwd, &["push", "-u", "origin", &branch])?;
+            run_git_at_root(cwd, &["push", "-u", "origin", &branch])?;
             Ok(tr!("git.pushed_and_set_upstream"))
         }
         None => Err(tr!("git.no_branch_to_push")),
     }
 }
 
+fn branch_to_push(cwd: &Path) -> Option<String> {
+    run_git_at_root(cwd, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok()
+}
+
 /// Push the current branch with `--force-with-lease`, never bare `--force`.
 /// The lease aborts the push if the remote moved since our last fetch, so this
 /// cannot silently discard someone else's commits.
 pub fn push_force_with_lease(cwd: &Path) -> Result<String, String> {
-    if run_git(cwd, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_ok() {
-        run_git(cwd, &["push", "--force-with-lease"])?;
+    if run_git_at_root(cwd, &["rev-parse", "--abbrev-ref", "@{upstream}"]).is_ok() {
+        run_git_at_root(cwd, &["push", "--force-with-lease"])?;
         return Ok(tr!("git.force_pushed"));
     }
-    match current_branch(cwd) {
+    match branch_to_push(cwd) {
         Some(branch) => {
-            run_git(
+            run_git_at_root(
                 cwd,
                 &["push", "--force-with-lease", "-u", "origin", &branch],
             )?;
@@ -246,7 +310,7 @@ pub fn push_force_with_lease(cwd: &Path) -> Result<String, String> {
 /// possible to fast-forward") when the branch has diverged; use
 /// [`merge_upstream`] for that case.
 pub fn pull(cwd: &Path) -> Result<String, String> {
-    run_git(cwd, &["pull", "--ff-only"])?;
+    run_git_at_root(cwd, &["pull", "--ff-only"])?;
     Ok(tr!("git.pulled"))
 }
 
@@ -257,21 +321,21 @@ pub fn pull(cwd: &Path) -> Result<String, String> {
 pub fn merge_upstream(cwd: &Path) -> Result<String, String> {
     // `--ff` overrides a `pull.ff = only` config that would otherwise refuse
     // the merge; `--no-rebase` keeps this a merge, never a rebase.
-    run_git(cwd, &["pull", "--no-rebase", "--ff", "--no-edit"])?;
+    run_git_at_root(cwd, &["pull", "--no-rebase", "--ff", "--no-edit"])?;
     Ok(tr!("git.merged"))
 }
 
 /// Rebase the current branch onto its upstream. `--autostash` carries a dirty
 /// worktree across the rebase instead of refusing to start.
 pub fn rebase_upstream(cwd: &Path) -> Result<String, String> {
-    run_git(cwd, &["pull", "--rebase", "--autostash"])?;
+    run_git_at_root(cwd, &["pull", "--rebase", "--autostash"])?;
     Ok(tr!("git.rebased"))
 }
 
 /// Update remote-tracking refs without touching the working tree. Used after
 /// a rejected push so ahead/behind counts reflect the real remote state.
 pub fn fetch(cwd: &Path) -> Result<(), String> {
-    run_git(cwd, &["fetch", "--quiet"])?;
+    run_git_at_root(cwd, &["fetch", "--quiet"])?;
     Ok(())
 }
 
@@ -279,8 +343,8 @@ pub fn fetch(cwd: &Path) -> Result<(), String> {
 /// fast-forward (or merge, when diverged) if behind, then push if ahead. The
 /// branch row's Sync button.
 pub fn sync(cwd: &Path) -> Result<String, String> {
-    run_git(cwd, &["fetch", "--quiet"])?;
-    let Some((ahead, behind)) = ahead_behind(cwd) else {
+    fetch(cwd)?;
+    let Some((ahead, behind)) = ahead_behind_using(cwd, run_git_at_root) else {
         // No upstream yet: fetching is all there is to do.
         return Ok(tr!("git.fetched"));
     };
@@ -291,7 +355,7 @@ pub fn sync(cwd: &Path) -> Result<String, String> {
             pull(cwd)?;
         }
     }
-    if ahead_behind(cwd).is_some_and(|(ahead, _)| ahead > 0) {
+    if ahead_behind_using(cwd, run_git_at_root).is_some_and(|(ahead, _)| ahead > 0) {
         push(cwd)?;
     }
     Ok(tr!("git.synced"))
@@ -308,7 +372,15 @@ fn read_head_branch(cwd: &Path) -> Option<String> {
 /// Run a git command in `cwd`, returning trimmed stdout. Shared with the
 /// branch picker and the Review side pane.
 pub(crate) fn run_git(cwd: &Path, args: &[&str]) -> Result<String, String> {
-    let output = command(cwd)
+    run_command(command(cwd), args)
+}
+
+pub(crate) fn run_git_at_root(cwd: &Path, args: &[&str]) -> Result<String, String> {
+    run_command(repository_command(cwd), args)
+}
+
+fn run_command(mut command: Command, args: &[&str]) -> Result<String, String> {
+    let output = command
         .args(args)
         .output()
         .map_err(|err| tr!("git.not_available", error = err))?;
@@ -754,11 +826,11 @@ pub fn stage_paths(cwd: &Path, paths: &[String]) -> Result<(), String> {
     }
     let mut args = vec!["add", "--"];
     args.extend(paths.iter().map(String::as_str));
-    run_git(cwd, &args).map(|_| ())
+    run_git_at_root(cwd, &args).map(|_| ())
 }
 
 pub fn stage_all(cwd: &Path) -> Result<(), String> {
-    run_git(cwd, &["add", "-A", "--", "."]).map(|_| ())
+    run_git_at_root(cwd, &["add", "-A", "--", "."]).map(|_| ())
 }
 
 pub fn unstage_paths(cwd: &Path, paths: &[String]) -> Result<(), String> {
@@ -767,11 +839,11 @@ pub fn unstage_paths(cwd: &Path, paths: &[String]) -> Result<(), String> {
     }
     let mut args = vec!["reset", "-q", "--"];
     args.extend(paths.iter().map(String::as_str));
-    run_git(cwd, &args).map(|_| ())
+    run_git_at_root(cwd, &args).map(|_| ())
 }
 
 pub fn unstage_all(cwd: &Path) -> Result<(), String> {
-    run_git(cwd, &["reset", "-q"]).map(|_| ())
+    run_git_at_root(cwd, &["reset", "-q"]).map(|_| ())
 }
 
 /// Discard working-tree changes: tracked files restore from the index, and
@@ -782,11 +854,11 @@ pub fn discard_paths(cwd: &Path, paths: &[String]) -> Result<(), String> {
     }
     let mut restore = vec!["checkout", "--"];
     restore.extend(paths.iter().map(String::as_str));
-    let _ = run_git(cwd, &restore);
+    // Checkout can fail on untracked paths, which are handled by clean.
+    let _ = run_git_at_root(cwd, &restore);
     let mut clean = vec!["clean", "-fdq", "--"];
     clean.extend(paths.iter().map(String::as_str));
-    let _ = run_git(cwd, &clean);
-    Ok(())
+    run_git_at_root(cwd, &clean).map(|_| ())
 }
 
 /// Discard every unstaged change: tracked files restore from the index and
@@ -796,8 +868,8 @@ pub fn discard_unstaged(cwd: &Path) -> Result<(), String> {
     // Restore the working tree from the index (so an unborn branch, whose
     // tracked files have no committed copy, simply fails harmlessly) and drop
     // the untracked files the working tree added.
-    let _ = run_git(cwd, &["checkout", "--", "."]);
-    run_git(cwd, &["clean", "-fdq"]).map(|_| ())
+    let _ = run_git_at_root(cwd, &["checkout", "--", "."]);
+    run_git_at_root(cwd, &["clean", "-fdq"]).map(|_| ())
 }
 
 /// The staged patch text (for commit-message generation).
@@ -1422,7 +1494,14 @@ fn normalize_remote(raw: &str) -> Option<(String, String)> {
 
 /// `(ahead, behind)` relative to the branch's upstream, or `None`.
 pub fn ahead_behind(cwd: &Path) -> Option<(usize, usize)> {
-    let out = run_git(
+    ahead_behind_using(cwd, run_git)
+}
+
+fn ahead_behind_using(
+    cwd: &Path,
+    run: fn(&Path, &[&str]) -> Result<String, String>,
+) -> Option<(usize, usize)> {
+    let out = run(
         cwd,
         &["rev-list", "--left-right", "--count", "HEAD...@{upstream}"],
     )

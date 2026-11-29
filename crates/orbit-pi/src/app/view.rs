@@ -4277,6 +4277,11 @@ impl OrbitApp {
 
         let dirty = self.remote.is_none() && (self.added > 0 || self.removed > 0) && !self.git_open;
         let show_counts = dirty && !compact;
+        let tooltip = if show_counts {
+            format!("{tooltip} · {}", tr!("git_panel.conversation_changes"))
+        } else {
+            tooltip
+        };
         let chip = press(header_chip(
             div()
                 .id("header-git")

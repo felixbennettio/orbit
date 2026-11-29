@@ -149,12 +149,17 @@ impl OrbitApp {
             .workspace_watcher
             .as_ref()
             .is_some_and(watch::WorkspaceWatcher::take_dirty);
+        let git_repository_dirty = self.remote.is_none()
+            && self.git_panel.read(cx).repository_dirty()
+            && self.git_open;
+        if self.remote.is_none() && (workspace_dirty || git_repository_dirty) {
+            self.git_panel.update(cx, |panel, cx| panel.refresh(cx));
+        }
         if workspace_dirty {
             // Last Turn is the conversation's edit/write calls. A file save
             // must not rebuild it or throw away the reader's scroll position.
             self.sidepane
                 .update(cx, |pane, cx| pane.mark_git_review_stale(cx));
-            self.git_panel.update(cx, |panel, cx| panel.refresh(cx));
             self.project_panel
                 .update(cx, |panel, cx| panel.mark_stale(cx));
             // `@` ranks the same tree: a file that appeared or vanished must

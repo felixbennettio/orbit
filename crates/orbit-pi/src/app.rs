@@ -3097,9 +3097,9 @@ impl OrbitApp {
         });
         let app_weak = cx.entity().downgrade();
         app.git_panel.update(cx, |panel, _| {
-            panel.set_start_github_task(Rc::new(move |workspace, prompt, window, cx| {
+            panel.set_start_github_task(Rc::new(move |root, prompt, window, cx| {
                 let _ = app_weak.update(cx, |app, cx| {
-                    app.start_github_task(workspace, prompt, window, cx);
+                    app.start_github_task(root, prompt, window, cx);
                 });
             }));
         });
@@ -3417,9 +3417,10 @@ impl OrbitApp {
         // The Git page's commit bar picks its own model from this catalog; the
         // panel resolves the override's window itself.
         let models = self.available_models.clone();
+        let git_workspace = self.local_git_workspace();
         self.git_panel.update(cx, |panel, cx| {
             panel.set_context(
-                workspace.clone(),
+                git_workspace,
                 provider,
                 model,
                 context_window,
@@ -3437,6 +3438,11 @@ impl OrbitApp {
         self.git_panel.update(cx, |panel, cx| {
             panel.set_review_turn_context(session, turn, cx)
         });
+    }
+
+    /// The local Git page never resolves or mutates a path for an SSH session.
+    fn local_git_workspace(&self) -> Option<PathBuf> {
+        self.remote.is_none().then(|| self.current_workspace.clone()).flatten()
     }
 
     /// Whether the terminal panel should poll: visible only while no full-page

@@ -593,6 +593,16 @@ legacy app today:
 
 ### Implementation status (living)
 
+The local Git page can use a working tree chosen through the native folder
+picker. Orbit validates the working tree off-thread and stores its root per
+workspace in `~/.orbit-pi/git-repositories.json`. The page shows the root and
+can return to the workspace folder, where initialization is an explicit action.
+Git page mutations target the resolved checkout. The current agent, Explorer,
+terminal, and conversation Review use the session’s working folder. The Git
+page opens files from other checkouts in the system’s default app. **Fix with
+agent** and **Review with agent** draft a new task in the Git page’s repository.
+The SSH Git page uses the host’s repository.
+
 After an API retry fails and the run settles, the composer offers Continue
 and Copy diagnostics. Continue drafts a history-based prompt in an empty
 composer for the user to review and send. Diagnostics contain the event,
