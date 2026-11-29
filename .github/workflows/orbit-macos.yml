@@ -19,7 +19,7 @@ permissions:
 jobs:
   arm64:
     runs-on: macos-26
-    timeout-minutes: 65
+    timeout-minutes: 110
     env:
       SIGNING: '0'
       SKIP_BUILD: '1'
