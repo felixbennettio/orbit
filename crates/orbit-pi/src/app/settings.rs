@@ -10087,7 +10087,7 @@ impl OrbitApp {
         ) || editor
             .model_edits
             .values()
-            .flatten()
+            .flat_map(|draft| &draft.fields)
             .any(|(_, input)| crate::composer::any_composing(cx, &[input]))
         {
             return;
@@ -10150,7 +10150,7 @@ impl OrbitApp {
             changes.model_ids = Some(models.clone());
         }
         let mut invalid_model_field = None;
-        for ((model_id, is_definition), fields) in &editor.model_edits {
+        for ((model_id, is_definition), model_draft) in &editor.model_edits {
             if *is_definition != models.contains(model_id) {
                 continue;
             }
@@ -10159,7 +10159,7 @@ impl OrbitApp {
             } else {
                 (&mut changes.overrides, &editor.details.overrides)
             };
-            for (key, input) in fields {
+            for (key, input) in &model_draft.fields {
                 let text = input.read(cx).text();
                 let saved_text = saved
                     .get(model_id)

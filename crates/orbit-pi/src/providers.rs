@@ -1652,7 +1652,10 @@ mod tests {
     #[test]
     fn a_fetch_only_adds_ids_after_the_typed_ones() {
         let fetched = vec!["b".to_string(), "c".to_string(), "a".to_string()];
-        assert_eq!(merge_model_ids("a, x\n\n", &fetched), "a\nx\nb\nc");
-        assert_eq!(merge_model_ids("", &fetched), "b\nc\na");
+        assert_eq!(
+            merge_model_ids(vec!["a".into(), "x,y".into()], &fetched),
+            ["a", "x,y", "b", "c"]
+        );
+        assert_eq!(merge_model_ids(Vec::new(), &fetched), ["b", "c", "a"]);
     }
 }

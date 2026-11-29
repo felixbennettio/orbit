@@ -411,7 +411,7 @@ mod tests {
         let _ = watcher.take_dirty();
 
         for _ in 0..3 {
-            crate::checkpoint::capture_worktree_commit(&dir).unwrap();
+            crate::checkpoint::capture_worktree_preview(&dir, &[".".into()]).unwrap();
         }
         std::thread::sleep(Duration::from_millis(400));
         assert!(

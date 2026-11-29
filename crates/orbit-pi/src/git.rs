@@ -922,7 +922,7 @@ fn status_rows_with_paths(cwd: &Path, skipped: &DatalessPaths) -> anyhow::Result
                 "--",
             ]
             .into_iter()
-            .map(OsStr::new)
+            .map(OsString::from)
             .chain(
                 skipped
                     .tracked
