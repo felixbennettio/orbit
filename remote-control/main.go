@@ -19,6 +19,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -176,6 +177,10 @@ func bridge(args []string) error {
 	if err != nil {
 		return err
 	}
+	args, err = managedArgv(program, args[1:])
+	if err != nil {
+		return err
+	}
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
@@ -199,7 +204,7 @@ func bridge(args []string) error {
 	if err != nil || len(challengeNonce) != 65 {
 		return errors.New("invalid service challenge")
 	}
-	hello := desktopHello{proof(token, "desktop", strings.TrimSuffix(string(challengeNonce), "\n")), cwd, append([]string{program}, args[1:]...), childEnv(os.Environ())}
+	hello := desktopHello{proof(token, "desktop", strings.TrimSuffix(string(challengeNonce), "\n")), cwd, args, childEnv(os.Environ())}
 	if err := json.NewEncoder(conn).Encode(hello); err != nil {
 		return err
 	}
@@ -218,6 +223,41 @@ func bridge(args []string) error {
 	}()
 	_, err = io.Copy(os.Stdout, reader)
 	return err
+}
+
+// On Windows the standard npm shim is a batch file. Resolve its package
+// entry point and launch Node with argv to avoid a command-shell round trip.
+func managedArgv(program string, args []string) ([]string, error) {
+	ext := strings.ToLower(filepath.Ext(program))
+	if runtime.GOOS != "windows" || (ext != ".cmd" && ext != ".bat" && ext != ".ps1") {
+		return append([]string{program}, args...), nil
+	}
+	if !strings.EqualFold(strings.TrimSuffix(filepath.Base(program), filepath.Ext(program)), "pi") {
+		return nil, errors.New("managed Windows launch requires a native executable or the npm Pi shim")
+	}
+	node, err := exec.LookPath("node.exe")
+	if err != nil {
+		return nil, err
+	}
+	node, err = filepath.Abs(node)
+	if err != nil {
+		return nil, err
+	}
+	dir := filepath.Dir(program)
+	for _, modules := range []string{filepath.Join(dir, "node_modules"), filepath.Dir(dir)} {
+		packageDir := filepath.Join(modules, "@earendil-works", "pi-coding-agent")
+		data, err := os.ReadFile(filepath.Join(packageDir, "package.json"))
+		if err != nil {
+			continue
+		}
+		var manifest struct { Bin map[string]string `json:"bin"` }
+		if json.Unmarshal(data, &manifest) != nil || !filepath.IsLocal(manifest.Bin["pi"]) {
+			continue
+		}
+		entry := filepath.Join(packageDir, manifest.Bin["pi"])
+		return append([]string{node, entry}, args...), nil
+	}
+	return nil, errors.New("could not find the Pi npm package next to its Windows shim")
 }
 
 func scanner(reader io.Reader, limit int) *bufio.Scanner {

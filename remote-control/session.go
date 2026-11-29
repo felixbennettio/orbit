@@ -11,6 +11,7 @@ import (
 	"net"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -44,16 +45,27 @@ type session struct {
 	id, label string
 	created   time.Time
 	stdin     io.WriteCloser
+	cmd       *exec.Cmd
+	localPi   bool
+	cwd       string
+	program   string
 
 	// Writes are serialized with approval updates from Pi and both clients.
 	mu       sync.Mutex
 	attached net.Conn
+	desktopPrefix string
 	active   bool
 	changed  chan struct{}
 	seq      uint64
 	events   []event
 	approval *approval
-	pending  map[string]chan rpc
+	approvalWire []byte
+	path string
+	publicID string
+	hasInput bool
+	pendingPath string
+	pendingSwitch string
+	pending map[string]chan rpc
 }
 
 type hub struct {
@@ -126,7 +138,9 @@ func (h *hub) acceptDesktop(conn net.Conn, token string) {
 	}
 	s := &session{
 		id: randomID(16), label: filepath.Base(hello.Cwd), created: time.Now(), stdin: stdin,
-		attached: conn, active: true, changed: make(chan struct{}), pending: make(map[string]chan rpc),
+		cmd: cmd, localPi: slices.Contains(hello.Argv[1:], "--mode") && slices.Contains(hello.Argv[1:], "rpc"),
+		cwd: hello.Cwd, program: hello.Argv[0],
+		attached: conn, desktopPrefix: "desktop-"+randomID(8)+"-", active: true, changed: make(chan struct{}), pending: make(map[string]chan rpc),
 	}
 	h.sessions[s.id] = s
 	h.mu.Unlock()
@@ -137,11 +151,17 @@ func (h *hub) acceptDesktop(conn net.Conn, token string) {
 	go s.readPi(cmd, stdout)
 	defer func() {
 		s.mu.Lock()
-		s.attached = nil
+		if s.attached == conn {
+			s.attached = nil
+		}
 		s.mu.Unlock()
 	}()
 	input := scanner(reader, maxRPCLine)
 	for input.Scan() {
+		if target := h.handleSwitch(s, conn, input.Bytes()); target != nil {
+			s = target
+			continue
+		}
 		s.desktop(input.Bytes())
 	}
 }
@@ -157,7 +177,7 @@ func (h *hub) summaries() []summary {
 	items := make([]summary, 0, len(sessions))
 	for _, s := range sessions {
 		s.mu.Lock()
-		items = append(items, summary{s.id, s.label, s.active})
+		items = append(items, summary{s.apiID(), s.label, s.active})
 		s.mu.Unlock()
 	}
 	return items
@@ -172,6 +192,7 @@ type rpc struct {
 	Title      string          `json:"title"`
 	StatusKey  string          `json:"statusKey"`
 	StatusText string          `json:"statusText"`
+	SessionPath string         `json:"sessionPath"`
 	Options    []string        `json:"options"`
 	ToolName   string          `json:"toolName"`
 	Message    json.RawMessage `json:"message"`
@@ -213,6 +234,9 @@ func (s *session) readPi(cmd *exec.Cmd, stdout io.ReadCloser) {
 		}
 		s.mu.Lock()
 		s.observe(msg)
+		if msg.Type == "extension_ui_request" && s.approval != nil && s.approval.ID == msg.ID {
+			s.approvalWire = bytes.Clone(line)
+		}
 		if msg.Type == "response" && strings.HasPrefix(msg.ID, "remote-") {
 			if ch := s.pending[msg.ID]; ch != nil {
 				ch <- msg
@@ -221,12 +245,12 @@ func (s *session) readPi(cmd *exec.Cmd, stdout io.ReadCloser) {
 			s.mu.Unlock()
 			continue
 		}
-		conn := s.attached
-		if conn != nil {
-			conn.SetWriteDeadline(time.Now().Add(3 * time.Second))
-			if _, err := conn.Write(append(append([]byte{}, line...), '\n')); err != nil {
-				conn.Close()
+		if msg.Type == "response" && strings.HasPrefix(msg.ID, "desktop-") {
+			if id, ok := strings.CutPrefix(msg.ID, s.desktopPrefix); ok {
+				s.sendDesktopLocked(withRPCID(line, id))
 			}
+		} else {
+			s.sendDesktopLocked(line)
 		}
 		s.mu.Unlock()
 	}
@@ -238,6 +262,7 @@ func (s *session) readPi(cmd *exec.Cmd, stdout io.ReadCloser) {
 	defer s.mu.Unlock()
 	s.active = false
 	s.approval = nil
+	s.approvalWire = nil
 	s.append("status", "Pi session ended")
 	if s.attached != nil {
 		s.attached.Close()
@@ -273,12 +298,14 @@ func (s *session) observe(msg rpc) {
 		s.append("tool", msg.ToolName)
 	case "agent_end":
 		s.approval = nil
+		s.approvalWire = nil
 		s.append("status", "Turn finished")
 	case "extension_ui_request":
 		if msg.Method == "setStatus" && msg.StatusKey == "orbit:approval-cancel" &&
 			s.approval != nil && msg.StatusText == s.approval.Title {
 			s.approval = nil
-			s.signal()
+			s.approvalWire = nil
+			s.append("status", "Permission request cancelled")
 		}
 		if msg.ID != "" && msg.Method == "select" && strings.HasPrefix(msg.Title, "[orbit-guard] ") {
 			a := &approval{ID: msg.ID, Title: msg.Title}
@@ -288,10 +315,31 @@ func (s *session) observe(msg rpc) {
 			}
 			if a.Allow || a.Deny {
 				s.approval = a
-				s.signal()
+				s.append("status", "Permission requested")
 			}
 		}
 	case "response":
+		if msg.ID == s.pendingSwitch && s.pendingSwitch != "" {
+			var outcome struct { Cancelled bool `json:"cancelled"` }
+			if msg.Success && json.Unmarshal(msg.Data, &outcome) == nil && !outcome.Cancelled {
+				s.path = s.pendingPath
+				s.hasInput = true
+				s.publicID = randomID(16)
+				s.approval, s.approvalWire = nil, nil
+				s.events = nil
+				s.append("status", "Session opened in Orbit")
+			}
+			s.pendingPath, s.pendingSwitch = "", ""
+		}
+		if msg.Success && msg.Command == "get_state" && s.localPi {
+			var state struct { SessionFile string `json:"sessionFile"`; SessionName string `json:"sessionName"` }
+			if json.Unmarshal(msg.Data, &state) == nil {
+				if filepath.IsAbs(state.SessionFile) && s.pendingSwitch == "" {
+					s.path = cleanSessionPath(state.SessionFile)
+				}
+				if state.SessionName != "" { s.label = state.SessionName }
+			}
+		}
 		if msg.Success && msg.Command == "set_session_name" {
 			var name struct{ Name string `json:"name"` }
 			if json.Unmarshal(msg.Data, &name) == nil && name.Name != "" {
@@ -319,8 +367,27 @@ func (s *session) desktop(line []byte) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if msg.Type == "orbit_remote_terminate" {
+		if s.active {
+			s.cmd.Process.Kill()
+		}
+		return
+	}
+	if msg.ID != "" && msg.Type != "extension_ui_response" {
+		msg.ID = s.desktopPrefix + msg.ID
+		line = withRPCID(line, msg.ID)
+	}
+	switch msg.Type {
+	case "prompt", "steer", "follow_up":
+		s.hasInput = true
+	case "switch_session", "new_session", "fork":
+		if s.pendingSwitch == "" {
+			s.pendingSwitch = msg.ID
+		}
+	}
 	if s.write(line) == nil && msg.Type == "extension_ui_response" && s.approval != nil && s.approval.ID == msg.ID {
 		s.approval = nil
-		s.signal()
+		s.approvalWire = nil
+		s.append("status", "Permission decision sent in Orbit")
 	}
 }

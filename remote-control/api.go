@@ -47,7 +47,16 @@ func respond(w http.ResponseWriter, value any) {
 func (h *hub) forSession(next func(*session, http.ResponseWriter, *http.Request)) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		h.mu.Lock()
-		s := h.sessions[r.PathValue("id")]
+		var s *session
+		for _, candidate := range h.sessions {
+			candidate.mu.Lock()
+			match := candidate.apiID() == r.PathValue("id")
+			candidate.mu.Unlock()
+			if match {
+				s = candidate
+				break
+			}
+		}
 		h.mu.Unlock()
 		if s == nil {
 			http.Error(w, "session not found", http.StatusNotFound)
@@ -55,6 +64,13 @@ func (h *hub) forSession(next func(*session, http.ResponseWriter, *http.Request)
 		}
 		next(s, w, r)
 	}
+}
+
+func (s *session) apiID() string {
+	if s.publicID != "" {
+		return s.publicID
+	}
+	return s.id
 }
 
 func events(s *session, w http.ResponseWriter, r *http.Request) {
@@ -77,6 +93,11 @@ func events(s *session, w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	s.mu.Lock()
+	if s.apiID() != r.PathValue("id") {
+		s.mu.Unlock()
+		http.Error(w, "session changed", http.StatusNotFound)
+		return
+	}
 	result := batch{Events: []event{}, Cursor: s.seq, Active: s.active, Approval: s.approval}
 	if after > s.seq || (len(s.events) > 0 && after < s.events[0].Seq-1) {
 		result.Reset = true
@@ -107,7 +128,7 @@ func command(s *session, w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if request.Action == "approve" || request.Action == "deny" {
-		decide(s, w, request)
+		decide(s, w, r.PathValue("id"), request)
 		return
 	}
 	msg := map[string]any{"id": "remote-" + randomID(12)}
@@ -132,6 +153,11 @@ func command(s *session, w http.ResponseWriter, r *http.Request) {
 	line, _ := json.Marshal(msg)
 	result := make(chan rpc, 1)
 	s.mu.Lock()
+	if s.pendingSwitch != "" || s.apiID() != r.PathValue("id") {
+		s.mu.Unlock()
+		http.Error(w, "session changed", http.StatusConflict)
+		return
+	}
 	if len(s.pending) >= 16 {
 		s.mu.Unlock()
 		http.Error(w, "too many pending commands", http.StatusTooManyRequests)
@@ -140,6 +166,9 @@ func command(s *session, w http.ResponseWriter, r *http.Request) {
 	err := s.write(line)
 	if err == nil {
 		s.pending[id] = result
+		if request.Action != "stop" {
+			s.hasInput = true
+		}
 	}
 	s.mu.Unlock()
 	if err != nil {
@@ -166,11 +195,11 @@ func command(s *session, w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func decide(s *session, w http.ResponseWriter, request commandInput) {
+func decide(s *session, w http.ResponseWriter, sessionID string, request commandInput) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	a := s.approval
-	if a == nil || a.ID != request.ApprovalID ||
+	if s.pendingSwitch != "" || s.apiID() != sessionID || a == nil || a.ID != request.ApprovalID ||
 		(request.Action == "approve" && !a.Allow) || (request.Action == "deny" && !a.Deny) {
 		http.Error(w, "approval no longer available", http.StatusConflict)
 		return
@@ -184,7 +213,7 @@ func decide(s *session, w http.ResponseWriter, request commandInput) {
 		http.Error(w, "Pi session is unavailable", http.StatusServiceUnavailable)
 		return
 	}
-	s.approval = nil
+	s.approval, s.approvalWire = nil, nil
 	s.append("status", "Permission decision sent: "+value)
 	// Retire the matching inline card on the desktop as soon as Pi accepts the
 	// input. The guard still owns the decision and rechecks live policy.

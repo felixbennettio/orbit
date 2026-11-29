@@ -694,7 +694,7 @@ impl OrbitApp {
         self.drop_client();
         let path = self.current_session_path.clone();
         self.stop_recovery = Some(restart && path.is_some());
-        let reap = cx.background_spawn(async move { drop(client) });
+        let reap = cx.background_spawn(async move { client.stop_process() });
         cx.spawn(async move |this, cx| {
             reap.await;
             let _ = this.update(cx, |app, cx| {
