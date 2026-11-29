@@ -150,6 +150,8 @@ pub struct ApprovalRequest {
 pub enum ApprovalReason {
     Reviewer(String),
     ReviewerAsk,
+    ReviewerReasonMissing,
+    ReviewerReasonHidden,
     ExplicitAsk,
     ChildManual,
     MissingModel,
@@ -172,9 +174,9 @@ impl ApprovalReason {
                     || reason.chars().count() > 160
                     || !reason
                         .chars()
-                        .all(|ch| ch.is_alphabetic() || matches!(ch, ' ' | ',' | '.')) =>
+                        .all(|ch| ch.is_alphabetic() || matches!(ch, ' ' | ',' | '.' | '，' | '。' | '、')) =>
             {
-                Some(Self::ReviewerAsk)
+                Some(Self::ReviewerReasonHidden)
             }
             reason => Some(reason),
         }
@@ -184,6 +186,8 @@ impl ApprovalReason {
         match self {
             Self::Reviewer(reason) => tr!("approval.review_reason", reason = reason),
             Self::ReviewerAsk => tr!("approval.review_ask"),
+            Self::ReviewerReasonMissing => tr!("approval.review_reason_missing"),
+            Self::ReviewerReasonHidden => tr!("approval.review_reason_hidden"),
             Self::ExplicitAsk => tr!("approval.review_explicit_ask"),
             Self::ChildManual => tr!("approval.review_child_manual"),
             Self::MissingModel => tr!("approval.review_missing_model"),
@@ -1088,7 +1092,15 @@ mod tests {
             ApprovalReason::from_metadata(
                 r#"{"code":"reviewer","reason":"https://invalid.test/123"}"#
             ),
-            Some(ApprovalReason::ReviewerAsk),
+            Some(ApprovalReason::ReviewerReasonHidden),
+        );
+        assert_eq!(
+            ApprovalReason::from_metadata(r#"{"code":"reviewer_reason_missing"}"#),
+            Some(ApprovalReason::ReviewerReasonMissing),
+        );
+        assert_eq!(
+            ApprovalReason::from_metadata(r#"{"code":"reviewer","reason":"用户只授权查看目录，写入文件需要确认。"}"#),
+            Some(ApprovalReason::Reviewer("用户只授权查看目录，写入文件需要确认。".into())),
         );
         assert_eq!(ApprovalReason::from_metadata(r#"{"code":"unknown"}"#), None);
     }

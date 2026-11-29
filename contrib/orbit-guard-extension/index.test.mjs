@@ -636,13 +636,17 @@ test("a completed ASK carries a safe reviewer explanation", async () => {
   for (const [verdict, reason] of [
     ["ASK: The request does not authorize this command.", { code: "reviewer", reason: "The request does not authorize this command." }],
     ["DENY: This operation needs authorization.", { code: "reviewer", reason: "This operation needs authorization." }],
-    ["ASK: The credential is sk-example-123456.", { code: "reviewer_ask" }],
-    ["ASK: The command contains a secret phrase.", { code: "reviewer_ask" }],
-    ["ASK: The credential is Secret.", { code: "reviewer_ask" }],
+    ["ASK: 用户只授权查看目录，写入文件需要确认。", { code: "reviewer", reason: "用户只授权查看目录，写入文件需要确认。" }],
+    ["ASK: 用户只允许查看目录中的文件而没有授权修改任何文件内容。", { code: "reviewer", reason: "用户只允许查看目录中的文件而没有授权修改任何文件内容。" }],
+    ["ASK: The credential is sk-example-123456.", { code: "reviewer_reason_hidden" }],
+    ["ASK: The command contains a secret phrase.", { code: "reviewer_reason_hidden" }],
+    ["ASK: The credential is Secret.", { code: "reviewer_reason_hidden" }],
+    ["DENY:", { code: "reviewer_reason_missing" }],
   ]) {
-    const { ctx, model } = reviewContext(pi, { verdict });
+    const { ctx, model, calls } = reviewContext(pi, { verdict });
     setReview(model);
     await pi.fire("tool_call", { toolName: "bash", input: { command: "secret phrase" } }, ctx);
+    assert.match(calls[0][1].systemPrompt, /Always include a reason/);
     assert.deepEqual(approvalReason(), reason);
   }
 });
@@ -651,7 +655,7 @@ test("indeterminate, incomplete, and failed reviews fall back to manual approval
   const pi = fakePi();
   activate(pi);
   setMode("auto-review");
-  for (const [opts, code] of [[{ verdict: "ASK" }, "reviewer_ask"],
+  for (const [opts, code] of [[{ verdict: "ASK" }, "reviewer_reason_missing"],
     [{ verdict: "ALLOW with reservations" }, "review_failed"],
     [{ stopReason: "length" }, "review_failed"],
     [{ stopReason: "error", verdict: "ASK: Provider error detail" }, "review_failed"],
