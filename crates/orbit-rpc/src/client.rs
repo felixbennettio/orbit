@@ -289,7 +289,7 @@ impl PiClient {
                 .as_nanos(),
             NEXT_STATUS_TOKEN.fetch_add(1, Ordering::Relaxed)
         );
-        let mut command = std::process::Command::new(bin);
+        let mut command = managed_pi_command(bin)?;
         // `--approve` grants *project trust* (load project-local settings,
         // extensions, and skills) — it is not tool-call approval. Only the
         // explicit trust-aware spawn entry point may grant it; every other
@@ -344,7 +344,7 @@ impl PiClient {
     ) -> Result<Self> {
         let script = crate::remote::launch_script(target, launch)?;
         let args = crate::remote::ssh_args(target, &script, password.is_some());
-        let mut command = std::process::Command::new(ssh_bin);
+        let mut command = managed_pi_command(ssh_bin)?;
         command
             .args(&args)
             .stdin(Stdio::piped())
@@ -724,6 +724,21 @@ fn terminate_tree(pid: u32) {
 /// by `std`, which is why the flashing window shows a command prompt. Call
 /// this on a [`std::process::Command`] before spawning; it is a no-op on
 /// non-Windows targets.
+/// Opt in at desktop launch. Preserve the Pi/SSH argv, cwd, and stdio
+/// contract so the same RPC reader and Orbit permissions remain in use.
+fn managed_pi_command(program: &str) -> Result<std::process::Command> {
+    match std::env::var_os("ORBIT_REMOTE_CONTROL_BIN") {
+        Some(path) if !path.is_empty() => {
+            let path = PathBuf::from(path);
+            anyhow::ensure!(path.is_absolute(), "ORBIT_REMOTE_CONTROL_BIN must be an absolute path");
+            let mut command = std::process::Command::new(path);
+            command.args(["bridge", "--", program]);
+            Ok(command)
+        }
+        _ => Ok(std::process::Command::new(program)),
+    }
+}
+
 pub fn hide_console(command: &mut std::process::Command) {
     #[cfg(windows)]
     {
