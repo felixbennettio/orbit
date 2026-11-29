@@ -49,6 +49,45 @@ jobs:
           path: ${{ runner.temp }}/service
           if-no-files-found: error
 
+  orbit-compatibility:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.24.x'
+          cache: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+      - name: Exercise Orbit's RPC client and real Pi through the daemon
+        run: |
+          npm install --prefix "$RUNNER_TEMP/orbit-runtime" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.6.1
+          export PI_BIN="$RUNNER_TEMP/orbit-runtime/node_modules/.bin/pi"
+          export ORBIT_REMOTE_CONTROL_BIN="$RUNNER_TEMP/orbit-remote"
+          export ORBIT_REMOTE_SMOKE_WORKSPACE="$RUNNER_TEMP/orbit-remote-workspace"
+          export PI_CODING_AGENT_DIR="$RUNNER_TEMP/orbit-agent"
+          mkdir -p "$ORBIT_REMOTE_SMOKE_WORKSPACE"
+          (cd remote-control && go build -o "$ORBIT_REMOTE_CONTROL_BIN" .)
+          export ORBIT_REMOTE_BRIDGE_TOKEN="$($ORBIT_REMOTE_CONTROL_BIN token)"
+          export ORBIT_REMOTE_TOKEN="$($ORBIT_REMOTE_CONTROL_BIN token)"
+          echo "::add-mask::$ORBIT_REMOTE_BRIDGE_TOKEN"
+          echo "::add-mask::$ORBIT_REMOTE_TOKEN"
+          "$ORBIT_REMOTE_CONTROL_BIN" serve &
+          service_pid=$!
+          trap 'kill "$service_pid"' EXIT
+          for attempt in {1..20}; do
+            if curl --fail --silent -H "Authorization: Bearer $ORBIT_REMOTE_TOKEN" http://127.0.0.1:47620/v1/sessions >/dev/null; then break; fi
+            sleep 0.5
+          done
+          cargo test --locked -p orbit-rpc --test live_remote_control -- --nocapture
+          curl --fail --silent -H "Authorization: Bearer $ORBIT_REMOTE_TOKEN" http://127.0.0.1:47620/v1/sessions \
+            | jq -e '.sessions | length == 1 and (.[0].active == false)'
+
   ios:
     runs-on: macos-26
     timeout-minutes: 25
