@@ -1493,13 +1493,16 @@ mod tests {
     fn editor_patch_preserves_absence_secrets_and_model_metadata() {
         let path = temp_models("editor-patch");
         let before = serde_json::json!({"providers": {"p": {
+            "baseUrl": "https://example.invalid/v1", "api": "openai-completions",
             "apiKey": "$TOKEN", "headers": {"X-Key": "!command"}, "future": true,
             "models": [{"id": "m", "contextWindow": 4096, "future": 1}],
             "modelOverrides": {"catalog": {"headers": {"X-Key": "$TOKEN"}}}
         }}});
         std::fs::write(&path, before.to_string()).unwrap();
-        let mut changes = ProviderChanges::default();
-        changes.model_ids = Some(vec!["m".into(), "fetched".into()]);
+        let mut changes = ProviderChanges {
+            model_ids: Some(vec!["m".into(), "fetched".into()]),
+            ..ProviderChanges::default()
+        };
         changes.models.insert(
             "m".into(),
             Map::from_iter([("reasoning".into(), Value::Bool(false))]),
@@ -1511,7 +1514,11 @@ mod tests {
         write_provider_changes_at(&path, "p", changes).unwrap();
         let root = read_root_at(&path).unwrap();
         let entry = &root["providers"]["p"];
-        assert!(entry.get("api").is_none());
+        assert_eq!(entry["api"], "openai-completions");
+        assert_eq!(entry["baseUrl"], "https://example.invalid/v1");
+        assert!(entry["models"][0].get("api").is_none());
+        assert!(entry["models"][0].get("baseUrl").is_none());
+        assert!(entry["models"][0].get("maxTokens").is_none());
         assert_eq!(entry["apiKey"], "$TOKEN");
         assert_eq!(entry["headers"], before["providers"]["p"]["headers"]);
         assert_eq!(entry["future"], true);
