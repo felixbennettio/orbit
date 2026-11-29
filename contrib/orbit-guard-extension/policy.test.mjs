@@ -270,7 +270,7 @@ test("defaultAction is the table the mode defaults implement", () => {
   for (const mode of MODES) {
     for (const [kind, tool] of Object.entries(sample)) {
       assert.equal(classify(tool), kind, tool);
-      assert.equal(decide(mode, tool), defaultAction(mode, kind), `${mode}/${kind}`);
+      assert.equal(decide(mode, tool, [], { isBuiltin: () => kind === "read" }), defaultAction(mode, kind), `${mode}/${kind}`);
     }
   }
 });

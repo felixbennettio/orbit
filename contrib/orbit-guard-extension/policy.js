@@ -207,9 +207,12 @@ export function decide(mode, toolName, allowlist = [], options = {}) {
   if (kind === "delegate") return "allow";
   const resolved = normalizeMode(mode);
   if (grantable(name) && allowlist.includes(name)) return "allow";
-  // Exact inspection forms only. General shell parsing and repo-defined helpers
-  // should not be used as proof that an arbitrary command only observes.
-  if (resolved === "auto-review" && name === "bash" && VERIFIED_INSPECTIONS.has(options.input?.command)) return "allow";
+  // Only a core tool verified through Pi's registry gets a default exemption.
+  // Exact inspection forms only: arbitrary shell commands are unverified.
+  if (resolved === "auto-review") {
+    if (kind === "read") return options.isBuiltin?.() ? "allow" : "ask";
+    if (name === "bash" && VERIFIED_INSPECTIONS.has(options.input?.command) && options.isBuiltin?.()) return "allow";
+  }
   return defaultAction(resolved, kind);
 }
 

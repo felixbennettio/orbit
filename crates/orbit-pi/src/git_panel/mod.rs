@@ -1381,8 +1381,12 @@ impl GitPanel {
                     }
                     Err(err) => {
                         panel.changes_error = Some(err);
+                        panel.staged.clear();
+                        panel.unstaged.clear();
                         panel.git_operation = None;
                         panel.conflicts.clear();
+                        panel.install_review_actions(cx);
+                        panel.install_review_section_actions(cx);
                     }
                 }
                 cx.notify();
@@ -2117,7 +2121,11 @@ impl GitPanel {
             list = list.child(
                 picker_entry(div(), &theme)
                     .text_color(theme.text_muted)
-                    .child(tr!("git_panel.no_matching_branches")),
+                    .child(if needle.is_empty() {
+                        tr!("git_panel.no_branches")
+                    } else {
+                        tr!("git_panel.no_matching_branches")
+                    }),
             );
         } else {
             list = list.child(branch_section_label(
@@ -4822,6 +4830,17 @@ impl GitPanel {
             .min_h_0()
             .flex()
             .flex_col()
+            .children(self.changes_error.as_ref().map(|error| {
+                div()
+                    .mx(DynamicSpacing::Base08.px(&theme))
+                    .my(DynamicSpacing::Base04.px(&theme))
+                    .child(
+                        Banner::new(BannerTone::Error)
+                            .title(tr!("sidepane.changes_unavailable"))
+                            .detail(error.clone())
+                            .render(&theme),
+                    )
+            }))
             .child(self.review.clone())
             .child(self.commit_bar(theme, cx))
             .into_any_element()
@@ -7998,11 +8017,24 @@ impl GitPanel {
                 ));
             }
         }
-        if locals.is_empty() && remotes.is_empty() && recent.is_empty() {
+        let unborn = current
+            .as_deref()
+            .filter(|name| !self.has_commits && matches(name));
+        if let Some(branch) = unborn {
             list = list.child(
                 picker_entry(div(), &theme)
                     .text_color(theme.text_muted)
-                    .child(tr!("git_panel.no_matching_branches")),
+                    .child(tr!("git_panel.unborn_branch", branch = branch)),
+            );
+        } else if locals.is_empty() && remotes.is_empty() && recent.is_empty() {
+            list = list.child(
+                picker_entry(div(), &theme)
+                    .text_color(theme.text_muted)
+                    .child(if needle.is_empty() {
+                        tr!("git_panel.no_branches")
+                    } else {
+                        tr!("git_panel.no_matching_branches")
+                    }),
             );
         }
 

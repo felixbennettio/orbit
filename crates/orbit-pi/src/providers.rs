@@ -107,33 +107,114 @@ fn read_custom_at(path: &Path) -> Result<Vec<CustomProvider>, String> {
     Ok(out)
 }
 
-/// Write (or update) one provider entry, preserving every other key in the
-/// file. An empty `model_ids` removes the `models` key, which returns a
-/// built-in provider to pi's catalog and drops any previously saved override.
-/// Custom providers require at least one model id, so the caller rejects an
-/// empty list before reaching here.
-///
-/// An empty `api_key` keeps whatever key the file already had, so re-saving
-/// a provider never wipes a stored secret.
-pub(crate) fn write_provider(
-    id: &str,
-    name: Option<&str>,
-    base_url: &str,
-    api: &str,
-    api_key: Option<&str>,
-    model_ids: &[String],
-) -> Result<(), String> {
-    write_provider_at(
-        &models_json_path(),
-        id,
-        name,
-        base_url,
-        api,
-        api_key,
-        model_ids,
-    )
+/// A saved endpoint can carry credentials in userinfo, a query, or a fragment.
+/// Keep the original on disk and expose only a stored-value marker in the editor.
+pub(crate) fn editor_url_is_hidden(value: &str) -> bool {
+    !value.is_empty()
+        && url::Url::parse(value).map_or(true, |url| {
+            !url.username().is_empty()
+                || url.password().is_some()
+                || url.query().is_some()
+                || url.fragment().is_some()
+        })
 }
 
+pub(crate) fn valid_editor_url(value: &str) -> bool {
+    (value.starts_with("http://") || value.starts_with("https://"))
+        && url::Url::parse(value).is_ok_and(|url| url.has_host())
+}
+
+/// The editor's snapshot includes schema fields but never credential values.
+#[derive(Default)]
+pub(crate) struct ProviderDetails {
+    pub(crate) provider: Map<String, Value>,
+    pub(crate) models: Map<String, Value>,
+    pub(crate) overrides: Map<String, Value>,
+}
+
+pub(crate) fn read_provider_details(id: &str) -> Result<ProviderDetails, String> {
+    read_provider_details_at(&models_json_path(), id)
+}
+
+fn read_provider_details_at(path: &Path, id: &str) -> Result<ProviderDetails, String> {
+    fn safe_fields(value: &Value, fields: &[&str]) -> Map<String, Value> {
+        fields
+            .iter()
+            .filter_map(|&key| {
+                let value = value.get(key)?;
+                Some((
+                    key.to_owned(),
+                    match key {
+                        "headers" => Value::Bool(true),
+                        "baseUrl" if value.as_str().is_none_or(editor_url_is_hidden) => {
+                            Value::Null
+                        }
+                        _ => value.clone(),
+                    },
+                ))
+            })
+            .collect()
+    }
+    const MODEL_FIELDS: &[&str] = &[
+        "name",
+        "contextWindow",
+        "maxTokens",
+        "input",
+        "reasoning",
+        "api",
+        "baseUrl",
+        "thinkingLevelMap",
+        "inputLimits",
+        "cost",
+        "promptCache",
+        "samplingParams",
+        "samplingParamsByThinkingLevel",
+        "headers",
+        "compat",
+    ];
+    let root = read_root_at(path)?;
+    let Some(entry) = root.get("providers").and_then(|value| value.get(id)) else {
+        return Ok(ProviderDetails::default());
+    };
+    Ok(ProviderDetails {
+        provider: safe_fields(entry, &["authHeader", "headers", "compat", "oauth"]),
+        models: entry
+            .get("models")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|model| {
+                Some((
+                    model.get("id")?.as_str()?.to_owned(),
+                    Value::Object(safe_fields(model, MODEL_FIELDS)),
+                ))
+            })
+            .collect(),
+        overrides: entry
+            .get("modelOverrides")
+            .and_then(Value::as_object)
+            .into_iter()
+            .flatten()
+            .map(|(id, model)| (id.clone(), Value::Object(safe_fields(model, MODEL_FIELDS))))
+            .collect(),
+    })
+}
+
+/// Sparse edits. Missing keys leave the current file alone; null removes a setting.
+#[derive(Default)]
+pub(crate) struct ProviderChanges {
+    pub(crate) fields: Map<String, Value>,
+    pub(crate) model_ids: Option<Vec<String>>,
+    pub(crate) model_renames: std::collections::BTreeMap<String, String>,
+    pub(crate) models: std::collections::BTreeMap<String, Map<String, Value>>,
+    pub(crate) overrides: std::collections::BTreeMap<String, Map<String, Value>>,
+}
+
+pub(crate) fn write_provider_changes(id: &str, changes: ProviderChanges) -> Result<(), String> {
+    write_provider_changes_at(&models_json_path(), id, changes)
+}
+
+#[cfg(test)]
 fn write_provider_at(
     path: &Path,
     id: &str,
@@ -142,6 +223,35 @@ fn write_provider_at(
     api: &str,
     api_key: Option<&str>,
     model_ids: &[String],
+) -> Result<(), String> {
+    let mut changes = ProviderChanges {
+        model_ids: Some(model_ids.to_vec()),
+        ..Default::default()
+    };
+    for (key, value) in [
+        ("name", name.unwrap_or_default()),
+        ("baseUrl", base_url),
+        ("api", api),
+    ] {
+        changes.fields.insert(
+            key.into(),
+            if value.trim().is_empty() {
+                Value::Null
+            } else {
+                Value::from(value.trim())
+            },
+        );
+    }
+    if let Some(key) = api_key.map(str::trim).filter(|key| !key.is_empty()) {
+        changes.fields.insert("apiKey".into(), Value::from(key));
+    }
+    write_provider_changes_at(path, id, changes)
+}
+
+fn write_provider_changes_at(
+    path: &Path,
+    id: &str,
+    changes: ProviderChanges,
 ) -> Result<(), String> {
     let id = id.trim();
     if id.is_empty() {
@@ -157,64 +267,117 @@ fn write_provider_at(
         .as_object_mut()
         .ok_or_else(|| tr!("providers.models_json_providers_not_object"))?;
 
-    let existing = providers.get(id).and_then(Value::as_object).cloned();
-    let mut entry = existing.clone().unwrap_or_default();
-
-    match name.map(str::trim).filter(|name| !name.is_empty()) {
-        Some(name) => {
-            entry.insert("name".into(), Value::String(name.to_string()));
+    if changes.fields.is_empty()
+        && changes.model_ids.is_none()
+        && changes.model_renames.is_empty()
+        && changes.models.is_empty()
+        && changes.overrides.is_empty()
+    {
+        return Ok(());
+    }
+    fn patch(entry: &mut Map<String, Value>, fields: Map<String, Value>) {
+        for (key, value) in fields {
+            if value.is_null() {
+                entry.remove(&key);
+            } else {
+                entry.insert(key, value);
+            }
         }
-        None => {
-            entry.remove("name");
-        }
     }
-    if base_url.trim().is_empty() {
-        entry.remove("baseUrl");
-    } else {
-        entry.insert("baseUrl".into(), Value::String(base_url.trim().to_string()));
-    }
-    if api.trim().is_empty() {
-        entry.remove("api");
-    } else {
-        entry.insert("api".into(), Value::String(api.trim().to_string()));
-    }
-    match api_key {
-        Some(key) if !key.trim().is_empty() => {
-            entry.insert("apiKey".into(), Value::String(key.trim().to_string()));
-        }
-        // Blank field: keep the stored key if one exists, otherwise leave it out.
-        _ => {}
-    }
-    if model_ids.is_empty() {
-        // An empty list means "use pi's built-in models", so drop the key
-        // instead of keeping a stale override the user just cleared.
-        entry.remove("models");
-    } else {
-        let models: Vec<Value> = model_ids
-            .iter()
-            .map(|model_id| {
-                // Preserve the existing model object (contextWindow, compat,
-                // cost…) when only the id matches; otherwise start minimal.
-                existing
-                    .as_ref()
-                    .and_then(|entry| entry.get("models"))
-                    .and_then(Value::as_array)
-                    .and_then(|models| {
-                        models.iter().find(|model| {
-                            model.get("id").and_then(Value::as_str) == Some(model_id.as_str())
+    let mut entry = providers
+        .get(id)
+        .and_then(Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    patch(&mut entry, changes.fields);
+    if let Some(model_ids) = changes.model_ids {
+        if model_ids.is_empty() {
+            entry.remove("models");
+        } else {
+            let existing = entry.get("models").and_then(Value::as_array);
+            let models = model_ids
+                .into_iter()
+                .map(|id| {
+                    existing
+                        .and_then(|models| {
+                            models.iter().find(|model| {
+                                model.get("id").and_then(Value::as_str) == Some(id.as_str())
+                            })
                         })
-                    })
-                    .cloned()
-                    .unwrap_or_else(|| {
-                        let mut model = Map::new();
-                        model.insert("id".into(), Value::String(model_id.clone()));
-                        Value::Object(model)
-                    })
-            })
-            .collect();
-        entry.insert("models".into(), Value::Array(models));
+                        .cloned()
+                        .unwrap_or_else(|| serde_json::json!({ "id": id }))
+                })
+                .collect();
+            entry.insert("models".into(), Value::Array(models));
+        }
+    }
+    if let Some(models) = entry.get_mut("models").and_then(Value::as_array_mut) {
+        for model in models {
+            if let Some(fields) = model
+                .get("id")
+                .and_then(Value::as_str)
+                .and_then(|id| changes.models.get(id))
+            {
+                if let Some(model) = model.as_object_mut() {
+                    patch(model, fields.clone());
+                }
+            }
+        }
+    }
+    if !changes.overrides.is_empty() {
+        let overrides = entry
+            .entry("modelOverrides")
+            .or_insert_with(|| Value::Object(Map::new()));
+        let overrides = overrides
+            .as_object_mut()
+            .ok_or_else(|| tr!("errors.models_json_invalid", error = "modelOverrides"))?;
+        for (id, fields) in changes.overrides {
+            let model = overrides
+                .entry(id.clone())
+                .or_insert_with(|| Value::Object(Map::new()));
+            let model = model
+                .as_object_mut()
+                .ok_or_else(|| tr!("errors.models_json_invalid", error = "modelOverrides"))?;
+            patch(model, fields);
+            if model.is_empty() {
+                overrides.remove(&id);
+            }
+        }
+        if overrides.is_empty() {
+            entry.remove("modelOverrides");
+        }
     }
 
+    for (old, new) in changes.model_renames {
+        let models = entry
+            .get_mut("models")
+            .and_then(Value::as_array_mut)
+            .ok_or_else(|| invalid_model_id(&old))?;
+        if models.iter().any(|model| model.get("id").and_then(Value::as_str) == Some(&new)) {
+            return Err(invalid_model_id(&new));
+        }
+        let model = models
+            .iter_mut()
+            .find(|model| model.get("id").and_then(Value::as_str) == Some(&old))
+            .and_then(Value::as_object_mut)
+            .ok_or_else(|| invalid_model_id(&old))?;
+        model.insert("id".into(), Value::String(new.clone()));
+        if let Some(overrides) = entry.get_mut("modelOverrides") {
+            let overrides = overrides
+                .as_object_mut()
+                .ok_or_else(|| tr!("errors.models_json_invalid", error = "modelOverrides"))?;
+            if overrides.contains_key(&new) {
+                return Err(invalid_model_id(&new));
+            }
+            if let Some(fields) = overrides.remove(&old) {
+                overrides.insert(new, fields);
+            }
+        }
+    }
+
+    if !entry.is_empty() {
+        validate_provider_entry(id, &entry)?;
+    }
     if entry.is_empty() {
         // Nothing left to say about this provider — drop the key rather than
         // leaving an empty object behind.
@@ -223,6 +386,40 @@ fn write_provider_at(
         providers.insert(id.to_string(), Value::Object(entry));
     }
     write_root_at(path, &root)
+}
+
+pub(crate) fn invalid_model_id(id: &str) -> String {
+    tr!("settings.provider_model_invalid", id = id, field = tr!("settings.provider_model_id"))
+}
+
+fn validate_provider_entry(id: &str, entry: &Map<String, Value>) -> Result<(), String> {
+    let has_text = |value: Option<&Value>| value.and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+    let has_url = has_text(entry.get("baseUrl"));
+    let models = entry.get("models").and_then(Value::as_array);
+    if entry.contains_key("oauth") && !has_url {
+        return Err(tr!("settings.base_url_required"));
+    }
+    if !has_url
+        && !has_text(entry.get("apiKey"))
+        && !["headers", "compat", "oauth", "authHeader"].iter().any(|key| entry.contains_key(*key))
+        && models.is_none_or(Vec::is_empty)
+        && entry.get("modelOverrides").and_then(Value::as_object).is_none_or(Map::is_empty)
+    {
+        return Err(tr!("settings.provider_config_required"));
+    }
+    // Pi resolves definitions before extension models. Only the built-in
+    // catalog can supply an endpoint to a definition in models.json.
+    if builtin(id).is_none() {
+        for model in models.into_iter().flatten() {
+            if !has_url && !has_text(model.get("baseUrl")) {
+                return Err(tr!("settings.base_url_required"));
+            }
+            if !has_text(entry.get("api")) && !has_text(model.get("api")) {
+                return Err(tr!("settings.provider_api_required"));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Remove a provider entry. Removing a built-in override restores pi's own
@@ -987,22 +1184,44 @@ pub(crate) fn parse_model_ids(body: &Value) -> Vec<String> {
     ids
 }
 
-/// The editor's model field after a fetch: the ids already typed stay first
-/// and in their order, followed by every fetched id not yet listed, one per
-/// line — so a fetch only ever adds, and pruning stays the user's choice.
-pub(crate) fn merge_model_ids(existing: &str, fetched: &[String]) -> String {
-    let mut ids: Vec<String> = existing
-        .split(['\n', ','])
+/// One ID per line so punctuation belongs to the ID. Quote only IDs whose
+/// whitespace or leading quote would otherwise make the display ambiguous.
+pub(crate) fn format_editor_model_ids(ids: &[String]) -> String {
+    ids.iter()
+        .map(|id| {
+            if id.trim() != id || id.contains(['\r', '\n']) || id.starts_with('"') {
+                Value::String(id.clone()).to_string()
+            } else {
+                id.clone()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+pub(crate) fn editor_model_ids(existing: &str) -> Vec<String> {
+    existing
+        .lines()
         .map(str::trim)
         .filter(|id| !id.is_empty())
-        .map(str::to_owned)
-        .collect();
+        .map(|id| {
+            if id.starts_with('"') {
+                if let Ok(decoded) = serde_json::from_str::<String>(id) {
+                    return decoded;
+                }
+            }
+            id.to_owned()
+        })
+        .collect()
+}
+
+pub(crate) fn merge_model_ids(mut ids: Vec<String>, fetched: &[String]) -> Vec<String> {
     for id in fetched {
         if !ids.contains(id) {
             ids.push(id.clone());
         }
     }
-    ids.join("\n")
+    ids
 }
 
 /// Ask a custom provider for its model list. Blocking: run it off the UI
@@ -1015,12 +1234,16 @@ pub(crate) fn fetch_model_ids(
 ) -> Result<Vec<String>, String> {
     let client = reqwest::blocking::Client::builder()
         .timeout(std::time::Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|err| err.to_string())?;
     let mut request = client
         .get(url)
         .header("User-Agent", concat!("Orbit/", env!("CARGO_PKG_VERSION")));
-    if let Some(key) = key.map(str::trim).filter(|key| !key.is_empty()) {
+    if let Some(key) = key
+        .map(str::trim)
+        .filter(|key| !key.is_empty() && !key.starts_with(['$', '!']))
+    {
         request = if api == "anthropic-messages" {
             request
                 .header("x-api-key", key)
@@ -1029,7 +1252,9 @@ pub(crate) fn fetch_model_ids(
             request.bearer_auth(key)
         };
     }
-    let response = request.send().map_err(|err| err.to_string())?;
+    let response = request
+        .send()
+        .map_err(|err| err.without_url().to_string())?;
     let status = response.status();
     if !status.is_success() {
         return Err(status.to_string());
@@ -1262,6 +1487,47 @@ mod tests {
 
         remove_provider_at(&path, "my-gateway").unwrap();
         assert!(read_custom_at(&path).unwrap().is_empty());
+    }
+
+    #[test]
+    fn editor_patch_preserves_absence_secrets_and_model_metadata() {
+        let path = temp_models("editor-patch");
+        let before = serde_json::json!({"providers": {"p": {
+            "apiKey": "$TOKEN", "headers": {"X-Key": "!command"}, "future": true,
+            "models": [{"id": "m", "contextWindow": 4096, "future": 1}],
+            "modelOverrides": {"catalog": {"headers": {"X-Key": "$TOKEN"}}}
+        }}});
+        std::fs::write(&path, before.to_string()).unwrap();
+        let mut changes = ProviderChanges::default();
+        changes.model_ids = Some(vec!["m".into(), "fetched".into()]);
+        changes.models.insert(
+            "m".into(),
+            Map::from_iter([("reasoning".into(), Value::Bool(false))]),
+        );
+        changes.overrides.insert(
+            "catalog".into(),
+            Map::from_iter([("maxTokens".into(), Value::from(2048))]),
+        );
+        write_provider_changes_at(&path, "p", changes).unwrap();
+        let root = read_root_at(&path).unwrap();
+        let entry = &root["providers"]["p"];
+        assert!(entry.get("api").is_none());
+        assert_eq!(entry["apiKey"], "$TOKEN");
+        assert_eq!(entry["headers"], before["providers"]["p"]["headers"]);
+        assert_eq!(entry["future"], true);
+        assert_eq!(entry["models"][0]["future"], 1);
+        assert_eq!(entry["models"][0]["contextWindow"], 4096);
+        assert_eq!(entry["models"][0]["reasoning"], false);
+        assert_eq!(entry["models"][1], serde_json::json!({"id": "fetched"}));
+        assert_eq!(
+            entry["modelOverrides"]["catalog"]["headers"]["X-Key"],
+            "$TOKEN"
+        );
+        assert_eq!(entry["modelOverrides"]["catalog"]["maxTokens"], 2048);
+        let snapshot = read_provider_details_at(&path, "p").unwrap();
+        assert_eq!(snapshot.provider["headers"], true);
+        assert!(snapshot.provider.get("apiKey").is_none());
+        assert_eq!(snapshot.overrides["catalog"]["headers"], true);
     }
 
     #[test]

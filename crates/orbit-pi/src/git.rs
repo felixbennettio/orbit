@@ -7,7 +7,7 @@
 
 use std::collections::HashMap;
 use std::collections::HashSet;
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -415,34 +415,175 @@ fn command_error(output: &Output) -> String {
 
 // ── Review diff collection ─────────────────────────────────────────────────
 
+/// Paths whose worktree contents are unavailable without fetching from a file
+/// provider. Git may read even tracked files when their stat cache is stale.
+#[derive(Default)]
+struct DatalessPaths {
+    tracked: Vec<OsString>,
+    untracked: Vec<OsString>,
+}
+
+impl DatalessPaths {
+    fn scan(cwd: &Path, root: &Path) -> anyhow::Result<Self> {
+        #[cfg(target_os = "macos")]
+        {
+            use std::os::unix::ffi::OsStrExt;
+
+            let candidates = |kind| -> anyhow::Result<Vec<OsString>> {
+                let mut git = command(cwd);
+                git.args([
+                    "-c",
+                    "core.fsmonitor=false",
+                    "ls-files",
+                    "-z",
+                    "--full-name",
+                    kind,
+                ]);
+                if kind == "--others" {
+                    git.arg("--exclude-standard");
+                }
+                let output = git.output()?;
+                if !output.status.success() {
+                    bail!("{}", command_error(&output));
+                }
+                let mut paths = Vec::new();
+                for raw in output
+                    .stdout
+                    .split(|byte| *byte == 0)
+                    .filter(|path| !path.is_empty())
+                {
+                    let path = OsStr::from_bytes(raw);
+                    if worktree_path_is_dataless(root, Path::new(path))? {
+                        paths.push(path.to_owned());
+                    }
+                }
+                paths.sort_unstable();
+                paths.dedup();
+                Ok(paths)
+            };
+            Ok(Self {
+                tracked: candidates("--cached")?,
+                untracked: candidates("--others")?,
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (cwd, root);
+            Ok(Self::default())
+        }
+    }
+
+    fn worktree_pathspecs(&self) -> Vec<OsString> {
+        std::iter::once(OsString::from("."))
+            .chain(
+                self.tracked
+                    .iter()
+                    .chain(&self.untracked)
+                    .map(|path| literal_pathspec(":(top,literal,exclude)", path)),
+            )
+            .collect()
+    }
+}
+
+fn literal_pathspec(prefix: &str, path: &OsStr) -> OsString {
+    let mut spec = OsString::from(prefix);
+    spec.push(path);
+    spec
+}
+
+#[cfg(target_os = "macos")]
+fn worktree_path_is_dataless(root: &Path, path: &Path) -> std::io::Result<bool> {
+    use std::os::unix::ffi::OsStrExt;
+
+    // Darwin's sys/stat.h. Check every component so lstat never traverses a
+    // dataless directory or follows an intermediate worktree symlink.
+    const SF_DATALESS: u32 = 0x4000_0000;
+    let mut full = root.to_path_buf();
+    for component in path.components() {
+        full.push(component);
+        let c_path = std::ffi::CString::new(full.as_os_str().as_bytes())?;
+        let mut stat = std::mem::MaybeUninit::<libc::stat>::uninit();
+        // SAFETY: c_path is NUL-terminated and stat points to writable storage.
+        if unsafe { libc::lstat(c_path.as_ptr(), stat.as_mut_ptr()) } != 0 {
+            let error = std::io::Error::last_os_error();
+            return if error.kind() == std::io::ErrorKind::NotFound
+                || error.raw_os_error() == Some(libc::ENOTDIR)
+            {
+                Ok(false)
+            } else {
+                Err(error)
+            };
+        }
+        // SAFETY: successful lstat initialized the output.
+        let stat = unsafe { stat.assume_init() };
+        if stat.st_flags & SF_DATALESS != 0 {
+            return Ok(true);
+        }
+        if stat.st_mode & libc::S_IFMT == libc::S_IFLNK {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
 /// Collect the workspace changes for `source` and parse them for render.
 pub fn collect_review_diff(
     cwd: &Path,
     source: Source,
     session: Option<&str>,
 ) -> Result<ReviewDiff, String> {
-    collect_review_diff_inner(cwd, source, session).map_err(|err| err.to_string())
+    collect_review_preview(cwd, source, session).map(|(diff, _)| diff)
 }
 
-fn collect_review_diff_inner(
+/// The second value reports worktree paths omitted from this preview.
+pub fn collect_review_preview(
     cwd: &Path,
     source: Source,
     session: Option<&str>,
-) -> anyhow::Result<ReviewDiff> {
-    ensure_repository(cwd)?;
-    let (from, to) = resolve_range(cwd, source, session)?;
-    let numstat = diff_output(cwd, &from, &to, &["--numstat"])?;
-    let hydrated = diff_output(cwd, &from, &to, &["--unified=2147483647"])?;
+) -> Result<(ReviewDiff, bool), String> {
+    (|| {
+        ensure_repository(cwd)?;
+        let mut skipped = DatalessPaths::default();
+        if cfg!(target_os = "macos")
+            && matches!(
+                source,
+                Source::Uncommitted | Source::Unstaged | Source::Branch
+            )
+        {
+            let root = working_tree_root(cwd).map_err(|err| anyhow!("{err}"))?;
+            skipped = DatalessPaths::scan(cwd, &root)?;
+        }
+        collect_review_diff_with_paths(cwd, source, session, &skipped)
+    })()
+    .map_err(|err: anyhow::Error| err.to_string())
+}
+
+fn collect_review_diff_with_paths(
+    cwd: &Path,
+    source: Source,
+    session: Option<&str>,
+    skipped: &DatalessPaths,
+) -> anyhow::Result<(ReviewDiff, bool)> {
+    let paths = skipped.worktree_pathspecs();
+    let (from, to) = resolve_range(cwd, source, session, &paths)?;
+    let numstat = diff_output_paths(cwd, &from, &to, &["--numstat"], &paths)?;
+    let hydrated = diff_output_paths(cwd, &from, &to, &["--unified=2147483647"], &paths)?;
     let (patch, complete_context) = if hydrated.len() <= MAX_HYDRATED_PATCH_BYTES {
         (hydrated, true)
     } else {
-        (diff_output(cwd, &from, &to, &["--unified=3"])?, false)
+        (
+            diff_output_paths(cwd, &from, &to, &["--unified=3"], &paths)?,
+            false,
+        )
     };
-    Ok(ReviewDiff {
-        numstat,
-        patch,
-        complete_context,
-    })
+    Ok((
+        ReviewDiff {
+            numstat,
+            patch,
+            complete_context,
+        },
+        paths.len() > 1,
+    ))
 }
 
 /// Build the card from the same checkpoint diff that Review displays.
@@ -500,6 +641,7 @@ fn resolve_range(
     cwd: &Path,
     source: Source,
     session: Option<&str>,
+    paths: &[OsString],
 ) -> anyhow::Result<(String, String)> {
     let head = head_or_empty(cwd);
     Ok(match source {
@@ -520,11 +662,17 @@ fn resolve_range(
                 .ok_or_else(|| anyhow!("the turn's ending checkpoint is unavailable"))?;
             (from, to)
         }
-        Source::Uncommitted => (head, checkpoint::capture_worktree_commit(cwd)?),
-        Source::Unstaged => (index_tree(cwd)?, checkpoint::capture_worktree_commit(cwd)?),
+        Source::Uncommitted => (head, checkpoint::capture_worktree_preview(cwd, paths)?),
+        Source::Unstaged => (
+            index_tree(cwd)?,
+            checkpoint::capture_worktree_preview(cwd, paths)?,
+        ),
         Source::Staged => (head, index_tree(cwd)?),
         Source::Committed => (branch_base(cwd), head_or_empty(cwd)),
-        Source::Branch => (branch_base(cwd), checkpoint::capture_worktree_commit(cwd)?),
+        Source::Branch => (
+            branch_base(cwd),
+            checkpoint::capture_worktree_preview(cwd, paths)?,
+        ),
         Source::AllChanges => {
             bail!("all changes are read from the conversation, not Git")
         }
@@ -610,16 +758,12 @@ fn head_or_empty(cwd: &Path) -> String {
     checkpoint::resolve(cwd, "HEAD").unwrap_or_else(|| EMPTY_TREE.to_owned())
 }
 
-fn diff_output(cwd: &Path, from: &str, to: &str, modes: &[&str]) -> anyhow::Result<String> {
-    diff_output_paths(cwd, from, to, modes, &["."])
-}
-
 fn diff_output_paths(
     cwd: &Path,
     from: &str,
     to: &str,
     modes: &[&str],
-    paths: &[&str],
+    paths: &[OsString],
 ) -> anyhow::Result<String> {
     let output = command(cwd)
         .args([
@@ -715,92 +859,183 @@ impl StatusRow {
     }
 }
 
-/// Changed files with per-file line deltas. Staged and unstaged counts come
-/// from separate `--numstat` runs; untracked files are counted from disk.
+/// Changed files with per-file line deltas. Dataless worktree contents are
+/// excluded from reads, but staged and untracked paths remain visible.
 pub fn status_rows(cwd: &Path) -> Result<Vec<StatusRow>, String> {
-    // Raw (untrimmed) output: `run_git` trims the whole stdout, which would eat
-    // the leading space of the first porcelain line (" M path" → "M path") and
-    // misread an unstaged edit as staged, with a path missing its first
-    // character. `run_git_ok` keeps the output verbatim.
+    let root = working_tree_root(cwd)?;
+    let paths = DatalessPaths::scan(&root, &root).map_err(|err| err.to_string())?;
+    status_rows_with_paths(&root, &paths).map_err(|err| err.to_string())
+}
+
+fn status_rows_with_paths(cwd: &Path, skipped: &DatalessPaths) -> anyhow::Result<Vec<StatusRow>> {
+    let paths = skipped.worktree_pathspecs();
     let out = run_git_ok(
         cwd,
         [
             "-c",
-            "core.quotePath=false",
+            "core.fsmonitor=false",
             "status",
             "--porcelain",
+            "-z",
             "--untracked-files=all",
-        ],
-    )
-    .map_err(|err| err.to_string())?;
-    let unstaged_stats = numstat_map(cwd, false);
-    let staged_stats = numstat_map(cwd, true);
+            "--",
+        ]
+        .into_iter()
+        .map(OsStr::new)
+        .chain(paths.iter().map(OsString::as_os_str)),
+    )?;
+    let unstaged_stats = numstat_map(cwd, false, &paths)?;
+    let staged_stats = numstat_map(cwd, true, &[])?;
     let mut rows = Vec::new();
-    for line in out.lines() {
-        let bytes = line.as_bytes();
-        if bytes.len() < 3 {
+    let mut records = out.split_terminator('\0');
+    while let Some(record) = records.next() {
+        let [index, worktree, b' ', ..] = record.as_bytes() else {
             continue;
-        }
-        let index = bytes[0] as char;
-        let worktree = bytes[1] as char;
-        if index == '!' {
-            continue;
-        }
-        let rest = &line[3..];
-        let (path, orig_path) = match rest.split_once(" -> ") {
-            Some((from, to)) => (to.to_string(), Some(from.to_string())),
-            None => (rest.to_string(), None),
         };
-        let (staged_additions, staged_deletions) =
-            staged_stats.get(&path).copied().unwrap_or((0, 0));
-        let (unstaged_additions, unstaged_deletions) = if index == '?' {
-            (untracked_line_count(cwd, &path), 0)
-        } else {
-            unstaged_stats.get(&path).copied().unwrap_or((0, 0))
-        };
+        let (index, worktree) = (char::from(*index), char::from(*worktree));
+        // The NUL-delimited porcelain format puts the destination first.
+        let orig_path = (matches!(index, 'R' | 'C') || matches!(worktree, 'R' | 'C'))
+            .then(|| records.next().map(str::to_owned))
+            .flatten();
+        if index != '!' {
+            rows.push(status_row(
+                &record[3..],
+                orig_path,
+                index,
+                worktree,
+                &staged_stats,
+                &unstaged_stats,
+                cwd,
+            ));
+        }
+    }
+    if !skipped.tracked.is_empty() {
+        let cached = run_git_ok(
+            cwd,
+            [
+                "diff",
+                "--cached",
+                "--name-status",
+                "--no-renames",
+                "--no-ext-diff",
+                "-z",
+                "--",
+            ]
+            .into_iter()
+            .map(OsStr::new)
+            .chain(
+                skipped
+                    .tracked
+                    .iter()
+                    .map(|path| literal_pathspec(":(top,literal)", path)),
+            ),
+        )?;
+        let mut records = cached.split_terminator('\0');
+        while let (Some(status), Some(path)) = (records.next(), records.next()) {
+            if let Some(index) = status.chars().next() {
+                rows.push(status_row(
+                    path,
+                    None,
+                    index,
+                    ' ',
+                    &staged_stats,
+                    &unstaged_stats,
+                    cwd,
+                ));
+            }
+        }
+    }
+    for path in &skipped.untracked {
         rows.push(StatusRow {
-            path,
-            orig_path,
-            index,
-            worktree,
-            staged_additions,
-            staged_deletions,
-            unstaged_additions,
-            unstaged_deletions,
+            path: path.to_string_lossy().into_owned(),
+            orig_path: None,
+            index: '?',
+            worktree: '?',
+            staged_additions: 0,
+            staged_deletions: 0,
+            unstaged_additions: 0,
+            unstaged_deletions: 0,
         });
+    }
+    if paths.len() > 1 {
+        // Keep Git's staged/unstaged rows before untracked rows.
+        rows.sort_by(|a, b| (a.untracked(), &a.path).cmp(&(b.untracked(), &b.path)));
     }
     Ok(rows)
 }
 
-fn numstat_map(cwd: &Path, cached: bool) -> HashMap<String, (u64, u64)> {
+fn status_row(
+    path: &str,
+    orig_path: Option<String>,
+    index: char,
+    worktree: char,
+    staged_stats: &HashMap<String, (u64, u64)>,
+    unstaged_stats: &HashMap<String, (u64, u64)>,
+    cwd: &Path,
+) -> StatusRow {
+    let (staged_additions, staged_deletions) = staged_stats.get(path).copied().unwrap_or((0, 0));
+    let (unstaged_additions, unstaged_deletions) = if index == '?' {
+        (untracked_line_count(cwd, path), 0)
+    } else {
+        unstaged_stats.get(path).copied().unwrap_or((0, 0))
+    };
+    StatusRow {
+        path: path.to_owned(),
+        orig_path,
+        index,
+        worktree,
+        staged_additions,
+        staged_deletions,
+        unstaged_additions,
+        unstaged_deletions,
+    }
+}
+
+fn numstat_map(
+    cwd: &Path,
+    cached: bool,
+    paths: &[OsString],
+) -> anyhow::Result<HashMap<String, (u64, u64)>> {
     let mut args = vec![
         "-c",
-        "core.quotePath=false",
+        "core.fsmonitor=false",
         "diff",
         "--numstat",
         "--no-renames",
+        "--no-ext-diff",
+        "-z",
     ];
     if cached {
         args.push("--cached");
     }
     args.push("--");
-    let out = run_git(cwd, &args).unwrap_or_default();
-    out.lines()
-        .filter_map(|line| {
-            let mut columns = line.splitn(3, '\t');
+    let out = run_git_ok(
+        cwd,
+        args.into_iter()
+            .map(OsStr::new)
+            .chain(paths.iter().map(OsString::as_os_str)),
+    )?;
+    Ok(out
+        .split_terminator('\0')
+        .filter_map(|record| {
+            let mut columns = record.splitn(3, '\t');
             let added = columns.next()?;
             let removed = columns.next()?;
             let path = columns.next()?.to_string();
             Some((path, (added.parse().ok()?, removed.parse().ok()?)))
         })
-        .collect()
+        .collect())
 }
 
 /// Lines in an untracked file (bounded; binary and oversized files read 0).
 fn untracked_line_count(cwd: &Path, path: &str) -> u64 {
     const CAP: u64 = 2 * 1024 * 1024;
     let full = cwd.join(path);
-    let Ok(metadata) = std::fs::metadata(&full) else {
+    #[cfg(target_os = "macos")]
+    if !matches!(worktree_path_is_dataless(cwd, Path::new(path)), Ok(false)) {
+        return 0;
+    }
+    let Ok(metadata) = std::fs::symlink_metadata(&full) else {
         return 0;
     };
     if !metadata.is_file() || metadata.len() > CAP {
@@ -1657,6 +1892,75 @@ mod tests {
         let rows = status_rows(&root).unwrap();
         assert!(rows.iter().all(StatusRow::staged));
         assert!(!rows.iter().any(StatusRow::unstaged));
+        fs::remove_dir_all(root).ok();
+    }
+
+    #[test]
+    fn background_worktree_excludes_dataless_paths_in_an_unborn_repository() {
+        let root = std::env::temp_dir().join(format!("orbit-git-unborn-{}", next_temp_suffix()));
+        fs::create_dir_all(&root).unwrap();
+        git_ok(&root, &["init", "-b", "master"]);
+        assert_eq!(current_branch(&root).as_deref(), Some("master"));
+        assert!(!has_commits(&root));
+        assert!(list_branches(&root).unwrap().is_empty());
+
+        let tracked = "tracked[1].md";
+        let untracked = "cloud[2].md";
+        fs::write(root.join(tracked), "staged\n").unwrap();
+        git_ok(&root, &["add", "--", tracked]);
+        fs::write(root.join(tracked), "worktree\n").unwrap();
+        fs::write(root.join(untracked), "cloud-only\n").unwrap();
+        fs::write(root.join("safe.md"), "local\n").unwrap();
+        #[cfg(unix)]
+        {
+            fs::write(
+                root.join(".gitattributes"),
+                "tracked* filter=orbit-probe\ncloud* filter=orbit-probe\n",
+            )
+            .unwrap();
+            git_ok(
+                &root,
+                &[
+                    "config",
+                    "filter.orbit-probe.clean",
+                    "echo read >> .git/orbit-probe; cat",
+                ],
+            );
+        }
+        let skipped = DatalessPaths {
+            tracked: vec![tracked.into()],
+            untracked: vec![untracked.into()],
+        };
+        let rows = status_rows_with_paths(&root, &skipped).unwrap();
+        let staged = rows.iter().find(|row| row.path == tracked).unwrap();
+        assert!(staged.staged());
+        assert_eq!(staged.staged_additions, 1);
+        assert!(!staged.unstaged());
+        let cloud = rows.iter().find(|row| row.path == untracked).unwrap();
+        assert!(cloud.untracked());
+        assert_eq!(cloud.unstaged_additions, 0);
+
+        let staged = collect_review_diff(&root, Source::Staged, None).unwrap();
+        assert!(staged.patch.contains("+staged"));
+        let (unstaged, skipped_dataless) =
+            collect_review_diff_with_paths(&root, Source::Unstaged, None, &skipped).unwrap();
+        assert!(skipped_dataless);
+        assert!(unstaged.patch.contains("+local"));
+        assert!(!unstaged.numstat.contains(tracked));
+        assert!(!unstaged.numstat.contains(untracked));
+        assert_eq!(
+            run_git(&root, &["show", ":tracked[1].md"]).unwrap(),
+            "staged"
+        );
+        #[cfg(unix)]
+        assert!(!root.join(".git/orbit-probe").exists());
+        stage_all(&root).unwrap();
+        assert_eq!(
+            run_git(&root, &["show", ":cloud[2].md"]).unwrap(),
+            "cloud-only"
+        );
+        #[cfg(unix)]
+        assert!(root.join(".git/orbit-probe").exists());
         fs::remove_dir_all(root).ok();
     }
 

@@ -1140,7 +1140,7 @@ impl OrbitApp {
         // responses merge them and must not surface a stale-cursor error as a
         // user-facing banner.
         if command == "get_entries" {
-            self.on_entries_response(success, data, error, cx);
+            self.on_entries_response(id, success, data, error, cx);
             return;
         }
         // Dismissed or superseded picker requests cannot update a newer
@@ -1647,17 +1647,23 @@ impl OrbitApp {
         cx.notify();
     }
 
-    /// Apply a `get_entries` poll for the quota bridge. A cursor can dangle
-    /// when the session file changed underneath it; that is recovered by
-    /// dropping the cursor and re-reading, never by a user-facing error.
+    /// Apply the poll shared by quota and approval history. A request sent
+    /// before a session switch must never advance the new session's cursor.
     pub(super) fn on_entries_response(
         &mut self,
+        id: &str,
         success: bool,
         data: Option<&serde_json::Value>,
         error: Option<&str>,
         cx: &mut Context<Self>,
     ) {
-        self.quota_entries_inflight = false;
+        if self.quota_entries_inflight.as_deref() != Some(id) {
+            return;
+        }
+        self.quota_entries_inflight = None;
+        if self.access_transition.is_some() {
+            return;
+        }
         if !success {
             let stale_cursor = self.quota_entries_cursor.is_some()
                 && error.is_some_and(|error| error.contains("Entry not found"));
@@ -1665,6 +1671,9 @@ impl OrbitApp {
                 self.quota_entries_cursor = None;
                 self.quota_entries_next_poll = Instant::now();
                 self.poll_quota_entries();
+            } else {
+                self.approval_history.unavailable = true;
+                cx.notify();
             }
             return;
         }
@@ -1672,8 +1681,31 @@ impl OrbitApp {
             .and_then(|data| data.get("entries"))
             .and_then(serde_json::Value::as_array)
         else {
+            self.approval_history.unavailable = true;
+            cx.notify();
             return;
         };
+        if let Some(session) = self.session_id.as_deref() {
+            let audit = &mut self.approval_history;
+            let previous_count = audit.rows.len();
+            let replace = self.quota_entries_cursor.is_none();
+            if replace {
+                audit.rows.clear();
+                audit.page = 0;
+            }
+            audit.rows.extend(entries.iter().filter_map(|entry| {
+                super::approval_history::ApprovalRecord::read(entry, session)
+            }));
+            if !audit.received
+                || audit.unavailable
+                || audit.rows.len() != previous_count
+                || (replace && previous_count > 0)
+            {
+                cx.notify();
+            }
+            audit.received = true;
+            audit.unavailable = false;
+        }
         // The cursor is the last appended entry id: entries arrive in append
         // order, so the next poll asks for strictly newer ones only.
         if let Some(id) = entries

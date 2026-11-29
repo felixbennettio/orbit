@@ -12,7 +12,7 @@
 //! repository do not collide.
 
 use std::collections::{BTreeMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
@@ -140,7 +140,7 @@ pub fn capture_turn_start(cwd: &Path, session: &str, turn_count: usize) -> anyho
             parents.push(commit.clone());
         }
     }
-    let commit = capture_worktree_commit_from(cwd, head.as_deref(), &message, &parents)?;
+    let commit = capture_worktree_commit_from(cwd, head.as_deref(), &message, &parents, None)?;
     let start_ref = turn_start_ref(session, turn_count);
     let baseline_ref = checkpoint_ref(session, turn_count.saturating_sub(1));
     let mut commands = format!("update {start_ref} {commit}\n");
@@ -158,8 +158,13 @@ pub fn capture_turn(cwd: &Path, session: &str, turn_count: usize) -> anyhow::Res
     }
     let end_branch = symbolic_head(cwd);
     let end_head = resolve(cwd, "HEAD");
-    let end_commit =
-        capture_worktree_commit_from(cwd, end_head.as_deref(), "Orbit worktree snapshot", &[])?;
+    let end_commit = capture_worktree_commit_from(
+        cwd,
+        end_head.as_deref(),
+        "Orbit worktree snapshot",
+        &[],
+        None,
+    )?;
     git_output(
         cwd,
         [
@@ -183,15 +188,17 @@ pub fn capture_turn(cwd: &Path, session: &str, turn_count: usize) -> anyhow::Res
     Ok(())
 }
 
-/// Capture the current worktree and untracked files as a dangling commit,
-/// using an isolated temporary index so nothing in the user's repository is
-/// staged, unstaged, or mutated.
-pub fn capture_worktree_commit(cwd: &Path) -> anyhow::Result<String> {
-    if !is_git_repository(cwd) {
-        bail!("worktree snapshots require a Git repository");
-    }
+/// Capture a background preview with the caller's worktree path exclusions.
+/// Real checkpoints always capture the full worktree.
+pub(crate) fn capture_worktree_preview(cwd: &Path, paths: &[OsString]) -> anyhow::Result<String> {
     let head = resolve(cwd, "HEAD");
-    capture_worktree_commit_from(cwd, head.as_deref(), "Orbit worktree snapshot", &[])
+    capture_worktree_commit_from(
+        cwd,
+        head.as_deref(),
+        "Orbit worktree snapshot",
+        &[],
+        Some(paths),
+    )
 }
 
 fn capture_worktree_commit_from(
@@ -199,6 +206,7 @@ fn capture_worktree_commit_from(
     head: Option<&str>,
     message: &str,
     parents: &[String],
+    preview_paths: Option<&[OsString]>,
 ) -> anyhow::Result<String> {
     let common_dir = common_dir(cwd)?;
     let temporary_index = common_dir.join(format!("orbit-checkpoint-index-{}", next_temp_suffix()));
@@ -207,7 +215,15 @@ fn capture_worktree_commit_from(
         if let Some(head) = head {
             git_with_index(cwd, &temporary_index, ["read-tree", head])?;
         }
-        git_with_index(cwd, &temporary_index, ["add", "-A", "--", "."])?;
+        if let Some(paths) = preview_paths {
+            let args = ["-c", "core.fsmonitor=false", "add", "-A", "--"]
+                .into_iter()
+                .map(OsStr::new)
+                .chain(paths.iter().map(OsString::as_os_str));
+            git_with_index(cwd, &temporary_index, args)?;
+        } else {
+            git_with_index(cwd, &temporary_index, ["add", "-A", "--", "."])?;
+        }
         let tree = git_with_index(cwd, &temporary_index, ["write-tree"])?
             .trim()
             .to_owned();

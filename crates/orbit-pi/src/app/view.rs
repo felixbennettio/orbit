@@ -2367,25 +2367,11 @@ impl OrbitApp {
     /// hovered/open, matching the model chip.
     pub(super) fn access_chip(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let theme = *theme::get(cx);
-        // Supervised is the default, so its name is not news: the chip keeps the
-        // glyph alone and names the mode on hover instead. A widened mode
-        // (Full access, Auto Review, Auto-accept edits) is a deliberate departure from the
-        // default, so that one keeps its label — there the label is the warning,
-        // and it should be readable without hovering.
-        //
-        // The rule reads the mode only, never the open menu: a chip that grew a
-        // label on click would shove the workflow chip sideways under the
-        // pointer, and the open picker already names the active mode.
-        // A remote host runs Supervised whatever this Mac's mode is (its
-        // launch script pins it), so the chip shows that and says why.
+        // Remote launches pin the effective mode to Supervised.
         let remote = self.remote_host_name().map(str::to_owned);
         let mode = self.effective_access_mode();
         let label = mode.label();
-        let terse = mode == AccessMode::default();
-        let tip = match &remote {
-            Some(host) => tr!("remote.access_chip_tip", host = host.clone()),
-            None => label.clone(),
-        };
+        let tip = remote.map(|host| tr!("remote.access_chip_tip", host = host));
         div()
             .flex()
             .flex_col()
@@ -2395,9 +2381,8 @@ impl OrbitApp {
                 let chip = ChipButton::new("access-chip", ChipStyle::Quiet)
                     .selector("access-chip")
                     .open(self.access_menu_open)
-                    // The label already names the mode when it is visible;
-                    // the terse (icon-only) chip names it in the tooltip.
-                    .caret(!terse);
+                    .label(label)
+                    .caret(true);
                 let chip = if let Some(tint) = mode.icon_tint(&theme) {
                     chip.leading(icon(
                         mode.icon(),
@@ -2407,10 +2392,10 @@ impl OrbitApp {
                 } else {
                     chip.icon(mode.icon())
                 };
-                let chip = if terse {
+                let chip = if let Some(tip) = tip {
                     chip.tip(tip)
                 } else {
-                    chip.label(label)
+                    chip
                 };
                 chip.on_mouse_up(&theme, cx.listener(Self::on_access_trigger_click))
             })

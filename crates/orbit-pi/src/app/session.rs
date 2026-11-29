@@ -2029,6 +2029,8 @@ impl OrbitApp {
         // when pi auto-titled via `session_info_changed` and hasn't echoed
         // `sessionName` yet.
         self.seed_session_name_input(cx);
+        self.quota_entries_next_poll = Instant::now();
+        self.poll_quota_entries();
         cx.notify();
     }
 
@@ -2874,6 +2876,7 @@ impl OrbitApp {
             .children(activity_section)
             .children(usage_section)
             .children(changes_section)
+            .children((!session_id.is_empty()).then(|| self.render_approval_history(theme, cx)))
             .children(identifiers)
             .child(div().flex_none().h(DynamicSpacing::Base08.px(&theme)));
 
@@ -3598,6 +3601,122 @@ impl OrbitApp {
                         cx.write_to_clipboard(ClipboardItem::new_string(v.clone()));
                     }),
             )
+    }
+
+    fn render_approval_history(&self, theme: Theme, cx: &Context<Self>) -> Div {
+        use super::approval_history::{Disposition, HumanChoice, PAGE_SIZE};
+
+        let history = &self.approval_history;
+        let mut section = Self::details_section(tr!("approval.history_title"), true, theme);
+        let unavailable = history.unavailable || self.client.is_none() || !self.runtime.alive;
+        let status = match (history.rows.is_empty(), unavailable, history.received) {
+            (false, true, _) => Some(tr!("approval.history_stale")),
+            (true, true, _) => Some(tr!("approval.history_unavailable")),
+            (true, false, true) => Some(tr!("approval.history_empty")),
+            (true, false, false) => Some(tr!("approval.history_loading")),
+            (false, false, _) => None,
+        };
+        if let Some(message) = status {
+            section = section.child(
+                div()
+                    .px(DynamicSpacing::Base12.px(&theme))
+                    .text_size(TextSize::Small.px(&theme))
+                    .text_color(if unavailable {
+                        theme.text_secondary
+                    } else {
+                        theme.text_muted
+                    })
+                    .child(message),
+            );
+        }
+        if history.rows.is_empty() {
+            return section;
+        }
+
+        let newest_end = history.rows.len().saturating_sub(history.page * PAGE_SIZE);
+        let oldest_start = newest_end.saturating_sub(PAGE_SIZE);
+        for (offset, record) in history.rows[oldest_start..newest_end].iter().rev().enumerate() {
+            let disposition = match record.disposition {
+                Disposition::AutoAllowed => tr!("approval.history_auto_allowed"),
+                Disposition::Manual => tr!("approval.history_manual"),
+                Disposition::Superseded => tr!("approval.history_superseded"),
+            };
+            let choice = record.human.as_ref().map(|choice| match choice {
+                HumanChoice::AllowOnce => tr!("approval.history_allow_once"),
+                HumanChoice::AlwaysAllow => tr!("approval.history_always_allow"),
+                HumanChoice::Deny => tr!("approval.history_denied"),
+            });
+            let meta = |text: String| {
+                div()
+                    .whitespace_normal()
+                    .text_color(theme.text_muted)
+                    .child(text)
+            };
+            let family = record.family.label();
+            let family = if record.child {
+                tr!("approval.history_child", family = family)
+            } else {
+                family
+            };
+            section = section.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(DynamicSpacing::Base02.px(&theme))
+                    .px(DynamicSpacing::Base12.px(&theme))
+                    .py(DynamicSpacing::Base06.px(&theme))
+                    .text_size(TextSize::Small.px(&theme))
+                    .text_color(theme.text_primary)
+                    .child(format!("{family} · {disposition}"))
+                    .children(choice.map(meta))
+                    .children(record.reason.as_ref().map(|reason| meta(reason.label())))
+                    .children(record.model.as_ref().map(|(provider, id)| {
+                        let model = format!("{provider} / {id}");
+                        div()
+                            .id(("approval-history-model", newest_end - offset))
+                            .truncate()
+                            .tip(model.clone())
+                            .text_color(theme.text_muted)
+                            .child(model)
+                    }))
+                    .child(meta(record.timestamp.clone())),
+            );
+        }
+
+        let this = cx.entity();
+        let page_button = |id, label, page| {
+            let this = this.clone();
+            Self::name_action_button(id, label, false, theme, move |_, cx| {
+                this.update(cx, |app, cx| {
+                    app.approval_history.page = page;
+                    cx.notify();
+                });
+            })
+        };
+        if history.page > 0 || oldest_start > 0 {
+            section = section.child(
+                div()
+                    .px(DynamicSpacing::Base12.px(&theme))
+                    .flex()
+                    .flex_wrap()
+                    .gap(DynamicSpacing::Base06.px(&theme))
+                    .children((history.page > 0).then(|| {
+                        page_button(
+                            "approval-history-newer",
+                            tr!("approval.history_newer"),
+                            history.page - 1,
+                        )
+                    }))
+                    .children((oldest_start > 0).then(|| {
+                        page_button(
+                            "approval-history-older",
+                            tr!("approval.history_older"),
+                            history.page + 1,
+                        )
+                    })),
+            );
+        }
+        section
     }
 
     /// The rename row's text buttons at the panel's one control size:

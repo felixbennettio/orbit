@@ -155,10 +155,12 @@ pub enum ApprovalReason {
     ExplicitAsk,
     ChildManual,
     MissingModel,
+    UnsupportedModel,
     MissingAuth,
     Timeout,
     Ineligible,
     ImageInput,
+    ImageOnly,
     EvidenceTooLarge,
     ReviewFailed,
 }
@@ -191,10 +193,12 @@ impl ApprovalReason {
             Self::ExplicitAsk => tr!("approval.review_explicit_ask"),
             Self::ChildManual => tr!("approval.review_child_manual"),
             Self::MissingModel => tr!("approval.review_missing_model"),
+            Self::UnsupportedModel => tr!("approval.review_unsupported_model"),
             Self::MissingAuth => tr!("approval.review_missing_auth"),
             Self::Timeout => tr!("approval.review_timeout"),
             Self::Ineligible => tr!("approval.review_ineligible"),
             Self::ImageInput => tr!("approval.review_image_input"),
+            Self::ImageOnly => tr!("approval.review_image_only"),
             Self::EvidenceTooLarge => tr!("approval.review_evidence_too_large"),
             Self::ReviewFailed => tr!("approval.review_failed"),
         }
@@ -1101,6 +1105,14 @@ mod tests {
         assert_eq!(
             ApprovalReason::from_metadata(r#"{"code":"reviewer","reason":"用户只授权查看目录，写入文件需要确认。"}"#),
             Some(ApprovalReason::Reviewer("用户只授权查看目录，写入文件需要确认。".into())),
+        );
+        assert_eq!(
+            ApprovalReason::from_metadata(r#"{"code":"unsupported_model"}"#),
+            Some(ApprovalReason::UnsupportedModel),
+        );
+        assert_eq!(
+            ApprovalReason::from_metadata(r#"{"code":"image_only"}"#),
+            Some(ApprovalReason::ImageOnly),
         );
         assert_eq!(ApprovalReason::from_metadata(r#"{"code":"unknown"}"#), None);
     }

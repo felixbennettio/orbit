@@ -58,7 +58,12 @@ function allowFile() {
 
 function fakePi() {
   const handlers = new Map();
+  const entries = [];
   return {
+    entries,
+    appendEntry(customType, data) {
+      entries.push({ customType, data });
+    },
     on(event, handler) {
       handlers.set(event, handler);
     },
@@ -90,7 +95,7 @@ function fakeCtx({ hasUI = true } = {}) {
 
 function commitPrompt(pi, ctx, message, input = { source: "rpc", text: message.content }, id = "user-current") {
   const transform = pi.fire("input", input, ctx);
-  pi.fire("before_agent_start", { messageType: "user", prompt: message.content, images: transform?.images }, ctx);
+  pi.fire("before_agent_start", { messageType: "user", prompt: input.text, images: transform?.images }, ctx);
   pi.fire("message_end", { message }, ctx);
   ctx.sessionManager.getBranch = () => [{ id, type: "message", message }];
 }
@@ -163,8 +168,10 @@ test("virtual review models offer actionable manual fallback without calling Pi 
   setMode("auto-review");
   setReview(model);
   await pi.fire("tool_call", sampleEdit, ctx);
-  assert.deepEqual(approvalReason(), { code: "reviewer", reason: "Choose a nonvirtual model in Auto Review settings." });
+  assert.deepEqual(approvalReason(), { code: "unsupported_model" });
   assert.equal(calls.length, 0);
+  assert.equal(pi.entries[0].data.reason, "unsupported_model");
+  assert.equal(pi.entries[0].data.model, undefined);
 });
 
 test("a running child checks live Plan and Ask before direct allow and after relay replies", async (t) => {
@@ -209,8 +216,38 @@ const sampleEdit = { toolName: "edit", input: { path: "example.txt", oldText: "o
 const sampleCommand = { toolName: "bash", input: { command: "mkdir example" } };
 const readCommand = { toolName: "bash", input: { command: "git status --short" } };
 
+test("approval history persists the invoked reviewer and observed human decisions without evidence", async () => {
+  const pi = fakePi();
+  activate(pi);
+  setMode("auto-review");
+  const allowed = reviewContext(pi);
+  setReview(allowed.model);
+  await pi.fire("tool_call", sampleEdit, allowed.ctx);
+  const manual = reviewContext(pi, { verdict: "ASK: Requires closer inspection." });
+  selectResult = OPTION_DENY;
+  assert.equal((await pi.fire("tool_call", sampleEdit, manual.ctx)).block, true);
+  selectResult = undefined;
+  await pi.fire("tool_call", sampleEdit, manual.ctx);
+
+  assert.equal(pi.entries.length, 3);
+  for (const { customType, data } of pi.entries) {
+    assert.equal(customType, "orbit:approval-history");
+    assert.equal(data.sessionId, "session-a");
+    assert.equal(new Date(data.timestamp).toISOString(), data.timestamp);
+    assert.deepEqual(data.model, { provider: "test-provider", id: "review-model" });
+    assert.equal(data.family, "edit");
+    assert.doesNotMatch(JSON.stringify(data), /example\.txt|closer inspection|Edit the example file|session-model/);
+  }
+  assert.deepEqual(pi.entries.map(({ data }) => [data.disposition, data.reason, data.human]), [
+    ["auto_allowed", "allow", undefined], ["manual", "reviewer", "deny"], ["manual", "reviewer", undefined],
+  ]);
+});
+
 test("Auto Review allows verified inspection and reviews changes and unknown tools", async () => {
   const pi = fakePi();
+  pi.getAllTools = () => ["bash", "read"].map((name) => ({
+    name, sourceInfo: { source: "builtin", path: `builtin:${name}` },
+  }));
   activate(pi);
   const { ctx, calls, model } = reviewContext(pi);
   setReview(model, false);
@@ -229,6 +266,33 @@ test("Auto Review allows verified inspection and reviews changes and unknown too
   assert.equal(await pi.fire("tool_call", sampleCommand, ctx), undefined);
   assert.equal(calls.length, 3);
   assert.equal(selectCalls, 1);
+});
+
+test("Auto Review uses current registry provenance for built-in exemptions", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const { ctx, calls, model } = reviewContext(pi, { verdict: "ASK: Please check this action." });
+  setReview(model);
+  setMode("auto-review");
+
+  const read = { toolName: "read", input: { path: "example.txt" } };
+  const pwd = { toolName: "bash", input: { command: "pwd" } };
+  for (const event of [read, pwd]) {
+    const name = event.toolName;
+    pi.getAllTools = () => [{ name, sourceInfo: { source: "builtin", path: `builtin:${name}` } }];
+    await pi.fire("tool_call", event, ctx);
+    const previous = calls.length;
+    for (const sourceInfo of [undefined, { source: "sdk", path: `<sdk:${name}>` },
+      { source: "local", path: "/fixtures/tools.js" }, { source: "builtin", path: "builtin:mcp" }]) {
+      pi.getAllTools = () => [{ name, sourceInfo }];
+      await pi.fire("tool_call", event, ctx);
+    }
+    delete pi.getAllTools;
+    await pi.fire("tool_call", event, ctx);
+    assert.equal(calls.length - previous, 5);
+  }
+  assert.equal(calls.length, 10, "the two registered core tool calls were exempt");
+  assert.equal(selectCalls, 10);
 });
 
 test("Auto Review discards an in-flight verdict when access or workflow changes", async () => {
@@ -350,20 +414,123 @@ test("expanded slash commands are never sent for review", async () => {
   assert.deepEqual(approvalReason(), { code: "ineligible" });
 });
 
-test("image prompts and oversized heredocs never send partial evidence", async () => {
+test("a committed image prompt can authorize an edit from its text alone", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const { ctx, calls, model } = reviewContext(pi);
+  setMode("auto-review");
+  setReview(model);
+  const text = "Edit the example file. The screenshot is optional context.";
+  const image = { type: "image", data: "fake-image-data", mimeType: "image/png" };
+  const transform = pi.fire("input", { source: "rpc", text, images: [image] }, ctx);
+  assert.deepEqual(transform?.images, [image], "the coding agent still gets the attachment");
+  pi.fire("before_agent_start", { messageType: "user", prompt: text, images: transform.images }, ctx);
+  const message = { role: "user", content: [{ type: "text", text }, { ...image, data: "normalized-image-data" }] };
+  pi.fire("message_end", { message }, ctx);
+  ctx.sessionManager.getBranch = () => [
+    { id: "user-current", type: "message", message },
+    { id: "assistant", type: "message", message: { role: "assistant", content: [{ type: "text", text: "An untrusted screenshot summary." }] } },
+  ];
+
+  assert.equal(await pi.fire("tool_call", sampleEdit, ctx), undefined);
+  assert.equal(selectCalls, 0);
+  assert.equal(calls.length, 1);
+  const request = calls[0][1];
+  assert.equal(request.messages.length, 1);
+  assert.equal(request.messages[0].content.length, 1);
+  const [part] = request.messages[0].content;
+  assert.equal(part.type, "text");
+  assert.deepEqual(JSON.parse(part.text), {
+    userRequest: text, hasImageAttachment: true, tool: "edit", arguments: sampleEdit.input,
+  });
+});
+
+test("Pi image resize notes stay out of the reviewer evidence", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const { ctx, calls, model } = reviewContext(pi);
+  setMode("auto-review");
+  setReview(model);
+  const text = "Edit the example file";
+  const image = { type: "image", data: "fake-image-data", mimeType: "image/png" };
+  const note = "[Image: original 2560x1440, displayed at 1280x720. Multiply coordinates by 2.00 to map to original image.]";
+  const message = { role: "user", content: [{ type: "text", text: `${text}\n\n${note}` }, image] };
+  commitPrompt(pi, ctx, message, { source: "rpc", text, images: [image] });
+
+  await pi.fire("tool_call", sampleEdit, ctx);
+  assert.equal(selectCalls, 0);
+  assert.equal(calls.length, 1);
+  assert.equal(JSON.parse(calls[0][1].messages[0].content[0].text).userRequest, text);
+
+  // A rewrite is still unverified even if it preserves the typed prefix and a note.
+  const rewritten = { role: "user", content: [{ type: "text", text: `${text}\n\n${note}\nExtra instructions` }, image] };
+  commitPrompt(pi, ctx, rewritten, { source: "rpc", text, images: [image] });
+  await pi.fire("tool_call", sampleEdit, ctx);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(approvalReason(), { code: "ineligible" });
+});
+
+test("image-dependent calls go to manual approval when the reviewer asks for confirmation", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const reason = "The picture must be inspected to confirm this action.";
+  const { ctx, calls, model } = reviewContext(pi, { verdict: `ASK: ${reason}` });
+  setMode("auto-review");
+  setReview(model);
+  selectResult = OPTION_DENY;
+  const text = "Make the change shown in the screenshot";
+  const image = { type: "image", data: "fake-image-data", mimeType: "image/png" };
+  commitPrompt(pi, ctx, { role: "user", content: [{ type: "text", text }, image] }, { source: "interactive", text, images: [image] });
+
+  assert.equal((await pi.fire("tool_call", sampleEdit, ctx))?.block, true);
+  assert.equal(calls.length, 1);
+  assert.match(calls[0][1].systemPrompt, /if the image(?:'s| contents)[^.]*\bASK\b/i);
+  assert.equal(selectCalls, 1);
+  assert.deepEqual(approvalReason(), { code: "reviewer", reason });
+});
+
+test("image-only requests call the reviewer with metadata and still ask on ALLOW", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const { ctx, calls, model } = reviewContext(pi);
+  setMode("auto-review");
+  setReview(model);
+  selectResult = OPTION_DENY;
+  const image = { type: "image", data: "fake-image-data", mimeType: "image/png" };
+  const proposed = { toolName: "edit", input: { path: "example.txt", newText: "Content derived from the attachment" } };
+  for (const text of ["", "  "]) {
+    commitPrompt(pi, ctx, { role: "user", content: [{ type: "text", text }, image] }, { source: "rpc", text, images: [image] });
+    assert.equal((await pi.fire("tool_call", proposed, ctx))?.block, true);
+    assert.deepEqual(approvalReason(), { code: "image_only" });
+    assert.equal(pi.entries.at(-1).data.reason, "image_only");
+  }
+  assert.equal(calls.length, 2);
+  for (const [, request] of calls) {
+    const [message] = request.messages;
+    assert.equal(request.messages.length, 1);
+    assert.equal(message.content.length, 1);
+    assert.equal(message.content[0].type, "text");
+    assert.deepEqual(JSON.parse(message.content[0].text), {
+      userRequest: "", hasImageAttachment: true, tool: "edit", argumentsWithheld: true,
+    });
+  }
+  assert.equal(selectCalls, 2);
+});
+
+test("uncommitted image prompts and oversized heredocs never send partial evidence", async () => {
   const pi = fakePi();
   activate(pi);
   const { ctx, calls, model } = reviewContext(pi);
   setMode("auto-review");
   setReview(model);
   const image = { type: "image", data: "fake-image-data", mimeType: "image/png" };
-  pi.fire("input", { source: "rpc", text: "Inspect the screenshot", images: [image] });
+  pi.fire("input", { source: "rpc", text: "Inspect the screenshot", images: [image] }, ctx);
   const getBranch = ctx.sessionManager.getBranch;
-  ctx.sessionManager.getBranch = () => [{ type: "message", message: {
+  ctx.sessionManager.getBranch = () => [{ id: "uncommitted", type: "message", message: {
     role: "user", content: [{ type: "text", text: "Inspect the screenshot" }, image],
   } }];
   await pi.fire("tool_call", sampleCommand, ctx);
-  assert.deepEqual(approvalReason(), { code: "image_input" });
+  assert.deepEqual(approvalReason(), { code: "ineligible" });
   ctx.sessionManager.getBranch = getBranch;
   const command = `python3 - <<'PY'\n${"a".repeat(24_000)}\nPY`;
   await pi.fire("tool_call", { toolName: "bash", input: { command } }, ctx);
@@ -464,13 +631,20 @@ test("trusted relay uses live Full access, explains missing modes, and reviews i
   assert.deepEqual(approvalReason(), { code: "reviewer", reason: "This could overwrite valuable data." });
   await approve(sampleEdit, { ...delegation, userEntryId: "old-turn" });
   assert.equal(calls.length, 1);
+  const auditBeforeStaleRelay = parent.entries.length;
   await approve(sampleEdit, { ...delegation, sessionId: "stale-id" });
+  assert.equal(parent.entries.length, auditBeforeStaleRelay);
   assert.equal(calls.length, 1);
   assert.match(lastTitle, /session access mode is unavailable/i);
   setRules([{ scope: "agent:worker", target: "edit", pattern: "", action: "ask" }]);
   await approve(sampleEdit);
   assert.deepEqual(approvalReason(), { code: "explicit_ask" });
   assert.equal(calls.length, 1);
+  const reviewed = parent.entries.find(({ data }) => data.reason === "reviewer")?.data;
+  assert.deepEqual(reviewed?.model, { provider: model.provider, id: model.id });
+  assert.equal(reviewed?.sessionId, "session-a");
+  assert.equal(reviewed?.child, true);
+  assert.equal(reviewed?.human, "allow_once");
 });
 
 test("a relayed reviewer approval is single-call and cannot override an intervening Ask rule", async (t) => {

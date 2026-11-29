@@ -285,9 +285,6 @@ impl OrbitApp {
         self.auth.on_disconnect();
         self.quota.on_disconnect();
         self.reset_quota_entries();
-        // A `get_entries` still in flight dies with its process; without this the
-        // poll would stay blocked forever on a response that can never arrive.
-        self.quota_entries_inflight = false;
     }
 
     /// Forget the bridge cursor and schedule an immediate poll. Called when
@@ -297,7 +294,8 @@ impl OrbitApp {
     /// loaded.
     pub(super) fn reset_quota_entries(&mut self) {
         self.quota_entries_cursor = None;
-        self.quota_entries_inflight = false;
+        self.quota_entries_inflight = None;
+        self.approval_history = Default::default();
         self.quota_entries_bootstrap = QUOTA_ENTRY_BOOTSTRAP_POLLS;
         self.quota_entries_next_poll = Instant::now();
         if let Some(id) = self.session_id.clone() {
@@ -439,20 +437,23 @@ impl OrbitApp {
         self.session_default.persist();
     }
 
-    /// Poll the active process for new quota-bridge session entries, at most
-    /// once per [`QUOTA_ENTRY_POLL_INTERVAL`]. The bridge appends a snapshot
-    /// only when the numbers change, so a quiet account returns no entries.
+    /// Poll native session entries for quota snapshots and guard approvals.
+    /// The shared cursor avoids retrieving the session transcript twice.
     pub(super) fn poll_quota_entries(&mut self) {
-        if self.extensions.quota().is_none() && self.extensions.workflow().is_none() {
+        let history_requested = self.session_details_open && self.session_id.is_some();
+        if !history_requested && self.extensions.quota().is_none() && self.extensions.workflow().is_none()
+        {
             return;
         }
-        if self.quota_entries_inflight || self.quota_entries_next_poll > Instant::now() {
+        if self.quota_entries_inflight.is_some()
+            || self.access_transition.is_some()
+            || self.quota_entries_next_poll > Instant::now()
+        {
             return;
         }
         if !self.client.as_mut().is_some_and(|client| client.is_alive()) {
             return;
         }
-        self.quota_entries_inflight = true;
         let interval = if self.quota_entries_bootstrap > 0 {
             self.quota_entries_bootstrap -= 1;
             QUOTA_ENTRY_BOOTSTRAP_INTERVAL
@@ -460,16 +461,12 @@ impl OrbitApp {
             QUOTA_ENTRY_POLL_INTERVAL
         };
         self.quota_entries_next_poll = Instant::now() + interval;
-        let sent = self.send(
+        self.quota_entries_inflight = self.send_tracked(
             CommandBody::GetEntries {
                 since: self.quota_entries_cursor.clone(),
             },
             "get_entries",
         );
-        if !sent {
-            // No response is coming; unblock the next attempt.
-            self.quota_entries_inflight = false;
-        }
     }
 
     /// Ask pi for provider auth capabilities. Harmless on a pi that doesn't

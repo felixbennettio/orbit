@@ -1147,6 +1147,7 @@ pub struct OrbitApp {
     refreshing: bool,
     /// Whether the session-details panel is open in the right dock.
     session_details_open: bool,
+    approval_history: approval_history::ApprovalHistory,
     /// Whether the panel's name row is in edit mode (the rename field and its
     /// Update / Cancel buttons) rather than showing the title as text.
     session_name_editing: bool,
@@ -1315,11 +1316,11 @@ pub struct OrbitApp {
     workflow_menu_highlight: crate::ui::menu::MenuState,
     /// Focus handle that carries the `WorkflowMenu` key context while open.
     workflow_menu_focus: FocusHandle,
-    /// `get_entries` cursor for the bridge's quota snapshots. Entry ids are
+    /// `get_entries` cursor for quota and approval history. Entry ids are
     /// per-session, so this resets when the active session changes.
     quota_entries_cursor: Option<String>,
-    /// One bridge poll in flight at a time.
-    quota_entries_inflight: bool,
+    /// Request ID of the one session-entry poll in flight.
+    quota_entries_inflight: Option<String>,
     /// Remaining fast (bootstrap) polls for a fresh session; 0 = steady state.
     quota_entries_bootstrap: u8,
     /// When the next bridge poll is due; throttles the 90 ms heartbeat.
@@ -2854,6 +2855,7 @@ impl OrbitApp {
             host,
             refreshing: false,
             session_details_open: false,
+            approval_history: approval_history::ApprovalHistory::default(),
             session_name_editing: false,
             pending_session_rename: None,
             pending_session_branch: None,
@@ -2921,7 +2923,7 @@ impl OrbitApp {
             workflow_menu_highlight: crate::ui::menu::MenuState::default(),
             workflow_menu_focus: cx.focus_handle(),
             quota_entries_cursor: None,
-            quota_entries_inflight: false,
+            quota_entries_inflight: None,
             quota_entries_bootstrap: QUOTA_ENTRY_BOOTSTRAP_POLLS,
             quota_entries_next_poll: Instant::now(),
             provider_auth_dirty: false,
@@ -4599,9 +4601,14 @@ pub(crate) enum UpdateDialog {
 struct ProviderEditor {
     /// Existing provider id, or `None` when adding a new one.
     original_id: Option<String>,
-    /// Present in the live catalog — a built-in, or a custom provider pi has
-    /// already loaded. Allows saving with an empty model list (an override).
+    /// Present in the running Pi catalog when the dialog opened.
     in_catalog: bool,
+    catalog: std::collections::BTreeMap<String, ModelEntry>,
+    details: providers::ProviderDetails,
+    original_model_ids: Vec<String>,
+    model_edits: std::collections::BTreeMap<(String, bool), ProviderModelDraft>,
+    expanded_model: Option<String>,
+    _models_observer: Subscription,
     id: Entity<ComposerInput>,
     name: Entity<ComposerInput>,
     base_url: Entity<ComposerInput>,
@@ -4614,11 +4621,12 @@ struct ProviderEditor {
     error: Option<String>,
     /// A **Fetch models** request is in flight (#131).
     fetching: bool,
-    /// Ids the last successful fetch returned, offered as click-to-select
-    /// chips under the model field (#131). Empty until a fetch runs.
-    fetched: Vec<String>,
     /// The in-flight fetch; dropping the editor cancels its result.
     _fetch: Option<gpui::Task<()>>,
+}
+
+struct ProviderModelDraft {
+    fields: Vec<(&'static str, Entity<ComposerInput>)>,
 }
 
 /// The API-key editor's open state (one field, provider-scoped).
@@ -4935,6 +4943,7 @@ mod queue;
 use queue::{QueueClear, QueueEntry, QueueState};
 mod runtime;
 mod search;
+mod approval_history;
 mod session;
 mod session_status;
 mod settings;

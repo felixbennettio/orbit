@@ -593,6 +593,13 @@ legacy app today:
 
 ### Implementation status (living)
 
+Automatic titles use Pi’s detached settle hook and Orbit’s selected title model.
+Untitled sessions start with their first exchange. Orbit-managed titles can
+refresh after a substantial topic change using a bounded window of recent text
+exchanges. A Pi custom entry records the native title entry and the last
+assessed exchange. Manual names and older names without a matching entry stay
+fixed until the user chooses **Generate title**.
+
 The local Git page can use a working tree chosen through the native folder
 picker. Orbit validates the working tree off-thread and stores its root per
 workspace in `~/.orbit-pi/git-repositories.json`. The page shows the root and
@@ -972,6 +979,14 @@ The guard accepts an exact `ALLOW` for one call while the current policy, model,
 and user evidence still permit it. Other outcomes show an explanation alongside
 manual approval. The model preference in `~/.orbit-pi/auto-review.json` applies
 only to Auto Review.
+
+Session Details reads the guard’s versioned approval records through Pi’s
+`get_entries` cursor. Pi saves them as `orbit:approval-history` custom entries
+outside model context. Records carry the originating session ID, UTC timestamp,
+tool family, reviewer model when invoked, fixed reason code, and any human
+choice observed by the guard. The parent records delegated approvals when it
+handles the relay. The record describes the approval decision at that boundary,
+since a child still checks its ceiling and live policy before running the tool.
 
 The Report a bug draft generator has a searchable model selector. It defaults to the active session model and saves an independent override in `~/.orbit-pi/bug-report-model.json`, leaving both the session and commit-message model unchanged.
 

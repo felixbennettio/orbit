@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Automatic title refresh.** Orbit can update its session titles when the
+  conversation changes topic substantially. Manual and older untracked names
+  stay fixed until you choose **Generate title**.
+
 - **Choose a Git repository for a workspace.** Use the Git page to select an
   existing working tree, change the selection, or return to the workspace folder.
   GitHub’s **Fix with agent** and **Review with agent** draft a new task in that
@@ -28,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Subagent access profiles.** Settings → Subagents can follow the parent session’s access live or set a custom mode for new children. Tool ceilings, workflow restrictions, explicit denies, and remote restrictions still apply.
 
 - **Auto Review access mode.** Select it per session from the composer or Settings → Permissions. In Build, reads run directly and eligible actions that need approval go to the selected reviewer, including those of inheriting local subagents in the same workspace. Manual confirmations show why the reviewer declined or could not review the action. The model preference applies only to this access mode.
+
+- **Approval history.** Session Details shows saved reviewer outcomes and human Allow or Deny responses for the conversation, including subagent relays. The records include UTC timestamps, the review model when invoked, and fixed reason codes. Tool inputs, prompt excerpts, and reviewer prose stay out of these records.
 
 - **Read-only Bash chains in Plan and Ask.** Static commands such as `cd repo && git status` and `rg TODO src | head` pass when every stage is read-only. Runtime expansion and write redirections remain blocked.
 

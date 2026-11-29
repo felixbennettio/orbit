@@ -52,7 +52,7 @@ test("firstExchange finds the first user and assistant text and counts prompts",
     { type: "model_change" },
     { type: "message", message: { role: "user", content: "first prompt" } },
     { type: "message", message: { role: "assistant", content: [{ type: "toolCall" }] } },
-    { type: "message", message: { role: "assistant", content: [{ type: "text", text: "answer" }] } },
+    { type: "message", id: "answer", message: { role: "assistant", content: [{ type: "text", text: "answer" }] } },
     { type: "message", message: { role: "user", content: "second prompt" } },
     { type: "message", message: { role: "assistant", content: [{ type: "text", text: "second answer" }] } },
   ];
@@ -62,6 +62,7 @@ test("firstExchange finds the first user and assistant text and counts prompts",
   assert.deepEqual(firstExchange(entries), {
     user: "first prompt",
     assistant: "answer",
+    cursor: "answer",
     userCount: 2,
   });
 });

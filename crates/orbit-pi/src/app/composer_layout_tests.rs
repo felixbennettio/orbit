@@ -582,18 +582,18 @@ fn the_thinking_chip_appears_only_when_the_model_has_a_ladder(cx: &mut gpui::Tes
 /// label that says so. The chip itself never leaves either way — hiding it
 /// outright would strand the mode on a control that no longer exists.
 #[gpui::test]
-fn the_access_chip_names_the_mode_only_when_it_is_not_the_default(cx: &mut gpui::TestAppContext) {
+fn the_access_chip_names_every_mode(cx: &mut gpui::TestAppContext) {
     use crate::access::AccessMode;
     use crate::theme::{Theme, ThemeId};
 
     cx.update(|cx| cx.set_global(Theme::for_id(ThemeId::Orbit)));
     let app = cx.update(|cx| cx.new(OrbitApp::new));
 
-    for (mode, labelled) in [
-        (AccessMode::Supervised, false),
-        (AccessMode::AutoAcceptEdits, true),
-        (AccessMode::AutoReview, true),
-        (AccessMode::FullAccess, true),
+    for mode in [
+        AccessMode::Supervised,
+        AccessMode::AutoAcceptEdits,
+        AccessMode::AutoReview,
+        AccessMode::FullAccess,
     ] {
         let window = cx.add_empty_window();
         window.update(|_, cx| {
@@ -608,11 +608,9 @@ fn the_access_chip_names_the_mode_only_when_it_is_not_the_default(cx: &mut gpui:
             window.debug_bounds("access-chip").is_some(),
             "{mode:?} keeps the access chip on the row"
         );
-        assert_eq!(
+        assert!(
             window.debug_bounds("access-chip-label").is_some(),
-            labelled,
-            "{mode:?} should {} the mode name",
-            if labelled { "show" } else { "drop" }
+            "{mode:?} should show the mode name"
         );
 
         // The chip must not resize when the picker opens: a control that grows

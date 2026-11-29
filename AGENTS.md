@@ -282,14 +282,12 @@ contrib/orbit-guard-extension/  Orbit's bundled pi extension (loaded with
                         allow / ask / deny, most specific scope first);
                         policy.test.mjs / index.test.mjs are `node --test`
 contrib/orbit-title-extension/  Orbit's bundled pi extension (loaded with
-                        `pi --extension`): when a turn settles, asks a model
-                        for a short title from the session's first exchange
-                        and sets it with `pi.setSessionName`. Any session
-                        without a name is titled (a resumed untitled one
-                        included); an existing name is only replaced by the
-                        details panel's explicit `/generate-title`, and a
-                        transient failure is retried on a later settle, up to
-                        three times.
+                        `pi --extension`): when a turn settles, it gives unnamed sessions a
+                        title from their first exchange and uses
+                        bounded recent exchanges to refresh Orbit-managed titles after a
+                        substantial topic change. It persists ownership and assessment progress
+                        in a Pi custom entry tied to the current `session_info` ID. Manual and
+                        untracked names stay fixed until `/generate-title` adopts them.
                         Reads `~/.orbit-pi/auto-title.json` (the model is the
                         active session model unless Settings → Agent picks
                         one); title.js is the pure helper set and both

@@ -37,6 +37,7 @@ use crate::theme::tokens::{
     context_menu, picker, popover, ButtonSize, DynamicSpacing, IconSize, Radius, TextSize,
 };
 use crate::theme::{self, Theme, ThemeMode};
+use crate::ui::banner::{Banner, BannerTone};
 use crate::ui::button::IconButton;
 use crate::ui::button::{quiet_icon_button, Button, ButtonVariant};
 use crate::ui::feedback::empty_state_with_action;
@@ -159,6 +160,7 @@ pub struct SidePane {
     /// next time the pane is visible.
     review_stale: bool,
     review_error: Option<String>,
+    review_warning: Option<String>,
     /// Manual-refresh feedback: the header button spins until this instant,
     /// so a click is acknowledged even when the diff read finishes instantly.
     refresh_spin_until: Option<Instant>,
@@ -259,6 +261,7 @@ impl SidePane {
             review_loading: false,
             review_stale: true,
             review_error: None,
+            review_warning: None,
             refresh_spin_until: None,
             source: Source::default(),
             follow_latest_turn: true,
@@ -907,34 +910,42 @@ impl SidePane {
                 .spawn(async move {
                     if grouped {
                         let staged = git::collect_review_diff(&cwd, Source::Staged, None)?;
-                        let unstaged = git::collect_review_diff(&cwd, Source::Unstaged, None)?;
-                        let sections = [
-                            review::SectionInput {
-                                label: tr!("git_panel.section_staged"),
-                                icon: Some("icons/minus.svg"),
-                                numstat: &staged.numstat,
-                                patch: &staged.patch,
-                                complete_context: staged.complete_context,
-                            },
-                            review::SectionInput {
-                                label: tr!("git_panel.section_changes"),
-                                icon: Some("icons/plus.svg"),
-                                numstat: &unstaged.numstat,
-                                patch: &unstaged.patch,
-                                complete_context: unstaged.complete_context,
-                            },
-                        ];
-                        return Ok::<_, String>(review::parse_sections(
-                            Source::Uncommitted,
-                            &sections,
+                        let mut sections = vec![review::SectionInput {
+                            label: tr!("git_panel.section_staged"),
+                            icon: Some("icons/minus.svg"),
+                            numstat: &staged.numstat,
+                            patch: &staged.patch,
+                            complete_context: staged.complete_context,
+                        }];
+                        let unstaged = git::collect_review_preview(&cwd, Source::Unstaged, None);
+                        let warning = match &unstaged {
+                            Ok((diff, skipped)) => {
+                                sections.push(review::SectionInput {
+                                    label: tr!("git_panel.section_changes"),
+                                    icon: Some("icons/plus.svg"),
+                                    numstat: &diff.numstat,
+                                    patch: &diff.patch,
+                                    complete_context: diff.complete_context,
+                                });
+                                skipped.then(|| tr!("sidepane.dataless_preview"))
+                            }
+                            Err(error) => Some(error.clone()),
+                        };
+                        return Ok::<_, String>((
+                            review::parse_sections(Source::Uncommitted, &sections),
+                            warning,
                         ));
                     }
-                    let data = git::collect_review_diff(&cwd, source, session.as_deref())?;
-                    Ok(review::parse_collected(
-                        source,
-                        &data.numstat,
-                        &data.patch,
-                        data.complete_context,
+                    let (data, skipped) =
+                        git::collect_review_preview(&cwd, source, session.as_deref())?;
+                    Ok((
+                        review::parse_collected(
+                            source,
+                            &data.numstat,
+                            &data.patch,
+                            data.complete_context,
+                        ),
+                        skipped.then(|| tr!("sidepane.dataless_preview")),
                     ))
                 })
                 .await;
@@ -953,6 +964,7 @@ impl SidePane {
         self.review_loading = false;
         self.review_stale = false;
         self.review_error = None;
+        self.review_warning = None;
         if let Source::LastTurn { turn_count } = self.source {
             if self.has_pending_turn_checkpoint(turn_count)
                 && !self.turn_extras.iter().any(|(turn, _)| *turn == turn_count)
@@ -1001,7 +1013,7 @@ impl SidePane {
     fn finish_review_load(
         &mut self,
         generation: u64,
-        parsed: Result<Snapshot, String>,
+        parsed: Result<(Snapshot, Option<String>), String>,
         cx: &mut Context<Self>,
     ) {
         // A newer load (e.g. a workspace or source change) wins.
@@ -1010,11 +1022,15 @@ impl SidePane {
         }
         self.review_loading = false;
         match parsed {
-            Ok(snapshot) => {
+            Ok((snapshot, warning)) => {
                 self.apply_snapshot(snapshot);
                 self.review_error = None;
+                self.review_warning = warning;
             }
-            Err(error) => self.review_error = Some(error),
+            Err(error) => {
+                self.clear_diff();
+                self.review_error = Some(error);
+            }
         }
         // A file event or manual refresh that arrived during the read must
         // trigger another read, rather than leaving this older snapshot visible.
@@ -1173,6 +1189,7 @@ impl SidePane {
         self.tree_cursor = None;
         self.review = None;
         self.review_error = None;
+        self.review_warning = None;
         self.expanded_paths.clear();
         self.collapsed_files.clear();
         self.rebuild_view_metrics();
@@ -1868,7 +1885,15 @@ impl SidePane {
                 Some(retry),
             )
         } else if let Some(snapshot) = self.review.clone() {
-            if snapshot.files.is_empty() {
+            if snapshot.files.is_empty() && self.review_warning.is_some() {
+                empty_state(
+                    theme,
+                    "icons/stop.svg",
+                    &tr!("sidepane.worktree_preview_unavailable"),
+                    self.review_warning.as_deref(),
+                    EmptyFill::Grow,
+                )
+            } else if snapshot.files.is_empty() {
                 // Nothing has landed yet, so do not claim the turn changed
                 // nothing: it has not finished.
                 let empty = if self.showing_running_turn() {
@@ -1906,7 +1931,34 @@ impl SidePane {
         if tree_visible && self.review.is_some() && self.review_error.is_none() {
             content = content.child(self.render_tree(theme, cx));
         }
-        content.into_any_element()
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .children(
+                self.review_warning
+                    .as_ref()
+                    .filter(|_| {
+                        self.review
+                            .as_ref()
+                            .is_some_and(|snapshot| !snapshot.files.is_empty())
+                    })
+                    .map(|warning| {
+                        div()
+                            .mx(DynamicSpacing::Base08.px(&theme))
+                            .my(DynamicSpacing::Base04.px(&theme))
+                            .child(
+                                Banner::new(BannerTone::Warning)
+                                    .title(tr!("sidepane.worktree_preview_unavailable"))
+                                    .detail(warning.clone())
+                                    .render(&theme),
+                            )
+                    }),
+            )
+            .child(content)
+            .into_any_element()
     }
 
     fn render_diff(
@@ -3073,7 +3125,7 @@ mod tests {
                     pane.set_workspace(Some("new".into()), cx);
                     assert!(pane.review.is_none());
                     assert_eq!(pane.review_loading, open);
-                    pane.finish_review_load(generation, Ok(old), cx);
+                    pane.finish_review_load(generation, Ok((old, None)), cx);
                     assert!(
                         pane.review.is_none(),
                         "old workspace result must be ignored"
@@ -3213,7 +3265,8 @@ mod tests {
                 pane.load_generation = 10;
                 pane.mark_review_stale(cx);
                 let snapshot = crate::review::parse_collected(Source::Uncommitted, "", "", false);
-                pane.finish_review_load(10, Ok(snapshot), cx);
+                pane.finish_review_load(10, Ok((snapshot, Some("cloud-only".to_string()))), cx);
+                assert_eq!(pane.review_warning.as_deref(), Some("cloud-only"));
                 assert_eq!(
                     pane.load_generation, 11,
                     "a dirty in-flight load must be retried"
@@ -3223,6 +3276,8 @@ mod tests {
                 pane.open = false;
                 pane.finish_review_load(11, Err("read failed".to_string()), cx);
                 assert_eq!(pane.review_error.as_deref(), Some("read failed"));
+                assert!(pane.review.is_none());
+                assert!(pane.review_warning.is_none());
             });
         });
     }

@@ -119,9 +119,11 @@ Select **Auto Review** from the composer or the Permissions baseline for a
 local main session. Settings → Permissions shows the independent review model
 picker while that session is in Auto Review. Switching access modes keeps the
 saved model. In Build, Auto Review makes the same tool families available as
-Full access. Known read tools and exact inspection commands such as `pwd` run
-without review by default. File changes, network calls, and other
-unverified calls can go to the reviewer. Explicit Ask still prompts you and
+Full access. The default exemption applies to Pi's registered core read tools
+and exact inspection commands such as `pwd` through Pi's core `bash` tool.
+An extension or SDK tool that uses the same name goes through the normal
+review path. File changes, network calls, and other unverified calls can go to
+the reviewer. Explicit Ask still prompts you and
 Deny blocks the call. Plan and Ask retain their read-only limits, remote
 sessions stay Supervised, and child tool ceilings still apply.
 
@@ -131,20 +133,32 @@ launched the child, with original text captured before Pi's prompt expansion.
 Missing or stale intent falls back to the parent's approval bar. A missing
 per-session access mode falls back to Supervised.
 
-For eligible reviews, the selected model provider receives the proposed tool
-arguments and the text of the latest user message. An exact `ALLOW` applies
-to that single call. The guard rechecks the active access mode, workflow, rules,
-and saved model before using a verdict. Only Auto Review uses the saved model.
+For eligible reviews with user text, the selected model provider receives the
+proposed tool arguments and the verified text of the latest user message. If
+the prompt includes images, the provider receives an attachment flag. Images
+and assistant summaries are excluded. If the reviewer needs to see an image
+to verify a call, it should ask for manual approval. For image-only prompts,
+the reviewer receives the tool name and attachment flag, with the arguments
+withheld. Any `ALLOW` for an image-only prompt still requires manual approval.
+Otherwise, an exact `ALLOW` applies to that single call. The guard rechecks the
+active access mode, workflow, rules, and saved model before using a verdict.
+Only Auto Review uses the saved model.
 
-If the review requests manual approval, the approval bar shows the model's
-reason when it is safe to display. Skipped, failed, and inconclusive reviews
-show a localized explanation. Prompts with image attachments or expanded
-input are excluded. The guard also skips evidence containing recognized
-credentials, configured secret values, or image payloads. Further secrets may
-appear as ordinary text, so use manual approval for requests with sensitive
-content. A long tool argument, such as a heredoc containing a screenshot, can
-exceed the 24,000-character evidence limit and requires manual approval. The
-guard rejects partial evidence.
+The approval bar shows the model's reason when it asks for manual approval and
+its explanation is safe to display. Skipped, failed, and inconclusive reviews
+show a localized explanation. Virtual models are unsupported for Auto Review.
+Choose a nonvirtual model in Settings → Permissions to use the reviewer.
+Expanded and unverified input still require manual approval. The guard skips
+sending evidence containing recognized credentials, configured secret values,
+or image payloads. Other secrets may appear as ordinary text, so use manual
+approval for sensitive requests. Tool arguments that exceed the
+24,000-character evidence limit require manual approval. Auto Review cannot
+authorize a call from partial evidence.
+
+Session Details → **Approval history** lists the recorded disposition and human
+choice, when available. It refreshes while the panel is open even without the
+quota or workflow extension. If a refresh fails, it shows a notice and keeps
+the previously loaded entries visible.
 
 ## Storage and failure behaviour
 
