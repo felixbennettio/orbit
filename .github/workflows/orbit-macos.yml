@@ -16,10 +16,64 @@ on:
       - 'contrib/orbit-guard-extension/**'
 permissions:
   contents: read
+concurrency:
+  group: orbit-macos-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
+  regressions:
+    runs-on: macos-26
+    timeout-minutes: ${{ inputs.full_test_optimization && 80 || 45 }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec
+        with:
+          toolchain: stable
+          targets: aarch64-apple-darwin
+      - name: Cache ARM64 regression dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          key: macos-26-aarch64-apple-darwin-regressions
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22.19.0'
+      - name: Test bundled extensions
+        run: node --test $(find contrib -name '*.test.mjs' | sort)
+      - name: Verify image content against Pi 1.6.1
+        run: |
+          npm install --prefix "$RUNNER_TEMP/orbit-pi-contract" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.6.1
+          ORBIT_PI_AGENT_SESSION_MODULE="$RUNNER_TEMP/orbit-pi-contract/node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js" node --test scripts/test-pi-image-content.mjs
+      - name: Test Orbit regressions
+        env:
+          ORBIT_TEST_OPT_LEVEL: ${{ inputs.full_test_optimization && '3' || '0' }}
+        run: |
+          set -euo pipefail
+          result=0
+          # Optimize dependencies as usual and keep codegen for the large test
+          # harness cheap by default. The workflow input can opt into -O3.
+          orbit_test_config="profile.release.package.orbit-pi.opt-level=$ORBIT_TEST_OPT_LEVEL"
+          mkdir -p "$RUNNER_TEMP/orbit-cargo-timings"
+          cargo test --config "$orbit_test_config" --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin --no-run --timings
+          cp target/cargo-timings/cargo-timing.html "$RUNNER_TEMP/orbit-cargo-timings/orbit-pi-tests.html"
+          for filter in file_link markdown_links editor_file auto_review review_model_picker_follows approval_reason_is_separate the_default_table_matches auto_title queue_edit_tests cancel_tests stop_escalation_tests session_status session_park_tests pi_network pending_approval composer_draft_tests access_mode_stays_in_the_footer the_access_chip_names_every_mode macos_backspace_dispatch literal_null_tool_arguments profile_access_round_trips null_edit_result retry project_archive_tests subagent_single_usage_stays_in_the_status_row reorder_disambiguates_projects_with_duplicate_labels archiving_a_workspace_archives_only_its_sessions git_panel::repository::tests:: git::tests::background_worktree_ sidepane::tests::change_during_load_is_retried_and_errors_are_visible approval_history::tests:: providers::tests:: approval_preserves_complete_visible_opinion opening_a_session_can_close_usage_after_the_page_update parent_model_choice_round_trips_without_changing_other_profile_settings; do
+            cargo test --config "$orbit_test_config" --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin "$filter" || result=1
+          done
+          cargo test --locked --release -p orbit-rpc --target aarch64-apple-darwin --lib state_heartbeat || result=1
+          exit "$result"
+      - name: Upload regression Cargo timings
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: Orbit-Pi-Test-Timings-${{ github.sha }}
+          path: ${{ runner.temp }}/orbit-cargo-timings/orbit-pi-tests.html
+          if-no-files-found: ignore
+          retention-days: 3
+
   arm64:
     runs-on: macos-26
-    timeout-minutes: 110
+    timeout-minutes: 70
     env:
       SIGNING: '0'
       SKIP_BUILD: '1'
@@ -32,41 +86,19 @@ jobs:
         with:
           toolchain: stable
           targets: aarch64-apple-darwin
-      - name: Cache ARM64 Cargo dependencies
+      - name: Cache ARM64 release dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: macos-26-aarch64-apple-darwin-release
-      - uses: actions/setup-node@v4
-        with:
-          node-version: '22.19.0'
-      - name: Test bundled extensions
-        run: node --test $(find contrib -name '*.test.mjs' | sort)
-      - name: Verify image content against Pi 1.6.1
-        run: |
-          npm install --prefix "$RUNNER_TEMP/orbit-pi-contract" --ignore-scripts --no-audit --no-fund @earendil-works/pi-coding-agent@1.6.1
-          ORBIT_PI_AGENT_SESSION_MODULE="$RUNNER_TEMP/orbit-pi-contract/node_modules/@earendil-works/pi-coding-agent/dist/core/agent-session.js" node --test scripts/test-pi-image-content.mjs
-      - name: Test Orbit regressions
-        env:
-          ORBIT_TEST_OPT_LEVEL: ${{ inputs.full_test_optimization && '3' || '1' }}
-        run: |
-          set -euo pipefail
-          result=0
-          # Most of the cold build is optimizing the large orbit-pi test harness.
-          orbit_test_config="profile.release.package.orbit-pi.opt-level=$ORBIT_TEST_OPT_LEVEL"
-          mkdir -p "$RUNNER_TEMP/orbit-cargo-timings"
-          cargo test --config "$orbit_test_config" --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin --no-run --timings
-          cp target/cargo-timings/cargo-timing.html "$RUNNER_TEMP/orbit-cargo-timings/orbit-pi-tests.html"
-          for filter in file_link markdown_links editor_file auto_review review_model_picker_follows approval_reason_is_separate the_default_table_matches auto_title queue_edit_tests cancel_tests stop_escalation_tests session_status session_park_tests pi_network pending_approval composer_draft_tests access_mode_stays_in_the_footer the_access_chip_names_every_mode macos_backspace_dispatch literal_null_tool_arguments profile_access_round_trips null_edit_result retry project_archive_tests subagent_single_usage_stays_in_the_status_row reorder_disambiguates_projects_with_duplicate_labels archiving_a_workspace_archives_only_its_sessions git_panel::repository::tests:: git::tests::background_worktree_ sidepane::tests::change_during_load_is_retried_and_errors_are_visible approval_history::tests:: providers::tests:: approval_preserves_complete_visible_opinion opening_a_session_can_close_usage_after_the_page_update parent_model_choice_round_trips_without_changing_other_profile_settings; do
-            cargo test --config "$orbit_test_config" --locked --release -p orbit-pi --bin orbit-pi --target aarch64-apple-darwin "$filter" || result=1
-          done
-          cargo test --locked --release -p orbit-rpc --target aarch64-apple-darwin --lib state_heartbeat || result=1
-          exit "$result"
       - name: Compile and verify arm64 binary
         id: compile
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$GITHUB_SHA"
-          cargo build --locked --release --timings -p orbit-pi --target aarch64-apple-darwin
+          mkdir -p "$RUNNER_TEMP/orbit-cargo-timings"
+          # Split Orbit's large crate into smaller LLVM units while keeping -O3.
+          cargo build --config profile.release.package.orbit-pi.codegen-units=64 \
+            --locked --release --timings -p orbit-pi --target aarch64-apple-darwin
           cp target/cargo-timings/cargo-timing.html "$RUNNER_TEMP/orbit-cargo-timings/orbit-pi-release.html"
           lipo target/aarch64-apple-darwin/release/orbit-pi -verify_arch arm64
       - name: Package and verify DMG
