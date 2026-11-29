@@ -941,7 +941,8 @@ steps and its report). The parent's working line names the child while it runs, 
 counts delegations instead of "Ran 1 tool". Settings → Subagents manages the whole
 library in-app: the list groups builtins and user files, and the detail column edits the capability
 tier (which writes the `tools:` line and derives the child's ceiling), the workflow mode, access
-(inherit the parent live or pin a custom mode for new children), the model,
+(inherit the parent live or pin a custom mode for new children), the model
+(inherit, fixed, or let the parent choose an available Pi model per task),
 the thinking level, the description and the prompt. Saves are surgical — only the five keys Orbit
 owns change, and a file edited elsewhere is never clobbered without an explicit overwrite; a user
 agent can be created, duplicated, renamed, disabled, deleted (Undo restores the exact bytes) and
@@ -977,16 +978,18 @@ approval requests use the selected model in eligible local sessions and
 same-workspace inheriting subagents. Explicit Ask stays manual and Deny blocks.
 The guard accepts an exact `ALLOW` for one call while the current policy, model,
 and user evidence still permit it. Other outcomes show an explanation alongside
-manual approval. The model preference in `~/.orbit-pi/auto-review.json` applies
-only to Auto Review.
+manual approval. The approval bar shows the complete visible reviewer reply as
+scrollable plain text. The model preference in
+`~/.orbit-pi/auto-review.json` applies only to Auto Review.
 
 Session Details reads the guard’s versioned approval records through Pi’s
 `get_entries` cursor. Pi saves them as `orbit:approval-history` custom entries
 outside model context. Records carry the originating session ID, UTC timestamp,
 tool family, reviewer model when invoked, fixed reason code, and any human
-choice observed by the guard. The parent records delegated approvals when it
-handles the relay. The record describes the approval decision at that boundary,
-since a child still checks its ceiling and live policy before running the tool.
+choice observed by the guard. The parent
+records delegated approvals when it handles the relay. The record describes the
+approval decision at that boundary, since a child still checks its ceiling and
+live policy before running the tool.
 
 The Report a bug draft generator has a searchable model selector. It defaults to the active session model and saves an independent override in `~/.orbit-pi/bug-report-model.json`, leaving both the session and commit-message model unchanged.
 

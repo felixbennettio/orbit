@@ -29,11 +29,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Stuck sessions.** The run status distinguishes a responsive stall, confirmed finalization, and an unresponsive Pi. Orbit can recover a missed settle with the Pi 1.6.1 RPC patch. An unanswered Stop reaps the old process off the UI thread and reconnects to the same saved session when available, preserving drafts.
 
+- **Parent chooses for subagent models.** Opt a profile in to per-task model selection from Pi’s available models. Tasks without a model use the parent’s current model.
+
 - **Subagent access profiles.** Settings → Subagents can follow the parent session’s access live or set a custom mode for new children. Tool ceilings, workflow restrictions, explicit denies, and remote restrictions still apply.
 
 - **Auto Review access mode.** Select it per session from the composer or Settings → Permissions. In Build, reads run directly and eligible actions that need approval go to the selected reviewer, including those of inheriting local subagents in the same workspace. Manual confirmations show why the reviewer declined or could not review the action. The model preference applies only to this access mode.
 
 - **Approval history.** Session Details shows saved reviewer outcomes and human Allow or Deny responses for the conversation, including subagent relays. The records include UTC timestamps, the review model when invoked, and fixed reason codes. Tool inputs, prompt excerpts, and reviewer prose stay out of these records.
+
+- **Auto Review explanations.** Manual approvals display the complete visible reviewer reply as scrollable plain text.
 
 - **Read-only Bash chains in Plan and Ask.** Static commands such as `cd repo && git status` and `rg TODO src | head` pass when every stage is read-only. Runtime expansion and write redirections remain blocked.
 

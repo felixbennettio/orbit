@@ -148,18 +148,114 @@ async function callTool(
   pi,
   spawn,
   params,
-  { signal, onUpdate, sessionId = "session-a", cwd = "/repo", branch = [], counts = new Map(), env } = {},
+  { signal, onUpdate, sessionId = "session-a", cwd = "/repo", branch = [], counts = new Map(), env, modelContext } = {},
 ) {
   return executeTool({
     params,
     signal,
     onUpdate,
-    ctx: ctx(sessionId, cwd, branch),
+    ctx: { ...ctx(sessionId, cwd, branch), ...modelContext },
     pi,
     deps: deps(spawn, env ? { env } : {}),
     counts,
   });
 }
+
+const parentModel = { provider: "example", id: "parent" };
+const chosenModel = { provider: "configured~account", id: "org/chosen:free" };
+const modelContext = {
+  model: parentModel,
+  modelRegistry: { getAvailable: () => [parentModel, chosenModel] },
+};
+const chosenModelId = `${chosenModel.provider}/${chosenModel.id}`;
+
+function childModel(call) {
+  return call.argv[call.argv.indexOf("--model") + 1];
+}
+
+for (const shape of ["single", "chain", "parallel"]) {
+  test(`parent chooses uses an exact model per ${shape} task and otherwise inherits`, async () => {
+    writeOrbitFile("subagents.json", { agents: { scout: { modelMode: "parent-chooses" } } });
+    const requested = { agent: "scout", task: "read", model: chosenModelId };
+    const inherited = { agent: "scout", task: "read again" };
+    const spawn = fakeSpawn(successfulChild);
+    const requests = shape === "single" ? [requested, inherited]
+      : [shape === "chain" ? { chain: [requested, inherited] } : { tasks: [requested, inherited] }];
+    for (const params of requests) {
+      await callTool(fakePi(), spawn, params, { modelContext });
+    }
+    assert.deepEqual(spawn.calls.map(childModel), [chosenModelId, "example/parent"]);
+    for (const call of spawn.calls) {
+      assert.equal(call.options.env.ORBIT_SUBAGENT_CEILING, "read");
+      assert.ok(call.argv.includes("--tools"));
+    }
+    assert.equal(spawn.calls[0].options.env.ORBIT_SUBAGENT_REQUESTED_MODEL, chosenModelId);
+    assert.ok(spawn.calls[0].argv.includes("--extension"));
+    assert.equal(spawn.calls[1].options.env.ORBIT_SUBAGENT_REQUESTED_MODEL, undefined);
+  });
+}
+
+test("registration exposes per-task model input and identifies opted-in agents", () => {
+  writeOrbitFile("subagents.json", { agents: { scout: { modelMode: "parent-chooses" } } });
+  const pi = fakePi();
+  startSession(pi);
+  const { description, parameters } = pi.tools[0];
+  assert.match(description, /scout.*Parent chooses/);
+  assert.doesNotMatch(description, /reviewer.*Parent chooses/);
+  assert.match(description, /exact `provider\/model` ID/);
+  assert.equal(parameters.properties.model.type, "string");
+  for (const input of ["chain", "tasks"]) {
+    assert.equal(parameters.properties[input].items.properties.model.type, "string");
+  }
+  assert.match(parseRequest({ model: chosenModelId, tasks: [{ agent: "scout", task: "read" }] }).error, /each task/);
+});
+
+test("a child blocks its task before inference if Pi resolves a fallback model", (t) => {
+  const pi = fakePi();
+  const log = t.mock.method(console, "error", () => {});
+  activate(pi, deps(fakeSpawn(), { env: {
+    ORBIT_SUBAGENT_DEPTH: "1",
+    ORBIT_SUBAGENT_REQUESTED_MODEL: chosenModelId,
+  } }));
+  const [input] = pi.handlers.get("input");
+  assert.deepEqual(input({}, modelContext), { action: "handled" });
+  assert.match(log.mock.calls[0].arguments[0], /Requested model .* unavailable in the delegated Pi session/);
+  assert.deepEqual(input({}, { model: chosenModel, modelRegistry: { getAvailable: () => [] } }), { action: "handled" });
+  assert.equal(input({}, { ...modelContext, model: chosenModel }), undefined);
+});
+
+test("model override is refused on inherited and fixed profiles", async () => {
+  fs.writeFileSync(path.join(home, ".pi", "agent", "agents", "reviewer.md"),
+    "---\nname: reviewer\ndescription: Review\nmodel: example/fixed\ntools: read\n---\nReview.");
+  // A portable pin still applies if an external edit adds it to an opt-in profile.
+  writeOrbitFile("subagents.json", { agents: { reviewer: { modelMode: "parent-chooses" } } });
+  const spawn = fakeSpawn(successfulChild);
+  for (const agent of ["scout", "reviewer"]) {
+    const result = await callTool(fakePi(), spawn, { agent, task: "read", model: chosenModelId }, { modelContext });
+    assert.match(result.content[0].text, /Parent chooses/);
+  }
+  assert.equal(spawn.calls.length, 0);
+  await callTool(fakePi(), spawn, { agent: "reviewer", task: "read" }, { modelContext });
+  assert.deepEqual(spawn.calls.map(childModel), ["example/fixed"]);
+});
+
+test("invalid, unavailable and out-of-scope models refuse the entire batch before spawn", async () => {
+  writeOrbitFile("subagents.json", { agents: { scout: { modelMode: "parent-chooses" } } });
+  const spawn = fakeSpawn(successfulChild);
+  for (const [model, sessionModels, expected] of [
+    ["chosen", modelContext, /provider\/model/],
+    ["", modelContext, /provider\/model/],
+    ["configured~account/org/choose", modelContext, /not available/],
+    [chosenModelId, { ...modelContext, modelRegistry: undefined }, /not available/],
+    [chosenModelId, { ...modelContext, scopedModels: [{ model: parentModel }] }, /outside.*scope/],
+  ]) {
+    const result = await callTool(fakePi(), spawn, { tasks: [
+      { agent: "scout", task: "first" }, { agent: "scout", task: "second", model },
+    ] }, { modelContext: sessionModels });
+    assert.match(result.content[0].text, expected);
+  }
+  assert.equal(spawn.calls.length, 0);
+});
 
 test("activation registers nothing until the session starts", () => {
   const pi = fakePi();

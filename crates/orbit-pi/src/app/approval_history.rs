@@ -68,16 +68,7 @@ impl ApprovalRecord {
         let reason = data
             .get("reason")
             .and_then(Value::as_str)
-            .and_then(|code| {
-                // `reviewer` is a fixed audit code. Freeform explanation text
-                // belongs only to the live approval UI.
-                let code = if code == "reviewer" {
-                    "reviewer_ask"
-                } else {
-                    code
-                };
-                serde_json::from_value(serde_json::json!({ "code": code })).ok()
-            });
+            .and_then(ApprovalReason::from_audit);
         let model = data.get("model").and_then(|model| {
             let provider = model.get("provider")?.as_str()?;
             let id = model.get("id")?.as_str()?;

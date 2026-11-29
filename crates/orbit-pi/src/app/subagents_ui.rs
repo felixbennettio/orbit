@@ -86,6 +86,7 @@ pub(super) struct SubagentEditor {
     pub name: Entity<ComposerInput>,
     pub description: Entity<ComposerInput>,
     pub model: Entity<ComposerInput>,
+    parent_chooses_model: bool,
     pub thinking: Entity<ComposerInput>,
     pub prompt: Entity<ComposerInput>,
     pub tools: Option<Vec<String>>,
@@ -105,6 +106,7 @@ struct Baseline {
     name: String,
     description: String,
     model: String,
+    parent_chooses_model: bool,
     thinking: String,
     prompt: String,
     tools: Option<Vec<String>>,
@@ -131,6 +133,7 @@ impl SubagentEditor {
         !(same(&self.name, &self.baseline.name)
             && same(&self.description, &self.baseline.description)
             && same(&self.model, &self.baseline.model)
+            && self.parent_chooses_model == self.baseline.parent_chooses_model
             && same(&self.thinking, &self.baseline.thinking)
             && same(&self.prompt, &self.baseline.prompt)
             && self.tools == self.baseline.tools
@@ -1312,6 +1315,23 @@ impl OrbitApp {
         )
     }
 
+    pub(super) fn apply_subagent_model_choice(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let value = match ix {
+            0 | 1 => String::new(),
+            _ => match self.available_models.get(ix - 2) {
+                Some(model) => format!("{}/{}", model.provider, model.id),
+                // Keep a file pin missing from this machine's catalog intact.
+                None => return,
+            },
+        };
+        if let Some(editor) = self.subagent_editor.as_mut() {
+            editor.parent_chooses_model = ix == 1;
+            let model = editor.model.clone();
+            model.update(cx, |input, cx| input.set_text(value, cx));
+        }
+        cx.notify();
+    }
+
     fn subagent_model_section(
         &self,
         theme: &Theme,
@@ -1320,9 +1340,8 @@ impl OrbitApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let model_text = editor.model.read(cx).text().trim().to_string();
-        // Index 0 inherits the session's model. A pin the catalog cannot
-        // resolve keeps its own row, so an honest value is never rewritten as
-        // "session model" by a stray click.
+        // The first two rows are policy choices, followed by catalog pins.
+        // An unavailable pin keeps its own row.
         let session_label = if self.model_label.is_empty() {
             tr!("subagents_ui.use_session_model")
         } else {
@@ -1331,7 +1350,7 @@ impl OrbitApp {
                 model = self.model_label.clone()
             )
         };
-        let mut options = vec![session_label];
+        let mut options = vec![session_label, tr!("subagents_ui.parent_chooses_model")];
         options.extend(self.available_models.iter().map(|model| {
             format!(
                 "{} · {}",
@@ -1340,14 +1359,18 @@ impl OrbitApp {
             )
         }));
         let selected = if model_text.is_empty() {
-            0
+            if editor.parent_chooses_model {
+                1
+            } else {
+                0
+            }
         } else {
             match self
                 .available_models
                 .iter()
                 .position(|model| format!("{}/{}", model.provider, model.id) == model_text)
             {
-                Some(ix) => ix + 1,
+                Some(ix) => ix + 2,
                 None => {
                     options.push(model_text.clone());
                     options.len() - 1
@@ -2280,6 +2303,7 @@ impl OrbitApp {
             agent.name(),
             &agent.fields.description,
             agent.fields.model.clone(),
+            self.subagent_config.parent_chooses_model(agent.name()),
             agent.fields.thinking.clone(),
             agent.fields.tools.clone(),
             mode,
@@ -2298,6 +2322,7 @@ impl OrbitApp {
         name: &str,
         description: &str,
         model: Option<String>,
+        parent_chooses_model: bool,
         thinking: Option<String>,
         tools: Option<Vec<String>>,
         mode: &'static str,
@@ -2320,6 +2345,7 @@ impl OrbitApp {
                 })
             };
         let model_value = model.unwrap_or_default();
+        let parent_chooses_model = parent_chooses_model && model_value.is_empty();
         let thinking_value = thinking.unwrap_or_default();
         let name_input = text_input(
             cx,
@@ -2373,6 +2399,7 @@ impl OrbitApp {
             name: name_input,
             description: description_input,
             model: model_input,
+            parent_chooses_model,
             thinking: thinking_input,
             prompt: prompt_input,
             tools: tools.clone(),
@@ -2385,6 +2412,7 @@ impl OrbitApp {
                 name: name.to_string(),
                 description: description.to_string(),
                 model: model_value,
+                parent_chooses_model,
                 thinking: thinking_value,
                 prompt,
                 tools,
@@ -2404,6 +2432,7 @@ impl OrbitApp {
             "",
             "",
             None,
+            false,
             None,
             Some(Tier::Read.tools()),
             "inherit",
@@ -2445,6 +2474,7 @@ impl OrbitApp {
             &name,
             &format!("{} (copy)", agent.fields.description),
             agent.fields.model.clone(),
+            self.subagent_config.parent_chooses_model(agent.name()),
             agent.fields.thinking.clone(),
             agent.fields.tools.clone(),
             mode,
@@ -2778,6 +2808,7 @@ impl OrbitApp {
                 }
                 config.set_mode(&name, editor.mode);
                 config.set_access(&name, editor.access);
+                config.set_parent_chooses_model(&name, editor.parent_chooses_model);
                 if let Err(error) = subagents::save(&config) {
                     self.subagent_error = Some(error);
                     return;
@@ -2872,16 +2903,24 @@ impl OrbitApp {
             if !self.subagent_config.agent_enabled(agent.name()) {
                 continue;
             }
-            lines.push(format!(
+            let mut line = format!(
                 "  {:<10} {} · {}",
                 agent.name(),
                 capability_label(agent.ceiling()),
                 agent.fields.description.trim()
-            ));
+            );
+            if agent.fields.model.is_none()
+                && self.subagent_config.parent_chooses_model(agent.name())
+            {
+                line.push_str(" · ");
+                line.push_str(&tr!("subagents_ui.parent_chooses_model"));
+            }
+            lines.push(line);
         }
         lines.push(String::new());
         lines.push(tr!("subagents_ui.preview_capability_note"));
         lines.push(tr!("subagents_ui.preview_modes"));
+        lines.push(tr!("subagents_ui.preview_model_override"));
         lines.push(tr!("subagents_ui.preview_tail"));
         lines.push(String::new());
         lines.push(tr!("subagents_ui.preview_skip"));
@@ -3273,6 +3312,7 @@ mod tests {
             app.update(cx, |app, _| {
                 app.subagents = crate::subagent_file::builtin_agents();
                 app.subagent_config = crate::subagents::Config::default();
+                app.subagent_config.set_parent_chooses_model("scout", true);
                 app.subagent_preview()
             })
         });
@@ -3280,10 +3320,17 @@ mod tests {
             preview.starts_with(&tr!("subagents_ui.preview_heading")),
             "{preview}"
         );
-        assert!(preview.contains("scout"), "{preview}");
+        assert!(
+            preview.lines().any(|line| {
+                line.trim_start().starts_with("scout ")
+                    && line.ends_with(&tr!("subagents_ui.parent_chooses_model"))
+            }),
+            "{preview}"
+        );
         for key in [
             "subagents_ui.preview_capability_note",
             "subagents_ui.preview_modes",
+            "subagents_ui.preview_model_override",
             "subagents_ui.preview_tail",
             "subagents_ui.preview_skip",
         ] {
@@ -3652,11 +3699,10 @@ mod tests {
         });
     }
 
-    /// The model control writes the file's `provider/id`, and its first row
-    /// clears the pin. A value the catalog cannot resolve stays clickable but
-    /// inert, so an unavailable pin is never silently rewritten.
+    /// The model control can inherit, delegate the choice, or write a file pin.
+    /// Trying to select an unavailable pin leaves its value intact.
     #[gpui::test]
-    fn the_model_select_pins_and_clears_the_agent_model(cx: &mut gpui::TestAppContext) {
+    fn the_model_select_switches_profile_model_modes(cx: &mut gpui::TestAppContext) {
         cx.update(|cx| cx.set_global(Theme::for_id(ThemeId::Orbit)));
         let cx = cx.add_empty_window();
         let app = cx.update(|_, cx| cx.new(OrbitApp::new));
@@ -3687,10 +3733,17 @@ mod tests {
                 };
                 assert_eq!(current(app, cx), "", "a builtin inherits until pinned");
 
-                // Row 0 is the session's model; row 1 is the only catalog entry.
                 assert!(app.apply_settings_select(SettingsSelect::SubagentModel, 1, cx));
+                let editor = app.subagent_editor.as_ref().unwrap();
+                assert!(editor.parent_chooses_model);
+                assert_eq!(current(app, cx), "");
+                assert!(editor.is_dirty(cx));
+
+                assert!(app.apply_settings_select(SettingsSelect::SubagentModel, 2, cx));
                 assert_eq!(current(app, cx), "orbit/scout-model");
-                assert!(app.subagent_editor.as_ref().unwrap().is_dirty(cx));
+                let editor = app.subagent_editor.as_ref().unwrap();
+                assert!(!editor.parent_chooses_model);
+                assert!(editor.is_dirty(cx));
 
                 assert!(app.apply_settings_select(SettingsSelect::SubagentModel, 0, cx));
                 assert_eq!(current(app, cx), "");
@@ -3699,7 +3752,7 @@ mod tests {
                 // A pin outside this machine's catalog is its own row; clicking
                 // it must not clear the value.
                 model.update(cx, |input, cx| input.set_text("elsewhere/missing", cx));
-                assert!(app.apply_settings_select(SettingsSelect::SubagentModel, 2, cx));
+                assert!(app.apply_settings_select(SettingsSelect::SubagentModel, 3, cx));
                 assert_eq!(current(app, cx), "elsewhere/missing");
             });
         });

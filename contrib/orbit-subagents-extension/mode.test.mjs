@@ -55,7 +55,7 @@ test("partial config keeps defaults and clamps the caps", () => {
   assert.equal(config.maxChildrenPerSession, DEFAULT_CONFIG.maxChildrenPerSession);
   assert.equal(config.maxTasksPerRun, 8);
   assert.equal(config.timeoutMinutes, 99);
-  assert.deepEqual(config.agents.worker, { enabled: true, mode: "build", access: "inherit" });
+  assert.deepEqual(config.agents.worker, { enabled: true, mode: "build", access: "inherit", parentChoosesModel: false });
 });
 
 test("unknown agent modes fall back to inherit", () => {

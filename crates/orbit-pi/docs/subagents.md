@@ -79,6 +79,7 @@ invalid state cannot turn a resumed Plan/Ask into Build. The access guard applie
 
 ```
 subagent({ agent: "scout", task: "find where auth is wired" })
+subagent({ agent: "scout", task: "find where auth is wired", model: "provider/model" })
 
 subagent({ chain: [
   { agent: "scout",  task: "find where auth is wired" },
@@ -90,6 +91,14 @@ subagent({ tasks: [
   { agent: "scout",    task: "find the callers of that file" },
 ] })
 ```
+
+Set a profile to **Parent chooses** to enable the optional `model` field.
+Use the exact `provider/model` ID of a model available in Pi’s registry and
+within the session’s model scope, if configured. Add it to the single call
+or to each `chain` step or `tasks` entry that needs a specific model.
+Omitting it uses the parent’s current model. Fixed and inherited profiles
+reject the field. If the child cannot load the requested model, it fails
+with an error before sending the task to a model.
 
 Limits: **8 tasks per run, 4 concurrent, 24 children per session, depth 1**. A
 child cannot start another subagent. Every cap is reported in the error text
@@ -164,14 +173,18 @@ one:
 - **Mode** — inherit the session, or pin Plan / Build / Ask. The more
   restrictive of this and the session's mode wins.
 - **Access** — Inherit follows the parent session live, including its remembered grants. A custom mode applies to new children and uses its own baseline without the parent’s remembered grants. In Auto Review, eligible local subagents in the same workspace use the parent's reviewer. Requests the reviewer declines or cannot review go to the parent’s manual approval bar. Tool ceilings, Plan and Ask, explicit denies, and remote Supervised access still apply.
-- **Model and thinking** — leave empty to inherit the session's; otherwise
-  `provider/model` and a level from `off` to `max`.
+- **Model and thinking** — use the session model, fix a model from the Pi
+  catalog, or select **Parent chooses** to allow a model per task. Fixed
+  models stay in the markdown `model:` field, which takes precedence if
+  present. Orbit stores the Parent chooses opt-in in `subagents.json`.
+  Thinking can inherit the session level or use a pinned level from `off`
+  to `max`.
 - **Description** — paid for on every turn of every session, so the page counts
   the characters and warns past 200.
 - **Prompt** — appended to the child's system prompt.
-- **What the model sees** — the exact agent block the tool description will
-  carry, with disabled agents omitted. The page states that it takes effect on
-  the next delegation, because the tool description is part of the request.
+- **What the model sees** — a preview of the tool description, with disabled
+  agents omitted. Pi refreshes the description when a session starts. The tool
+  reads the saved profile settings on every delegation.
 
 **Save** changes only the five keys Orbit owns (`name`, `description`, `model`,
 `thinking`, `tools`) and the prompt. Comments, key order, another extension's
@@ -199,9 +212,9 @@ list, naming the file that owns it. The model then calls that extension's tool.
 
 The page stays editable in that state on purpose: agents are markdown files in
 `~/.pi/agent/agents/`, and the extension that owns the name reads the same
-directory, so what you set here still applies. Turn the other extension off
-under **Settings → Plugins** to use Orbit's tool again, and the banner clears at
-the next session.
+directory. The **Parent chooses** setting is specific to Orbit’s tool. Turn
+the other extension off under **Settings → Plugins** to use Orbit’s tool again.
+The banner clears at the next session.
 
 ## Running the checks
 
@@ -213,9 +226,7 @@ cargo test -p orbit-pi --bin orbit-pi bundled_extensions
 
 ## Current state
 
-The tool, agent discovery, the three run shapes, the caps, the mode/ceiling
-pre-flight, cost reporting and the delegation card are shipped. The
-**Settings → Subagents** management page and inspectable child transcripts are
-not built yet: agents are edited as files, and a child's transcript is not kept
-after it exits. The design and the remaining phases are in
+The delegation tool, Settings → Subagents, and inspectable child transcripts
+are shipped. The model picker supports session inheritance, fixed models,
+and **Parent chooses**. The original design is in
 [`docs/plans/subagents.md`](../../../docs/plans/subagents.md).

@@ -2291,7 +2291,6 @@ impl OrbitApp {
             target = self.sessions.iter().find(|s| s.id == id).cloned();
         }
         if let Some(session) = target {
-            self.close_usage(cx);
             self.switch_to_session(session, true, cx);
             cx.notify();
         }

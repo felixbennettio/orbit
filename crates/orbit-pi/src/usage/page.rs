@@ -2403,12 +2403,13 @@ impl UsagePage {
 
     /// Open a session in the chat surface.
     pub fn open_session(&mut self, window: &mut Window, cx: &mut Context<Self>, session: u16) {
-        let Some(index) = &self.index else {
+        let Some(entry) = self.index().and_then(|index| index.try_session(session)) else {
             return;
         };
-        let id = index.session(session).id.clone();
         if let Some(handler) = self.on_open_session.clone() {
-            handler(&id, window, cx);
+            let id = entry.id.clone();
+            // Switching sessions closes Usage and updates this entity again.
+            window.defer(cx, move |window, cx| handler(&id, window, cx));
         }
     }
 
@@ -2631,5 +2632,42 @@ impl Prefs {
             "detail_tab": self.detail_tab,
         });
         let _ = std::fs::write(path, payload.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[gpui::test]
+    fn opening_a_session_can_close_usage_after_the_page_update(cx: &mut gpui::TestAppContext) {
+        let cx = cx.add_empty_window();
+        let usage = cx.update(|_, cx| cx.new(UsagePage::new));
+        let weak = usage.downgrade();
+
+        cx.update(|window, cx| {
+            usage.update(cx, |page, cx| {
+                page.index = Some(Rc::new(UsageIndex {
+                    sessions: vec![SessionEntry {
+                        id: "usage-session".into(),
+                        title: String::new(),
+                        workspace: 0,
+                        started_ms: 0,
+                        ended_ms: 0,
+                        turns: Vec::new(),
+                    }],
+                    ..UsageIndex::default()
+                }));
+                page.open_context_menu(0, cx);
+                page.set_open_session(Rc::new(move |id, _, cx| {
+                    assert_eq!(id, "usage-session");
+                    weak.update(cx, |page, cx| page.close(cx)).unwrap();
+                }));
+                page.open_session(window, cx, 0);
+                assert_eq!(page.context_row(), Some(0));
+            });
+        });
+
+        cx.update(|_, cx| assert_eq!(usage.read(cx).context_row(), None));
     }
 }

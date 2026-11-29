@@ -484,9 +484,9 @@ test("image-dependent calls go to manual approval when the reviewer asks for con
 
   assert.equal((await pi.fire("tool_call", sampleEdit, ctx))?.block, true);
   assert.equal(calls.length, 1);
-  assert.match(calls[0][1].systemPrompt, /if the image(?:'s| contents)[^.]*\bASK\b/i);
+  assert.match(calls[0][1].systemPrompt, /if the image contents[^.]*manual approval/i);
   assert.equal(selectCalls, 1);
-  assert.deepEqual(approvalReason(), { code: "reviewer", reason });
+  assert.deepEqual(approvalReason(), { code: "reviewer", reason: `ASK: ${reason}` });
 });
 
 test("image-only requests call the reviewer with metadata and still ask on ALLOW", async () => {
@@ -501,7 +501,7 @@ test("image-only requests call the reviewer with metadata and still ask on ALLOW
   for (const text of ["", "  "]) {
     commitPrompt(pi, ctx, { role: "user", content: [{ type: "text", text }, image] }, { source: "rpc", text, images: [image] });
     assert.equal((await pi.fire("tool_call", proposed, ctx))?.block, true);
-    assert.deepEqual(approvalReason(), { code: "image_only" });
+    assert.deepEqual(approvalReason(), { code: "image_only", reason: "ALLOW" });
     assert.equal(pi.entries.at(-1).data.reason, "image_only");
   }
   assert.equal(calls.length, 2);
@@ -605,7 +605,7 @@ test("the parent guard rejects child review requests even with Auto Review enabl
 test("trusted relay uses live Full access, explains missing modes, and reviews inherited Auto Review", async () => {
   const parent = { ...fakePi(), events: new EventEmitter() };
   activate(parent);
-  const { ctx, calls, model } = reviewContext(parent, { verdict: "ASK: This could overwrite valuable data." });
+  const { ctx, calls, model } = reviewContext(parent, { verdict: "ASK destructive: This could overwrite valuable data." });
   setReview(model);
   const delegation = {
     sessionId: "session-a", access: "inherit", workflowMode: "build", ceiling: "exec", sameWorkspace: true, userEntryId: "user-current",
@@ -628,7 +628,9 @@ test("trusted relay uses live Full access, explains missing modes, and reviews i
   assert.deepEqual(JSON.parse(calls[0][1].messages[0].content[0].text), {
     userRequest: "Edit the example file", tool: "edit", arguments: sampleEdit.input,
   });
-  assert.deepEqual(approvalReason(), { code: "reviewer", reason: "This could overwrite valuable data." });
+  assert.deepEqual(approvalReason(), {
+    code: "reviewer", reason: "ASK destructive: This could overwrite valuable data.",
+  });
   await approve(sampleEdit, { ...delegation, userEntryId: "old-turn" });
   assert.equal(calls.length, 1);
   const auditBeforeStaleRelay = parent.entries.length;
@@ -645,6 +647,8 @@ test("trusted relay uses live Full access, explains missing modes, and reviews i
   assert.equal(reviewed?.sessionId, "session-a");
   assert.equal(reviewed?.child, true);
   assert.equal(reviewed?.human, "allow_once");
+  assert.equal(reviewed?.category, undefined);
+  assert.doesNotMatch(JSON.stringify(reviewed), /overwrite valuable data/);
 });
 
 test("a relayed reviewer approval is single-call and cannot override an intervening Ask rule", async (t) => {
@@ -803,34 +807,55 @@ test("explicit Ask and Deny stay authoritative", async () => {
   assert.deepEqual(approvalReason(), { code: "explicit_ask" });
 });
 
-test("a completed ASK carries a safe reviewer explanation", async () => {
+test("completed reviewer text reaches manual approval verbatim and stays out of history", async () => {
   const pi = fakePi();
   activate(pi);
   setMode("auto-review");
-  for (const [verdict, reason] of [
-    ["ASK: The request does not authorize this command.", { code: "reviewer", reason: "The request does not authorize this command." }],
-    ["DENY: This operation needs authorization.", { code: "reviewer", reason: "This operation needs authorization." }],
-    ["ASK: 用户只授权查看目录，写入文件需要确认。", { code: "reviewer", reason: "用户只授权查看目录，写入文件需要确认。" }],
-    ["ASK: 用户只允许查看目录中的文件而没有授权修改任何文件内容。", { code: "reviewer", reason: "用户只允许查看目录中的文件而没有授权修改任何文件内容。" }],
-    ["ASK: The credential is sk-example-123456.", { code: "reviewer_reason_hidden" }],
-    ["ASK: The command contains a secret phrase.", { code: "reviewer_reason_hidden" }],
-    ["ASK: The credential is Secret.", { code: "reviewer_reason_hidden" }],
-    ["DENY:", { code: "reviewer_reason_missing" }],
-  ]) {
-    const { ctx, model, calls } = reviewContext(pi, { verdict });
+  selectResult = OPTION_DENY;
+  const first = " \tASK: Edit the example file?! ‘cafe\u0301’ 🧪\r\n\n";
+  const last = "  Edit the example file?! <b>确认</b> — sk-example-123456. \t\n";
+  const { ctx, model } = reviewContext(pi, { complete: () => ({
+    stopReason: "stop",
+    errorMessage: "internal provider error",
+    content: [
+      { type: "text", text: first },
+      { type: "thinking", thinking: "hidden reviewer reasoning" },
+      { type: "text", text: last },
+    ],
+  }) });
+  setReview(model);
+  assert.equal((await pi.fire("tool_call", sampleCommand, ctx)).block, true);
+  assert.deepEqual(approvalReason(), { code: "reviewer", reason: first + last });
+  assert.doesNotMatch(lastTitle, /hidden reviewer reasoning|internal provider error/);
+  const { data } = pi.entries.at(-1);
+  assert.equal(data.disposition, "manual");
+  assert.equal(data.reason, "reviewer");
+  assert.equal(data.human, "deny");
+  assert.doesNotMatch(JSON.stringify(data), /example file|sk-example|hidden reviewer reasoning|internal provider error|category/);
+});
+
+test("only a verbatim ALLOW can authorize a completed review", async () => {
+  const pi = fakePi();
+  activate(pi);
+  setMode("auto-review");
+  selectResult = OPTION_DENY;
+  for (const verdict of [" ALLOW", "ALLOW\n", "ALLOW with reservations", "allow", "ASK", "DENY:"]) {
+    const { ctx, model } = reviewContext(pi, { verdict });
     setReview(model);
-    await pi.fire("tool_call", { toolName: "bash", input: { command: "secret phrase" } }, ctx);
-    assert.match(calls[0][1].systemPrompt, /Always include a reason/);
-    assert.deepEqual(approvalReason(), reason);
+    assert.equal((await pi.fire("tool_call", sampleCommand, ctx)).block, true);
+    assert.deepEqual(approvalReason(), { code: "reviewer", reason: verdict });
   }
+  const { ctx, model } = reviewContext(pi);
+  setReview(model);
+  assert.equal(await pi.fire("tool_call", sampleCommand, ctx), undefined);
+  assert.equal(pi.entries.at(-1).data.disposition, "auto_allowed");
 });
 
 test("indeterminate, incomplete, and failed reviews fall back to manual approval", async () => {
   const pi = fakePi();
   activate(pi);
   setMode("auto-review");
-  for (const [opts, code] of [[{ verdict: "ASK" }, "reviewer_reason_missing"],
-    [{ verdict: "ALLOW with reservations" }, "review_failed"],
+  for (const [opts, code] of [[{ verdict: "" }, "reviewer_reason_missing"],
     [{ stopReason: "length" }, "review_failed"],
     [{ stopReason: "error", verdict: "ASK: Provider error detail" }, "review_failed"],
     [{ complete: () => { throw new Error("private provider error"); } }, "review_failed"],
@@ -850,7 +875,7 @@ test("indeterminate, incomplete, and failed reviews fall back to manual approval
     assert.deepEqual(approvalReason(), { code });
   }
   assert.equal(calls.length, 0);
-  assert.equal(selectCalls, 8);
+  assert.equal(selectCalls, 7);
 });
 
 test("an in-flight verdict cannot outrun a newly saved Deny or a cleared model", async () => {

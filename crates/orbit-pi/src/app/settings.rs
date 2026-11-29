@@ -8930,22 +8930,7 @@ impl OrbitApp {
                 return true;
             }
             SettingsSelect::SubagentModel => {
-                // Index 0 inherits the session's model; the rest are this
-                // machine's catalog, written as the file's `provider/id`.
-                let value = match ix {
-                    0 => String::new(),
-                    _ => match self.available_models.get(ix - 1) {
-                        Some(model) => format!("{}/{}", model.provider, model.id),
-                        // A pinned model the catalog cannot resolve is shown
-                        // for honesty; clicking that row must not rewrite it.
-                        None => return true,
-                    },
-                };
-                if let Some(editor) = self.subagent_editor.as_ref() {
-                    let model = editor.model.clone();
-                    model.update(cx, |input, cx| input.set_text(value, cx));
-                }
-                cx.notify();
+                self.apply_subagent_model_choice(ix, cx);
                 return true;
             }
             SettingsSelect::ActiveModel => {

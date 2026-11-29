@@ -3627,10 +3627,9 @@ impl UsagePage {
                     let entity = entity.clone();
                     let session = row.session;
                     move |event, window, cx| {
+                        // Session scoping is an explicit context-menu action.
                         if event.click_count >= 2 {
                             entity.update(cx, |page, cx| page.open_session(window, cx, session));
-                        } else {
-                            entity.update(cx, |page, cx| page.set_session_scope(Some(session), cx));
                         }
                     }
                 })
@@ -4055,8 +4054,7 @@ fn open_session_cell(
             .variant(IconButtonVariant::Glass)
             .tip(tr!("usage.ctx_open_session"))
             .on_mouse_down(&theme, move |_, window, cx| {
-                // Do not let the row's own click handler also fire: this
-                // is a jump to another surface, not a scope change.
+                // Only the arrow handles this press, even on a double-click.
                 cx.stop_propagation();
                 page.update(cx, |page, cx| page.open_session(window, cx, session));
             })

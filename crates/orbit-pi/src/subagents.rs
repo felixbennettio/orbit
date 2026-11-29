@@ -3,7 +3,8 @@
 //!
 //! Only the facts a portable agent file cannot hold live here (D-P): whether
 //! the agent is enabled, which workflow mode it is pinned to, and whether it
-//! inherits access from its parent. The limits are here too because they are
+//! inherits access from its parent. It also stores the opt-in to let the
+//! parent choose a model per task. The limits are here because they are
 //! Orbit's, not pi's. Everything else about an
 //! agent — name, description, model, thinking, tools, prompt — lives in the
 //! markdown file.
@@ -99,6 +100,30 @@ impl Config {
             *entry = json!({});
         }
         entry["access"] = json!(access.map_or("inherit", AccessMode::as_wire));
+    }
+
+    /// Whether the profile opts in to a per-task model when it has no file pin.
+    pub(crate) fn parent_chooses_model(&self, name: &str) -> bool {
+        self.agents
+            .get(name)
+            .and_then(|entry| entry.get("modelMode"))
+            .and_then(Value::as_str)
+            == Some("parent-chooses")
+    }
+
+    pub(crate) fn set_parent_chooses_model(&mut self, name: &str, enabled: bool) {
+        if enabled {
+            let entry = self
+                .agents
+                .entry(name.to_string())
+                .or_insert_with(|| json!({}));
+            if !entry.is_object() {
+                *entry = json!({});
+            }
+            entry["modelMode"] = json!("parent-chooses");
+        } else if let Some(entry) = self.agents.get_mut(name).and_then(Value::as_object_mut) {
+            entry.remove("modelMode");
+        }
     }
 
     pub(crate) fn set_enabled(&mut self, name: &str, enabled: bool) {
@@ -429,6 +454,26 @@ mod tests {
         let mut config = Config::default();
         config.set_mode("scout", "sideways");
         assert_eq!(config.agent_mode("scout"), "inherit");
+    }
+
+    #[test]
+    fn parent_model_choice_round_trips_without_changing_other_profile_settings() {
+        let mut config = Config::from_value(&json!({
+            "agents": { "scout": { "access": "inherit", "mode": "ask", "foreign": true } }
+        }));
+        assert!(!config.parent_chooses_model("scout"));
+        config.set_parent_chooses_model("scout", true);
+        config.rename_agent("scout", "scout-copy");
+        let mut config = Config::from_value(&config.to_value());
+        assert!(config.parent_chooses_model("scout-copy"));
+        config.set_parent_chooses_model("scout-copy", false);
+        assert!(!config.parent_chooses_model("scout-copy"));
+        assert_eq!(
+            config.to_value()["agents"]["scout-copy"],
+            json!({
+                "access": "inherit", "mode": "ask", "foreign": true
+            })
+        );
     }
 
     #[test]

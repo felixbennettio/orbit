@@ -91,6 +91,7 @@ export function loadConfig(filePath = configPath()) {
         enabled: entry?.enabled !== false,
         mode: ["inherit", "plan", "build", "ask"].includes(entry?.mode) ? entry.mode : "inherit",
         access: Object.hasOwn(entry ?? {}, "access") ? normalizeAgentAccess(entry.access) : "inherit",
+        parentChoosesModel: entry?.modelMode === "parent-chooses",
       };
     }
   }

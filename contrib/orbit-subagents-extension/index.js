@@ -74,19 +74,26 @@ export const PROMPT_SNIPPET =
  * One JSON Schema for all three modes (D-I). Plain JSON Schema, not TypeBox:
  * pi validates any schema object, and `contrib/` ships no dependencies.
  */
+const MODEL_PARAMETER = {
+  type: "string",
+  description: "Optional exact provider/model ID, only for a Parent chooses profile. Omit to inherit the parent’s current model.",
+};
+const REQUESTED_MODEL_ENV = "ORBIT_SUBAGENT_REQUESTED_MODEL";
+
 export const PARAMETERS = {
   type: "object",
   additionalProperties: false,
   properties: {
     agent: { type: "string", description: "Agent name for a single delegation." },
     task: { type: "string", description: "The task for the child. It sees nothing else." },
+    model: MODEL_PARAMETER,
     chain: {
       type: "array",
       description: "Sequential steps; later tasks may use {previous}.",
       items: {
         type: "object",
         additionalProperties: false,
-        properties: { agent: { type: "string" }, task: { type: "string" } },
+        properties: { agent: { type: "string" }, task: { type: "string" }, model: MODEL_PARAMETER },
         required: ["agent", "task"],
       },
     },
@@ -96,7 +103,7 @@ export const PARAMETERS = {
       items: {
         type: "object",
         additionalProperties: false,
-        properties: { agent: { type: "string" }, task: { type: "string" } },
+        properties: { agent: { type: "string" }, task: { type: "string" }, model: MODEL_PARAMETER },
         required: ["agent", "task"],
       },
     },
@@ -138,6 +145,18 @@ export default function activate(pi, overrides = {}) {
     return { active: false, reason: "no tool registration API" };
   }
 
+  const expectedModel = deps.env[REQUESTED_MODEL_ENV];
+  if (deps.env.ORBIT_SUBAGENT_DEPTH === String(LIMITS.depth) && expectedModel) {
+    // Pi's CLI allows fuzzy and custom-ID fallback. A fresh child can also load
+    // a different registry, for example if it runs in an untrusted workspace.
+    pi.on("input", (_event, ctx) => {
+      if (modelId(ctx.model) === expectedModel && availableModel(ctx, expectedModel)) return;
+      console.error(`Requested model ${modelLabel(expectedModel)} is unavailable in the delegated Pi session.`);
+      return { action: "handled" };
+    });
+    return { active: false, reason: "delegated child" };
+  }
+
   let registered = null;
   /**
    * Whether the `subagent` name is ours to register (D-C). Decided once the
@@ -152,7 +171,10 @@ export default function activate(pi, overrides = {}) {
     const config = loadConfig(configPath(deps));
     const enabled = agents.filter((agent) => agentEntry(config, agent.name).enabled);
     const prompt = {
-      description: buildDescription(enabled),
+      description: buildDescription(enabled.map((agent) => ({
+        ...agent,
+        parentChoosesModel: parentChoosesModel(agent, agentEntry(config, agent.name)),
+      }))),
       promptGuidelines: buildPromptGuidelines(enabled),
     };
     const signature = JSON.stringify(prompt);
@@ -359,7 +381,10 @@ export function parseRequest(params) {
     if (typeof value.task !== "string" || value.task.trim() === "") {
       return { error: "`task` is required with `agent`." };
     }
-    return { mode: "single", tasks: [{ agent: value.agent, task: value.task }], cwd: value.cwd };
+    return { mode: "single", tasks: [{ agent: value.agent, task: value.task, model: value.model }], cwd: value.cwd };
+  }
+  if (value.model !== undefined) {
+    return { error: "Set `model` on each task or chain step that needs it." };
   }
   const list = chain ? value.chain : value.tasks;
   for (const [index, step] of list.entries()) {
@@ -489,7 +514,11 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
         { mode: request.mode, cwd, now: now(), workflowMode },
       );
     }
-    resolved.push({ agent, task: task.task, access });
+    const modelError = validateRequestedModel(ctx, agent, profile, task.model);
+    if (modelError) {
+      return refusal(agent.name, task.task, modelError, { mode: request.mode, cwd, now: now(), workflowMode });
+    }
+    resolved.push({ agent, task: task.task, access, requestedModel: task.model });
   }
 
   if (resolved.length > Math.min(config.maxTasksPerRun, HARD_CAPS.maxTasksPerRun)) {
@@ -519,7 +548,7 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
   const runId = `${now().toString(36)}${randomUUID().replaceAll("-", "").slice(0, 12)}`;
   pruneLogs({ home: deps.home, now: now() });
   const parentWorkspace = canonicalWorkspace(ctx?.cwd);
-  const runOne = async (agent, task, access) => {
+  const runOne = async ({ agent, task, access, requestedModel }) => {
     // Use the same resolved path for spawn, trust, and the approval relay.
     // Do not resolve the model-supplied path again once the child is running.
     const workspace = canonicalWorkspace(cwd);
@@ -541,6 +570,7 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
       timeoutMinutes: config.timeoutMinutes,
       sessionId,
       access,
+      requestedModel,
       parentModel: modelId(ctx?.model),
       parentThinking: typeof ctx?.thinkingLevel === "string" ? ctx.thinkingLevel : null,
       sameWorkspace,
@@ -559,19 +589,15 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
 
   if (request.mode === "chain") {
     let previous = "";
-    for (const { agent, task, access } of resolved) {
-      const expanded = task.replaceAll("{previous}", previous);
-      const state = await runOne(agent, expanded, access);
+    for (const step of resolved) {
+      const state = await runOne({ ...step, task: step.task.replaceAll("{previous}", previous) });
       if (state.status !== "done") break;
       previous = state.report ?? "";
     }
   } else if (request.mode === "parallel") {
-    await runPool(resolved, Math.min(config.maxConcurrent, LIMITS.concurrent), ({ agent, task, access }) =>
-      runOne(agent, task, access),
-    );
+    await runPool(resolved, Math.min(config.maxConcurrent, LIMITS.concurrent), runOne);
   } else {
-    const { agent, task, access } = resolved[0];
-    await runOne(agent, task, access);
+    await runOne(resolved[0]);
   }
   // The result below is the last word; nothing may update the card after it.
   progress.stop();
@@ -668,6 +694,38 @@ function canonicalWorkspace(cwd) {
   } catch {
     return null;
   }
+}
+
+function parentChoosesModel(agent, profile) {
+  return !agent.model && profile.parentChoosesModel === true;
+}
+
+function availableModel(ctx, id) {
+  try {
+    return ctx?.modelRegistry?.getAvailable().some((model) => modelId(model) === id) === true;
+  } catch {
+    return false;
+  }
+}
+
+function modelLabel(id) {
+  return JSON.stringify(truncate(id, 150));
+}
+
+function validateRequestedModel(ctx, agent, profile, id) {
+  if (id === undefined) return null;
+  if (!parentChoosesModel(agent, profile)) {
+    return `Agent "${agent.name}" only accepts a model override when its profile is set to Parent chooses.`;
+  }
+  const slash = typeof id === "string" ? id.indexOf("/") : -1;
+  if (slash < 1 || slash === id.length - 1 || id !== id.trim()) {
+    return "`model` must be an exact provider/model ID.";
+  }
+  if (!availableModel(ctx, id)) return `Requested model ${modelLabel(id)} is not available in Pi’s model registry.`;
+  if (ctx.scopedModels?.length && !ctx.scopedModels.some(({ model }) => modelId(model) === id)) {
+    return `Requested model ${modelLabel(id)} is outside the session’s model scope.`;
+  }
+  return null;
 }
 
 function modelId(model) {
@@ -819,6 +877,7 @@ export async function runChild(state, {
   timeoutMinutes,
   sessionId,
   access,
+  requestedModel,
   parentModel,
   parentThinking,
   sameWorkspace = false,
@@ -845,11 +904,15 @@ export async function runChild(state, {
     return state;
   }
 
+  // Always load this extension for an explicit choice so the child can
+  // verify the selection before submitting the task prompt to its model.
+  const childExtensions = requestedModel && SELF_PATH && !extensions.includes(SELF_PATH)
+    ? [...extensions, SELF_PATH] : extensions;
   const argv = buildArgv({
     promptPath,
     prompt: `Task: ${state.task}`,
-    extensions,
-    model: state.model ?? parentModel,
+    extensions: childExtensions,
+    model: requestedModel ?? state.model ?? parentModel,
     thinking: state.thinking ?? parentThinking,
     tools: agent?.tools ?? null,
     toolsPresent: agent?.toolsPresent === true,
@@ -865,6 +928,9 @@ export async function runChild(state, {
     ceiling: state.capability,
     workflowMode: state.workflowMode,
   });
+
+  delete env[REQUESTED_MODEL_ENV];
+  if (requestedModel) env[REQUESTED_MODEL_ENV] = requestedModel;
 
   const stopApprovals = approval ? observeApprovals(promptDir, approval) : () => {};
   if (approval) env.ORBIT_SUBAGENT_APPROVAL = promptDir;

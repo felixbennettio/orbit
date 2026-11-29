@@ -144,9 +144,9 @@ Otherwise, an exact `ALLOW` applies to that single call. The guard rechecks the
 active access mode, workflow, rules, and saved model before using a verdict.
 Only Auto Review uses the saved model.
 
-The approval bar shows the model's reason when it asks for manual approval and
-its explanation is safe to display. Skipped, failed, and inconclusive reviews
-show a localized explanation. Virtual models are unsupported for Auto Review.
+The approval bar shows the reviewer's full visible reply as scrollable plain
+text. Skipped, failed, and empty reviews show a localized explanation.
+Virtual models are unsupported for Auto Review.
 Choose a nonvirtual model in Settings → Permissions to use the reviewer.
 Expanded and unverified input still require manual approval. The guard skips
 sending evidence containing recognized credentials, configured secret values,

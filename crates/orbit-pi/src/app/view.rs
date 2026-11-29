@@ -5631,9 +5631,10 @@ impl OrbitApp {
             };
         let detail = request.detail.clone();
         let reason = request.reason.as_ref().map(|reason| reason.label());
+        let reason_h = TextSize::Small.px(&theme) * 3.8;
         let bar_h = px(BAR_H)
             + if reason.is_some() {
-                TextSize::Small.px(&theme) + DynamicSpacing::Base06.px(&theme)
+                reason_h + DynamicSpacing::Base06.px(&theme)
             } else {
                 px(0.)
             };
@@ -5751,13 +5752,11 @@ impl OrbitApp {
                         col.child(
                             div()
                                 .id("approval-reason")
-                                .truncate()
+                                .max_h(reason_h)
+                                .overflow_y_scroll()
                                 .text_size(TextSize::Small.px(&theme))
                                 .text_color(theme.text_secondary)
-                                .child(reason.clone())
-                                .tooltip(move |_, cx| {
-                                    cx.new(|_| Tooltip::new(reason.clone())).into()
-                                }),
+                                .child(reason),
                         )
                     }),
             )
