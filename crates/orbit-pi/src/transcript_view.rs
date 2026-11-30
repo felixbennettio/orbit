@@ -162,8 +162,8 @@ const OUTPUT_PREVIEW_LINES: usize = 12;
 /// than this scrolls, so a long chain of thought stays readable without
 /// burying the answer below it.
 const THINKING_MAX_HEIGHT: f32 = 260.0;
-/// Line height of an open thought's text, which is set at the answer's 14px.
-const THINKING_LINE_HEIGHT: f32 = 22.0;
+/// Line height of an open thought's compact secondary prose.
+const THINKING_LINE_HEIGHT: f32 = 19.0;
 /// Reasoning budget once the card scrolls — far larger than
 /// [`DETAIL_TEXT_CAP`], since the max height keeps the virtualized row
 /// bounded regardless of how much text is retained.
@@ -3038,7 +3038,7 @@ fn render_assistant(message: &ChatMessage, paint: &RowPaint) -> impl IntoElement
     let work_start = message
         .steps
         .iter()
-        .position(|step| !step.thinking.is_empty() || !step.tools.is_empty());
+        .position(|step| step.has_thinking() || !step.tools.is_empty());
     // A turn with ONE answer block hoists all of its work above that block:
     // reasoning and tool calls are what produced the answer, and a model that
     // thinks again after writing would otherwise leave a "1 thought" pill
@@ -3088,7 +3088,7 @@ fn render_assistant(message: &ChatMessage, paint: &RowPaint) -> impl IntoElement
                     .unwrap_or_else(|| paint.agent_calls.open_by_default(group_live));
                 let group_has_work = message.steps[..group_end]
                     .iter()
-                    .any(|step| !step.thinking.is_empty() || !step.tools.is_empty());
+                    .any(|step| step.has_thinking() || !step.tools.is_empty());
                 if group_has_work {
                     content = content.child(render_activity_group(
                         ix,
@@ -3153,11 +3153,11 @@ fn render_assistant(message: &ChatMessage, paint: &RowPaint) -> impl IntoElement
         if !hoist
             && answer_start.is_some_and(|answer| step_ix > answer)
             && step_ix >= covered_until
-            && (!step.thinking.is_empty() || !step.tools.is_empty())
+            && (step.has_thinking() || !step.tools.is_empty())
         {
             let has_work = |j: usize| {
                 let s = &message.steps[j];
-                !s.thinking.is_empty() || !s.tools.is_empty()
+                s.has_thinking() || !s.tools.is_empty()
             };
             let mut group_end = step_ix + 1;
             while group_end < message.steps.len()
@@ -3353,7 +3353,7 @@ fn activity_title(steps: &[Step], live: bool) -> String {
                 _ => other += 1,
             }
         }
-        if !step.thinking.is_empty() {
+        if step.has_thinking() {
             thoughts += 1;
         }
     }
@@ -3573,7 +3573,7 @@ fn render_activity_group(
             .gap(DynamicSpacing::Base04.px(&theme));
         let mut tool_base = tool_base;
         for (step_ix, step) in steps.iter().enumerate() {
-            if !step.thinking.is_empty() {
+            if step.has_thinking() {
                 let duration = step_thinking_duration(all_steps, range.start + step_ix);
                 // Only the turn's last step can still be streaming; earlier
                 // thoughts are settled and must not chase the live edge.
@@ -3663,7 +3663,7 @@ fn step_thinking_duration(steps: &[Step], step_ix: usize) -> Option<Duration> {
     if let Some(duration) = step.thinking_duration {
         return Some(duration);
     }
-    if step.thinking.is_empty() {
+    if !step.has_thinking() {
         return None;
     }
     let start = step.timestamp?;
@@ -3733,7 +3733,7 @@ fn render_thinking_body(
         };
         tr!("transcript.for_duration", duration = elapsed)
     });
-    let detail = cap_chars(thinking, THINKING_TEXT_CAP);
+    let paragraphs = normalize_thinking_paragraphs(&cap_chars(thinking.trim(), THINKING_TEXT_CAP));
     let collapsed = thought_collapsed(collapsed_thoughts.borrow().get(&key).copied(), live);
     // Folded, the header carries a glimpse of the reasoning so a closed row
     // still says what it was about.
@@ -3796,8 +3796,8 @@ fn render_thinking_body(
         // the shared row height, so glyph, title and caret line up with the
         // tool rows.
         .px(DynamicSpacing::Base08.px(&theme))
-        .when(!collapsed, |card| {
-            card.pb(DynamicSpacing::Base04.px(&theme))
+        .when(!collapsed && !paragraphs.is_empty(), |card| {
+            card.pb(DynamicSpacing::Base02.px(&theme))
         })
         .flex()
         .flex_col()
@@ -3875,7 +3875,7 @@ fn render_thinking_body(
                 toggle,
             )),
         ));
-    if !collapsed {
+    if !collapsed && !paragraphs.is_empty() {
         card = card.child(
             div()
                 // A stable id lets GPUI remember the scroll offset across
@@ -3885,20 +3885,8 @@ fn render_thinking_body(
                 .min_w_0()
                 .max_h(px(THINKING_MAX_HEIGHT))
                 .overflow_y_scroll()
-                // A tracked handle lets `chain_thinking_scroll` read the
-                // card's offset and limit once it bottoms out.
                 .track_scroll(&handle)
-                // The transcript is a virtualized list whose wheel handler
-                // bubbles and claims the event whenever its hitbox is under
-                // the cursor — so a long thought would scroll the page
-                // instead of the card. `occlude` blocks hitboxes behind it,
-                // which flips the list's `should_handle_scroll` to false and
-                // leaves the wheel to this card.
                 .occlude()
-                // `occlude` also stops the page from ever scrolling while
-                // the card is at its end, so hand the leftover wheel back to
-                // the transcript (a card too short to scroll forwards the
-                // whole delta, so the page still moves normally).
                 .on_scroll_wheel({
                     let handle = handle.clone();
                     let scroller = scroller.clone();
@@ -3915,29 +3903,22 @@ fn render_thinking_body(
                         );
                     }
                 })
-                // Reasoning is prose, not code: the UI face (orbit-design
-                // › UI typography), hung on the title's edge — past the glyph
-                // and its gap — so "Thought" and its text share one reading
-                // line and the glyph stands alone in its column.
                 .pl(activity_glyph_size(&theme) + DynamicSpacing::Base08.px(&theme))
                 .pr(DynamicSpacing::Base04.px(&theme))
-                // The answer's own body size (14px, like its paragraphs and
-                // the header above), with a tighter leading than the answer's
-                // 26px: reasoning is secondary and the card is height-capped.
-                .text_size(TextSize::Default.px(&theme))
+                .text_size(TextSize::Small.px(&theme))
                 .line_height(theme.ui_px(THINKING_LINE_HEIGHT))
                 .text_color(theme.text_secondary)
                 .whitespace_normal()
-                .child({
+                .flex()
+                .flex_col()
+                .gap(DynamicSpacing::Base04.px(&theme))
+                .children(paragraphs.into_iter().enumerate().map(|(para_ix, paragraph)| {
                     let body_key = ElementId::NamedInteger(
                         "thinking-body".into(),
-                        ((key.0 as u64) << 32) | key.1 as u64,
+                        ((key.0 as u64) << 32) | (((key.1 as u64) & 0xFFFF) << 16) | (para_ix as u64),
                     );
-                    // Models write their reasoning in Markdown (a `**Plan**`
-                    // heading, `code`); render the inline marks the answer
-                    // body does instead of printing the asterisks.
                     let (text, base_runs, _, _) = inline_runs(
-                        &parse_inline(&detail),
+                        &parse_inline(&paragraph),
                         FontWeight::NORMAL,
                         theme.text_secondary,
                         theme,
@@ -3956,7 +3937,7 @@ fn render_thinking_body(
                         Vec::new(),
                         scope,
                     )
-                }),
+                })),
         );
     }
     card
@@ -7915,7 +7896,7 @@ fn working_activity_label(step: &Step) -> Option<String> {
     }
     // Reasoning is only the current activity while the step has no answer
     // text yet; once the model is writing, the thinking phase is over.
-    if !step.thinking.is_empty() && step.text.trim().is_empty() {
+    if step.has_thinking() && step.text.trim().is_empty() {
         return Some(tr!("transcript_view.thinking_ellipsis"));
     }
     None
@@ -8470,6 +8451,29 @@ fn is_env_name(name: &str) -> bool {
 /// The collapsed header's glimpse of a thought: its first non-empty line,
 /// stripped of Markdown heading/emphasis marks and cut at the first sentence
 /// end. `None` for empty reasoning.
+/// Split reasoning text into trimmed paragraphs, dropping leading/trailing
+/// whitespace and collapsing consecutive blank lines so expanded thoughts do
+/// not paint blank vertical gaps.
+fn normalize_thinking_paragraphs(thinking: &str) -> Vec<String> {
+    let mut paragraphs = Vec::new();
+    let mut current = Vec::new();
+    for line in thinking.lines() {
+        let trimmed_end = line.trim_end();
+        if trimmed_end.trim().is_empty() {
+            if !current.is_empty() {
+                paragraphs.push(current.join("\n"));
+                current.clear();
+            }
+        } else {
+            current.push(trimmed_end);
+        }
+    }
+    if !current.is_empty() {
+        paragraphs.push(current.join("\n"));
+    }
+    paragraphs
+}
+
 fn thought_preview(thinking: &str) -> Option<String> {
     let line = thinking
         .lines()
@@ -11999,6 +12003,20 @@ mod tests {
             Some("Formatting needs cargo fmt.")
         );
         assert_eq!(thought_preview("  \n "), None);
+    }
+
+    #[test]
+    fn whitespace_only_thoughts_are_skipped_and_paragraphs_trim_blank_runs() {
+        assert!(normalize_thinking_paragraphs("\n\n  \n").is_empty());
+        assert_eq!(
+            normalize_thinking_paragraphs(
+                "**Launching Automation Tasks**\n\nI've initiated the watcher.\nSecond line.  \n\n\n"
+            ),
+            vec![
+                "**Launching Automation Tasks**".to_string(),
+                "I've initiated the watcher.\nSecond line.".to_string(),
+            ]
+        );
     }
 
     #[test]

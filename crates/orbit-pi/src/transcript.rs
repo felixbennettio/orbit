@@ -149,6 +149,15 @@ pub struct Step {
     pub duration: Option<Duration>,
 }
 
+impl Step {
+    /// Whether the step holds visible reasoning prose. Signature-only or
+    /// whitespace-only thinking blocks (such as `"\n\n"`) carry no visible
+    /// reasoning and must not render an empty Thought row.
+    pub fn has_thinking(&self) -> bool {
+        !self.thinking.trim().is_empty()
+    }
+}
+
 /// A context-boundary summary row: pi compacted the conversation (or
 /// summarized an abandoned branch on `/tree` navigation). It sits where the
 /// summarized turns were — its own row, never merged into a user/assistant
@@ -264,7 +273,7 @@ impl ChatMessage {
     pub fn has_hidden_work(&self) -> bool {
         self.steps
             .iter()
-            .any(|step| !step.thinking.is_empty() || !step.tools.is_empty())
+            .any(|step| step.has_thinking() || !step.tools.is_empty())
     }
 
     /// Turn-level usage: the sum of every step's provider-reported usage.
@@ -1937,7 +1946,7 @@ impl Transcript {
         // that already carries reasoning begins it now.
         self.thinking_started.set(None);
         self.reset_generation();
-        if seed.is_some_and(|s| !s.thinking.is_empty()) {
+        if seed.is_some_and(Step::has_thinking) {
             self.begin_thinking();
         }
         let continues_run = messages.last().is_some_and(ChatMessage::is_assistant);
@@ -1993,7 +2002,7 @@ impl Transcript {
                 self.with_streaming(move |m| {
                     let step = m.current_step_mut();
                     if let Some(duration) = thinking {
-                        if !step.thinking.is_empty() {
+                        if step.has_thinking() {
                             step.thinking_duration = Some(duration);
                         }
                     }
@@ -2039,7 +2048,7 @@ impl Transcript {
                 let (changed, created) = self.with_streaming(|m| {
                     let step = m.current_step_mut();
                     if let Some(duration) = thinking {
-                        if !step.thinking.is_empty() {
+                        if step.has_thinking() {
                             step.thinking_duration = Some(duration);
                         }
                     }
@@ -2178,7 +2187,7 @@ impl Transcript {
                             self.with_streaming(move |m| {
                                 let step = m.current_step_mut();
                                 if let Some(duration) = thinking {
-                                    if !step.thinking.is_empty() {
+                                    if step.has_thinking() {
                                         step.thinking_duration = Some(duration);
                                     }
                                 }
@@ -2242,7 +2251,7 @@ impl Transcript {
             // timing, so the measured value must ride its step.
             let thinking = self.finish_thinking();
             if let Some(step) = final_message.steps.last_mut() {
-                if thinking.is_some() && !step.thinking.is_empty() {
+                if thinking.is_some() && step.has_thinking() {
                     step.thinking_duration = thinking;
                 }
             }
@@ -5112,8 +5121,13 @@ mod tests {
 
     #[test]
     fn hidden_work_is_thinking_or_tools() {
-        let empty = ChatMessage::empty_assistant();
+        let mut empty = ChatMessage::empty_assistant();
         assert!(!empty.has_hidden_work());
+        empty.steps[0].thinking = "\n\n".into();
+        assert!(
+            !empty.has_hidden_work(),
+            "whitespace-only signature blocks must not count as hidden work"
+        );
         let mut thinking = ChatMessage::empty_assistant();
         thinking.steps[0].thinking = "hmm".into();
         assert!(thinking.has_hidden_work());
