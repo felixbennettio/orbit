@@ -90,6 +90,7 @@ const PI_BIN_NAMES: &[&str] = &["pi"];
 
 pub struct PiClient {
     child: Child,
+    managed: bool,
     subagent_status_token: String,
     commands_tx: Sender<Outgoing>,
     events_rx: Receiver<Event>,
@@ -289,7 +290,7 @@ impl PiClient {
                 .as_nanos(),
             NEXT_STATUS_TOKEN.fetch_add(1, Ordering::Relaxed)
         );
-        let mut command = std::process::Command::new(bin);
+        let mut command = managed_pi_command(bin)?;
         // `--approve` grants *project trust* (load project-local settings,
         // extensions, and skills) — it is not tool-call approval. Only the
         // explicit trust-aware spawn entry point may grant it; every other
@@ -344,7 +345,7 @@ impl PiClient {
     ) -> Result<Self> {
         let script = crate::remote::launch_script(target, launch)?;
         let args = crate::remote::ssh_args(target, &script, password.is_some());
-        let mut command = std::process::Command::new(ssh_bin);
+        let mut command = managed_pi_command(ssh_bin)?;
         command
             .args(&args)
             .stdin(Stdio::piped())
@@ -360,6 +361,8 @@ impl PiClient {
     /// Spawn `command` and wire its stdio into the writer, reader and stderr
     /// threads. `label` names the executable in spawn errors.
     fn start(mut command: std::process::Command, token: String, label: &str) -> Result<Self> {
+        let managed = std::env::var_os("ORBIT_REMOTE_CONTROL_BIN")
+            .is_some_and(|path| !path.is_empty() && command.get_program() == path.as_os_str());
         let mut child = command
             .spawn()
             .with_context(|| format!("failed to spawn `{label} --mode rpc`"))?;
@@ -380,6 +383,7 @@ impl PiClient {
 
         Ok(Self {
             child,
+            managed,
             subagent_status_token: token,
             commands_tx,
             events_rx,
@@ -488,6 +492,24 @@ impl PiClient {
 
     pub fn child_pid(&self) -> u32 {
         self.child.id()
+    }
+
+    /// Explicit stop must terminate the daemon-owned Pi. Ordinary Drop only
+    /// disconnects the desktop transport. Call this off the UI thread.
+    pub fn stop_process(mut self) {
+        if self.managed
+            && self.commands_tx.send(Outgoing {
+                wire: r#"{"type":"orbit_remote_terminate"}"#.to_owned(),
+            }).is_ok()
+        {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            while std::time::Instant::now() < deadline {
+                if !matches!(self.child.try_wait(), Ok(None)) {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+        }
     }
 
     /// True while commands sent here can still reach pi: the process is running
@@ -724,6 +746,21 @@ fn terminate_tree(pid: u32) {
 /// by `std`, which is why the flashing window shows a command prompt. Call
 /// this on a [`std::process::Command`] before spawning; it is a no-op on
 /// non-Windows targets.
+/// Opt in at desktop launch. Preserve the Pi/SSH argv, cwd, and stdio
+/// contract so the same RPC reader and Orbit permissions remain in use.
+fn managed_pi_command(program: &str) -> Result<std::process::Command> {
+    match std::env::var_os("ORBIT_REMOTE_CONTROL_BIN") {
+        Some(path) if !path.is_empty() => {
+            let path = PathBuf::from(path);
+            anyhow::ensure!(path.is_absolute(), "ORBIT_REMOTE_CONTROL_BIN must be an absolute path");
+            let mut command = std::process::Command::new(path);
+            command.args(["bridge", "--", program]);
+            Ok(command)
+        }
+        _ => Ok(std::process::Command::new(program)),
+    }
+}
+
 pub fn hide_console(command: &mut std::process::Command) {
     #[cfg(windows)]
     {

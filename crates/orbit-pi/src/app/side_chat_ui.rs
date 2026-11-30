@@ -765,8 +765,9 @@ impl OrbitApp {
             for event in client.drain_events() {
                 changed |= chat.apply(&event, cx);
                 if matches!(event, Event::ProcessExited) {
-                    let client = chat.client.take();
-                    cx.background_spawn(async move { drop(client) }).detach();
+                    if let Some(client) = chat.client.take() {
+                        cx.background_spawn(async move { client.stop_process() }).detach();
+                    }
                     break;
                 }
             }
