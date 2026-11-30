@@ -127,14 +127,19 @@ the reviewer. Explicit Ask still prompts you and
 Deny blocks the call. Plan and Ask retain their read-only limits, remote
 sessions stay Supervised, and child tool ceilings still apply.
 
-A same-workspace Build child that inherits Auto Review can use the parent's
-reviewer. The guard requires the same parent session and user message that
-launched the child, with original text captured before Pi's prompt expansion.
-Missing or stale intent falls back to the parent's approval bar. A missing
-per-session access mode falls back to Supervised.
+A local Build child that inherits Auto Review can use the parent's reviewer.
+The guard requires the same parent session and active user run that launched
+the child (including across mid-run Steer and Follow-up messages), with
+original text captured before Pi's prompt expansion. When a delegated child
+runs in another working directory, the reviewer receives `subagentCwd` so it
+can verify whether the user authorized working in that path. Missing or stale
+intent falls back to the parent's approval bar. A missing per-session access
+mode falls back to Supervised.
 
 For eligible reviews with user text, the selected model provider receives the
-proposed tool arguments and the verified text of the latest user message. If
+proposed tool arguments and the verified text of the active user request
+(including mid-run Steer and Follow-up messages, and across Retry/Continue in
+the same session). If
 the prompt includes images, the provider receives an attachment flag. Images
 and assistant summaries are excluded. If the reviewer needs to see an image
 to verify a call, it should ask for manual approval. For image-only prompts,

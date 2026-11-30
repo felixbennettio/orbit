@@ -695,6 +695,7 @@ test("approval keeps the cwd identity used at spawn when a directory alias chang
   assert.ok(proposal, "the parent received the child's approval request");
   assert.equal(spawn.calls[0].options.cwd, fs.realpathSync(other));
   assert.equal(proposal.delegation.sameWorkspace, false);
+  assert.equal(proposal.delegation.cwd, spawn.calls[0].options.cwd);
   assert.equal(proposal.cwd, spawn.calls[0].options.cwd);
 });
 

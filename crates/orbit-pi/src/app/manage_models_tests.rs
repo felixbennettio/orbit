@@ -195,6 +195,7 @@ fn provider_models_list_under_the_row_as_click_to_select_chips(cx: &mut gpui::Te
                 app.provider_filter
                     .update(cx, |input, cx| input.set_text(query, cx));
                 app.provider_models_open.insert("anthropic".into(), true);
+                app.provider_model_catalog_open.insert("anthropic".into(), true);
             })
         });
         draw(cx, &app);
@@ -263,7 +264,7 @@ fn provider_models_disclose_on_demand_and_on_a_model_search(cx: &mut gpui::TestA
     };
 
     let closed = cx.add_empty_window();
-    open(closed, "");
+    let app = open(closed, "");
     assert!(
         closed
             .debug_bounds("provider-models-toggle-anthropic")
@@ -272,7 +273,44 @@ fn provider_models_disclose_on_demand_and_on_a_model_search(cx: &mut gpui::TestA
     );
     assert!(
         closed.debug_bounds("provider-models-anthropic").is_none(),
-        "a provider other than the session model's starts closed"
+        "providers start collapsed until opened"
+    );
+    closed.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.model_provider = "anthropic".into();
+            cx.notify();
+        });
+    });
+    let _ = closed.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(1400.), gpui::px(3000.)),
+        move |_, _| app.clone(),
+    );
+    assert!(
+        closed.debug_bounds("provider-models-anthropic").is_none(),
+        "even the active session provider starts collapsed"
+    );
+    closed.update(|_, cx| {
+        app.update(cx, |app, cx| {
+            app.toggle_provider_models("anthropic".into(), false, cx);
+        });
+    });
+    let _ = closed.draw(
+        gpui::point(gpui::px(0.), gpui::px(0.)),
+        gpui::size(gpui::px(1400.), gpui::px(3000.)),
+        move |_, _| app.clone(),
+    );
+    assert!(
+        closed
+            .debug_bounds("provider-models-catalog-toggle-anthropic")
+            .is_some(),
+        "opening the provider shows the collapsible models header"
+    );
+    assert!(
+        closed
+            .debug_bounds("provider-models-scroll-anthropic")
+            .is_none(),
+        "the models list starts collapsed inside the provider row"
     );
 
     let searched = cx.add_empty_window();
@@ -301,6 +339,8 @@ fn provider_local_model_search_filters_ids_and_names_independently(cx: &mut gpui
                 app.settings_section = SettingsSection::Providers;
                 app.provider_models_open.insert("anthropic".into(), true);
                 app.provider_models_open.insert("opencode-go".into(), true);
+                app.provider_model_catalog_open.insert("anthropic".into(), true);
+                app.provider_model_catalog_open.insert("opencode-go".into(), true);
                 app.available_models.push(ModelEntry {
                     id: "second-model".into(),
                     name: "Friendly display name".into(),
@@ -372,6 +412,7 @@ fn provider_rows_fit_a_narrow_settings_column(cx: &mut gpui::TestAppContext) {
             app.settings_open = true;
             app.settings_section = SettingsSection::Providers;
             app.provider_models_open.insert("anthropic".into(), true);
+            app.provider_model_catalog_open.insert("anthropic".into(), true);
         });
         app
     });

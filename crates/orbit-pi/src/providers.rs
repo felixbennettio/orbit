@@ -426,6 +426,11 @@ fn write_provider_changes_at(
     write_root_at(path, &root)
 }
 
+pub(crate) fn valid_model_id(id: &str) -> bool {
+    let trimmed = id.trim();
+    !trimmed.is_empty() && !trimmed.chars().any(char::is_control)
+}
+
 pub(crate) fn invalid_model_id(id: &str) -> String {
     tr!("settings.provider_model_invalid", id = id, field = tr!("settings.provider_model_id"))
 }

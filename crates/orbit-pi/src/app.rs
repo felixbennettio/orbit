@@ -1367,6 +1367,7 @@ pub struct OrbitApp {
     /// closed by hand. A provider with no entry follows the page's default
     /// (open for the active provider and while a filter narrows its models).
     provider_models_open: HashMap<String, bool>,
+    provider_model_catalog_open: HashMap<String, bool>,
     provider_model_filters: HashMap<String, (Entity<ComposerInput>, Subscription)>,
     /// True while the Providers & models page's "Update model list" runs pi's
     /// catalog refresh and reloads the agent.
@@ -2948,6 +2949,7 @@ impl OrbitApp {
             _provider_filter_sub: provider_filter_sub,
             models_favorites_only: false,
             provider_models_open: HashMap::new(),
+            provider_model_catalog_open: HashMap::new(),
             provider_model_filters: HashMap::new(),
             models_refreshing: false,
             skills: Vec::new(),
@@ -4621,6 +4623,7 @@ struct ProviderEditor {
     name: Entity<ComposerInput>,
     base_url: Entity<ComposerInput>,
     api_key: Entity<ComposerInput>,
+    add_model: Entity<ComposerInput>,
     models: Entity<ComposerInput>,
     /// Selected API family (empty inherits).
     api: String,

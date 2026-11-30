@@ -3654,7 +3654,13 @@ impl OrbitApp {
     ) -> impl IntoElement {
         use super::approval_history::{CommandPayload, Disposition, HumanChoice, PAGE_SIZE};
 
-        let mut section = div().w_full().flex().flex_col().gap(DynamicSpacing::Base06.px(&theme));
+        let mut section = div()
+            .w_full()
+            .min_w_0()
+            .overflow_x_hidden()
+            .flex()
+            .flex_col()
+            .gap(DynamicSpacing::Base06.px(&theme));
         let unavailable = self.client.is_none() || !self.runtime.alive;
         if self.session_id.is_none() {
             let status = if unavailable {
@@ -3728,6 +3734,8 @@ impl OrbitApp {
             };
             section = section.child(
                 div()
+                    .w_full()
+                    .min_w_0()
                     .flex()
                     .flex_col()
                     .gap(DynamicSpacing::Base02.px(&theme))
@@ -3774,7 +3782,18 @@ impl OrbitApp {
                                 },
                             ))
                             .id(("approval-history-entry-opinion", index))
-                            .when(expanded, |row| row.child(div().whitespace_normal().child(gpui::StyledText::new(opinion.clone()))))
+                            .w_full()
+                            .min_w_0()
+                            .when(expanded, |row| {
+                                row.child(
+                                    div()
+                                        .w_full()
+                                        .min_w_0()
+                                        .overflow_hidden()
+                                        .whitespace_normal()
+                                        .child(gpui::StyledText::new(opinion.clone())),
+                                )
+                            })
                     }))
                     .child(meta(record.timestamp.clone()))
                     .children(record.command.as_ref().map(|command| {
@@ -3789,6 +3808,8 @@ impl OrbitApp {
                         };
                         div()
                             .w_full()
+                            .min_w_0()
+                            .overflow_hidden()
                             .flex()
                             .flex_col()
                             .gap(DynamicSpacing::Base02.px(&theme))

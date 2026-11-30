@@ -35,6 +35,7 @@ pub(super) enum SubagentAction {
     Select(String),
     New,
     Save,
+    CancelChanges,
     Duplicate,
     Reveal,
     Open,
@@ -918,6 +919,15 @@ impl OrbitApp {
                     SubagentAction::Duplicate,
                 ))
             })
+            .when(dirty || editor.is_new, |row| {
+                row.child(self.subagent_secondary_button(
+                    "subagents-cancel",
+                    tr!("settings.cancel"),
+                    theme,
+                    this.clone(),
+                    SubagentAction::CancelChanges,
+                ))
+            })
             // The one filled control: it writes, so it is enabled only when
             // there is a difference to write.
             .child(self.subagent_button(
@@ -1613,51 +1623,63 @@ impl OrbitApp {
                 let theme = *theme;
                 let height = ButtonSize::Medium.height(&theme) * rows.len().min(8) as f32;
                 section = section.child(
-                    uniform_list(
-                        "subagent-model-overrides-list",
-                        rows.len(),
-                        move |range, window, cx| {
-                            range
-                                .map(|ix| {
-                                    let (id, checked, available) = &rows[ix];
-                                    let row_id = format!("subagent-model-override-{id}");
-                                    let focus = window
-                                        .use_keyed_state(
-                                            ElementId::Name(format!("{row_id}-focus").into()),
-                                            cx,
-                                            |_, cx| cx.focus_handle().tab_stop(true),
-                                        )
-                                        .read(cx)
-                                        .clone();
-                                    let label = if *available {
-                                        id.clone()
-                                    } else {
-                                        tr!("subagents_ui.unavailable_allowed_model", model = id)
-                                    };
-                                    let this = this.clone();
-                                    let id = id.clone();
-                                    Button::new(row_id, ButtonVariant::Ghost)
-                                        .size(ButtonSize::Medium)
-                                        .leading(check_box(*checked, theme))
-                                        .focus(&focus)
-                                        .label(label.clone())
-                                        .tip(label)
-                                        .on_click(&theme, move |_, _, cx| {
-                                            this.update(cx, |app, cx| {
-                                                app.apply_subagent_action(
-                                                    SubagentAction::ToggleAllowedModel(id.clone()),
+                    div()
+                        .id("subagent-model-overrides-scroll")
+                        .w_full()
+                        .occlude()
+                        .on_scroll_wheel(|_, _, cx| cx.stop_propagation())
+                        .child(
+                            uniform_list(
+                                "subagent-model-overrides-list",
+                                rows.len(),
+                                move |range, window, cx| {
+                                    range
+                                        .map(|ix| {
+                                            let (id, checked, available) = &rows[ix];
+                                            let row_id = format!("subagent-model-override-{id}");
+                                            let focus = window
+                                                .use_keyed_state(
+                                                    ElementId::Name(format!("{row_id}-focus").into()),
                                                     cx,
-                                                );
-                                            });
+                                                    |_, cx| cx.focus_handle().tab_stop(true),
+                                                )
+                                                .read(cx)
+                                                .clone();
+                                            let label = if *available {
+                                                id.clone()
+                                            } else {
+                                                tr!(
+                                                    "subagents_ui.unavailable_allowed_model",
+                                                    model = id
+                                                )
+                                            };
+                                            let this = this.clone();
+                                            let id = id.clone();
+                                            Button::new(row_id, ButtonVariant::Ghost)
+                                                .size(ButtonSize::Medium)
+                                                .leading(check_box(*checked, theme))
+                                                .focus(&focus)
+                                                .label(label.clone())
+                                                .tip(label)
+                                                .on_click(&theme, move |_, _, cx| {
+                                                    this.update(cx, |app, cx| {
+                                                        app.apply_subagent_action(
+                                                            SubagentAction::ToggleAllowedModel(
+                                                                id.clone(),
+                                                            ),
+                                                            cx,
+                                                        );
+                                                    });
+                                                })
+                                                .w_full()
+                                                .justify_start()
                                         })
-                                        .w_full()
-                                        .justify_start()
-                                })
-                                .collect()
-                        },
-                    )
-                    .h(height)
-                    .w_full(),
+                                        .collect()
+                                },
+                            )
+                            .h(height)
+                            .w_full(),
+                        ),
                 );
             }
         }
@@ -2795,6 +2817,17 @@ impl OrbitApp {
                 self.start_new_subagent(cx)
             }
             SubagentAction::Save => self.save_subagent(cx),
+            SubagentAction::CancelChanges => {
+                self.subagent_delete_confirm = false;
+                if self.subagent_editor.as_ref().is_some_and(|editor| editor.is_new) {
+                    self.selected_subagent = self
+                        .subagents
+                        .first()
+                        .map(|agent| agent.name().to_string());
+                }
+                self.rebuild_subagent_editor(cx);
+                cx.notify();
+            }
             SubagentAction::Duplicate => {
                 self.subagent_limits_open = false;
                 self.duplicate_subagent(cx)
@@ -4028,6 +4061,14 @@ mod tests {
                 model.update(cx, |input, cx| input.set_text("elsewhere/missing", cx));
                 assert!(app.apply_settings_select(SettingsSelect::SubagentModel, 1, cx));
                 assert_eq!(current(app, cx), "elsewhere/missing");
+
+                // Cancelling unsaved edits restores the saved baseline, including model overrides.
+                app.apply_subagent_action(SubagentAction::CancelChanges, cx);
+                let restored = app.subagent_editor.as_ref().unwrap();
+                assert!(!restored.is_dirty(cx));
+                assert!(!restored.model_overrides.enabled);
+                assert!(restored.model_overrides.allowed_models.is_empty());
+                assert_eq!(current(app, cx), "");
             });
         });
     }

@@ -142,23 +142,83 @@ test("only the committed message object from the user-originated run can authori
   assert.equal(calls.length, 0);
 });
 
-test("queued user messages and adjacent extension prompts with matching text stay manual", async () => {
+test("genuine steer and follow-up user messages are reviewed while extension prompts stay manual", async (t) => {
+  const savedMcpNames = process.env.ORBIT_MCP_SECRET_NAMES;
+  const savedSubagentToken = process.env.ORBIT_SUBAGENT_STATUS_TOKEN;
+  process.env.ORBIT_MCP_SECRET_NAMES = "[]";
+  process.env.ORBIT_SUBAGENT_STATUS_TOKEN = "[]";
+  t.after(() => {
+    if (savedMcpNames === undefined) delete process.env.ORBIT_MCP_SECRET_NAMES;
+    else process.env.ORBIT_MCP_SECRET_NAMES = savedMcpNames;
+    if (savedSubagentToken === undefined) delete process.env.ORBIT_SUBAGENT_STATUS_TOKEN;
+    else process.env.ORBIT_SUBAGENT_STATUS_TOKEN = savedSubagentToken;
+  });
+
   const pi = fakePi();
   activate(pi);
   const { ctx, calls, model } = reviewContext(pi);
   setMode("auto-review");
   setReview(model);
-  const content = "Edit the example file";
-  pi.fire("input", { source: "rpc", text: content, streamingBehavior: "steer" }, ctx);
-  const message = { role: "user", content };
-  pi.fire("message_end", { message }, ctx);
-  ctx.sessionManager.getBranch = () => [{ id: "queued", type: "message", message }];
+
+  const images = Array.from({ length: 6 }, (_, i) => ({
+    type: "image",
+    data: `img-${i}`,
+    mimeType: "image/webp",
+  }));
+  const initialText = "检查所有分支并先修好界面闪烁问题";
+  const normalizedNotes = images
+    .map(() => "[Image: original 2880x1628, displayed at 2000x1131. Multiply coordinates by 1.44 to map to original image.]")
+    .join("\n");
+  pi.fire("input", { source: "rpc", text: initialText, images }, ctx);
+  // Simulate another extension cloning the images array before before_agent_start.
+  pi.fire("before_agent_start", { messageType: "user", prompt: initialText, images: [...images] }, ctx);
+  const rootMsg = {
+    role: "user",
+    content: [{ type: "text", text: `${initialText}\n\n${normalizedNotes}` }, ...images],
+  };
+  pi.fire("message_end", { message: rootMsg }, ctx);
+
+  const steerText = "先修复bug，再合并另外一个分支的功能";
+  pi.fire("input", { source: "rpc", text: steerText, streamingBehavior: "steer" }, ctx);
+  const steerMsg = { role: "user", content: [{ type: "text", text: steerText }] };
+  pi.fire("message_end", { message: steerMsg }, ctx);
+
+  ctx.sessionManager.getBranch = () => [
+    { id: "user-root", type: "message", message: rootMsg },
+    { id: "assistant-1", type: "message", message: { role: "assistant", content: [] } },
+    { id: "user-steer", type: "message", message: steerMsg },
+  ];
+
+  // Commands containing `[]` (such as jq filters or JS arrays) and harmless `token_budget` keys are reviewed, not poisoned by ORBIT_MCP_SECRET_NAMES="[]".
+  const jqBash = { toolName: "bash", input: { command: "gh api 'repos/felixbennettio/orbit/branches?per_page=20' --jq '.[] | {name, sha: .commit.sha}'" } };
+  assert.equal(await pi.fire("tool_call", jqBash, ctx), undefined);
+  assert.equal(calls.length, 1);
+  assert.deepEqual(JSON.parse(calls[0][1].messages[0].content[0].text), {
+    userRequest: `${initialText}\n\n${steerText}`,
+    hasImageAttachment: true,
+    tool: "bash",
+    arguments: jqBash.input,
+  });
+
+  const budgetCall = { toolName: "codemode", input: { code: "const r = []; return r;", token_budget: 1000, maxTokens: 512 } };
+  assert.equal(await pi.fire("tool_call", budgetCall, ctx), undefined);
+  assert.equal(calls.length, 2);
+
+  // Continuing/retrying after agent_settled still recognizes the committed turn.
+  pi.fire("agent_settled", {}, ctx);
+  assert.equal(await pi.fire("tool_call", sampleEdit, ctx), undefined);
+  assert.equal(calls.length, 3);
+
+  // An extension-injected user prompt with matching text still stays manual.
+  const extMsg = { role: "user", content: steerText };
+  commitPrompt(pi, ctx, extMsg, { source: "extension", text: steerText }, "extension");
+  ctx.sessionManager.getBranch = () => [
+    { id: "user-root", type: "message", message: rootMsg },
+    { id: "ext-msg", type: "message", message: extMsg },
+  ];
   await pi.fire("tool_call", sampleEdit, ctx);
   assert.deepEqual(approvalReason(), { code: "ineligible" });
-  commitPrompt(pi, ctx, { role: "user", content }, { source: "extension", text: content }, "extension");
-  await pi.fire("tool_call", sampleEdit, ctx);
-  assert.deepEqual(approvalReason(), { code: "ineligible" });
-  assert.equal(calls.length, 0);
+  assert.equal(calls.length, 3);
 });
 
 test("virtual review models offer actionable manual fallback without calling Pi completion", async () => {
@@ -745,26 +805,36 @@ test("trusted relay uses live Full access, explains missing modes, and reviews i
   await approve(sampleEdit);
   assert.equal(calls.length, 1);
   assert.deepEqual(JSON.parse(calls[0][1].messages[0].content[0].text), {
-    userRequest: "Edit the example file", tool: "edit", arguments: sampleEdit.input,
+    userRequest: "Edit the example file", tool: "edit", subagent: "worker", arguments: sampleEdit.input,
   });
   assert.deepEqual(approvalReason(), {
     code: "reviewer", reason: "ASK destructive: This could overwrite valuable data.",
   });
+  // Cross-workspace delegation with an explicit cwd reaches the reviewer with subagentCwd; missing cwd stays different_workspace.
+  await approve(sampleEdit, { ...delegation, sameWorkspace: false, cwd: "/tmp/orbit-worktree" });
+  assert.equal(calls.length, 2);
+  assert.deepEqual(JSON.parse(calls[1][1].messages[0].content[0].text), {
+    userRequest: "Edit the example file",
+    tool: "edit",
+    subagent: "worker",
+    subagentCwd: "/tmp/orbit-worktree",
+    arguments: sampleEdit.input,
+  });
   await approve(sampleEdit, { ...delegation, sameWorkspace: false });
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   assert.deepEqual(approvalReason(), { code: "different_workspace" });
   assert.equal(parent.entries.at(-1).data.reason, "different_workspace");
   await approve(sampleEdit, { ...delegation, userEntryId: "old-turn" });
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   const auditBeforeStaleRelay = parent.entries.length;
   await approve(sampleEdit, { ...delegation, sessionId: "stale-id" });
   assert.equal(parent.entries.length, auditBeforeStaleRelay);
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   assert.match(lastTitle, /session access mode is unavailable/i);
   setRules([{ scope: "agent:worker", target: "edit", pattern: "", action: "ask" }]);
   await approve(sampleEdit);
   assert.deepEqual(approvalReason(), { code: "explicit_ask" });
-  assert.equal(calls.length, 1);
+  assert.equal(calls.length, 2);
   const reviewed = parent.entries.find(({ data }) => data.disposition === "manual" && data.reason === "reviewer")?.data;
   assert.deepEqual(reviewed?.model, { provider: model.provider, id: model.id });
   assert.equal(reviewed?.sessionId, "session-a");

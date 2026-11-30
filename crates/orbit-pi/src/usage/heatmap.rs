@@ -387,6 +387,14 @@ fn day_cell(
         .bg(shade)
         .cursor_pointer()
         .when(dimmed, |cell| cell.opacity(0.45))
+        .on_mouse_move({
+            let on_hover = on_hover.clone();
+            move |event, window, cx| {
+                if event.pressed_button.is_none() && !cx.has_active_drag() {
+                    on_hover(Some((ix, true)), window, cx);
+                }
+            }
+        })
         .on_hover({
             let on_hover = on_hover.clone();
             move |entered, window, cx| on_hover(Some((ix, *entered)), window, cx)
@@ -539,7 +547,6 @@ fn day_readout(
         .flex()
         .flex_col()
         .child(body)
-        .occlude()
         .left(px(left))
         .top(px(top))
         .into_any_element()

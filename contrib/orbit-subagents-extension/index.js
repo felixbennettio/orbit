@@ -596,7 +596,7 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
         pi.events.emit("orbit:child-approval", {
           request, ctx, signal, resolve, accept, agent: agent.name,
           cwd: sameWorkspace ? null : state.cwd,
-          delegation: { sessionId, access, workflowMode: state.workflowMode, ceiling: state.capability, sameWorkspace, userEntryId },
+          delegation: { sessionId, access, workflowMode: state.workflowMode, ceiling: state.capability, sameWorkspace, cwd: state.cwd, userEntryId },
         });
       } : null,
       runId,

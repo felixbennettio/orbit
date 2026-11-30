@@ -157,6 +157,10 @@ enum ListItem {
     Unmeasured {
         focus_handle: Option<FocusHandle>,
     },
+    Stale {
+        size: Size<Pixels>,
+        focus_handle: Option<FocusHandle>,
+    },
     Measured {
         size: Size<Pixels>,
         focus_handle: Option<FocusHandle>,
@@ -174,19 +178,19 @@ impl ListItem {
 
     fn focus_handle(&self) -> Option<FocusHandle> {
         match self {
-            ListItem::Unmeasured { focus_handle } | ListItem::Measured { focus_handle, .. } => {
-                focus_handle.clone()
-            }
+            ListItem::Unmeasured { focus_handle }
+            | ListItem::Stale { focus_handle, .. }
+            | ListItem::Measured { focus_handle, .. } => focus_handle.clone(),
         }
     }
 
     fn contains_focused(&self, window: &Window, cx: &App) -> bool {
         match self {
-            ListItem::Unmeasured { focus_handle } | ListItem::Measured { focus_handle, .. } => {
-                focus_handle
-                    .as_ref()
-                    .is_some_and(|handle| handle.contains_focused(window, cx))
-            }
+            ListItem::Unmeasured { focus_handle }
+            | ListItem::Stale { focus_handle, .. }
+            | ListItem::Measured { focus_handle, .. } => focus_handle
+                .as_ref()
+                .is_some_and(|handle| handle.contains_focused(window, cx)),
         }
     }
 }
@@ -263,6 +267,44 @@ impl ListState {
     /// by `count` new items that must be recalculated.
     pub fn splice(&self, old_range: Range<usize>, count: usize) {
         self.splice_focusable(old_range, (0..count).map(|_| None))
+    }
+
+    /// Mark items in `range` to be remeasured on the next layout pass while
+    /// retaining their last measured heights and current intra-item scroll
+    /// offset so wheel events before prepaint never clamp against a 0px row.
+    pub fn remeasure(&self, range: Range<usize>) {
+        if range.is_empty() {
+            return;
+        }
+        let state = &mut *self.0.borrow_mut();
+        let count = state.items.summary().count;
+        let end = range.end.min(count);
+        if range.start >= end {
+            return;
+        }
+        let mut cursor = state.items.cursor::<Count>(());
+        let mut new_items = cursor.slice(&Count(range.start), Bias::Right);
+        for _ in range.start..end {
+            if let Some(item) = cursor.item() {
+                let stale = match item {
+                    ListItem::Measured { size, focus_handle }
+                    | ListItem::Stale { size, focus_handle } => ListItem::Stale {
+                        size: *size,
+                        focus_handle: focus_handle.clone(),
+                    },
+                    ListItem::Unmeasured { focus_handle } => ListItem::Unmeasured {
+                        focus_handle: focus_handle.clone(),
+                    },
+                };
+                new_items.push(stale, ());
+                cursor.next();
+            } else {
+                break;
+            }
+        }
+        new_items.append(cursor.suffix(), ());
+        drop(cursor);
+        state.items = new_items;
     }
 
     /// Register with the list state that the items in `old_range` have been replaced
@@ -405,7 +447,7 @@ impl ListState {
         let scroll_top = cursor.start().1.0 + scroll_top.offset_in_item;
 
         cursor.seek_forward(&Count(ix), Bias::Right);
-        if let Some(&ListItem::Measured { size, .. }) = cursor.item() {
+        if let Some(&ListItem::Measured { size, .. } | &ListItem::Stale { size, .. }) = cursor.item() {
             let &Dimensions(Count(count), Height(top), _) = cursor.start();
             if count == ix {
                 let top = bounds.top() + top - scroll_top;
@@ -648,6 +690,14 @@ impl StateInner {
                 let item_index = scroll_top.item_ix + ix;
                 let mut element = render_item(item_index, window, cx);
                 let element_size = element.layout_as_root(available_item_space, window, cx);
+                if ix == 0 && scroll_top.offset_in_item > element_size.height {
+                    scroll_top.offset_in_item = element_size.height;
+                    if let Some(saved) = self.logical_scroll_top.as_mut() {
+                        if saved.item_ix == item_index {
+                            saved.offset_in_item = element_size.height;
+                        }
+                    }
+                }
                 size = Some(element_size);
                 if visible_height < available_height {
                     item_layouts.push_back(ItemLayout {
@@ -1131,7 +1181,10 @@ impl sum_tree::Item for ListItem {
                 height: px(0.),
                 has_focus_handles: focus_handle.is_some(),
             },
-            ListItem::Measured {
+            ListItem::Stale {
+                size, focus_handle, ..
+            }
+            | ListItem::Measured {
                 size, focus_handle, ..
             } => ListItemSummary {
                 count: 1,

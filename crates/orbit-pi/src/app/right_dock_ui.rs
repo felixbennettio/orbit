@@ -168,7 +168,8 @@ impl OrbitApp {
     ) -> Option<AnyElement> {
         let _ = cx;
         let tabs = self.transcript.dock_tabs();
-        if tabs.is_empty() {
+        let has_side_chat = self.has_side_chat();
+        if tabs.is_empty() && !has_side_chat {
             return None;
         }
         let active = tabs.active();
@@ -190,6 +191,18 @@ impl OrbitApp {
                     review.update(cx, |app, cx| app.activate_dock_tab(DockTab::Review, cx));
                 }),
         );
+        if has_side_chat {
+            let side = app.clone();
+            strip = strip.child(
+                Tab::new("right-dock-tab-side-chat", tr!("side_chat.title"))
+                    .active(active == DockTab::SideChat)
+                    .render(&theme)
+                    .debug_selector(|| "right-dock-tab-side-chat".to_string())
+                    .on_click(move |_, _, cx| {
+                        side.update(cx, |app, cx| app.activate_dock_tab(DockTab::SideChat, cx));
+                    }),
+            );
+        }
         for (ix, tab) in tabs.subagents().iter().copied().enumerate() {
             let select = app.clone();
             let close = app.clone();

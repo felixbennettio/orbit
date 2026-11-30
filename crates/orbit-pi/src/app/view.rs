@@ -27,7 +27,7 @@ use crate::ui::tooltip::Tooltip;
 use crate::widgets as ext_widgets;
 use crate::workspace_mark::{self, WorkspaceMark};
 
-fn disabled_toolbar_control(
+pub(super) fn disabled_toolbar_control(
     id: &'static str,
     glyph: &'static str,
     label: String,
@@ -4586,13 +4586,17 @@ impl OrbitApp {
         div()
             .id("approval-history-page-body")
             .debug_selector(|| "approval-history-page-body".into())
+            .w_full()
+            .min_w_0()
             .flex_1()
             .min_h_0()
             .overflow_y_scroll()
+            .overflow_x_hidden()
             .font_family(theme::ui_font_family())
             .child(
                 div()
                     .w_full()
+                    .min_w_0()
                     .max_w(px(CONTENT_MAX_W))
                     .mx_auto()
                     .px(DynamicSpacing::Base20.px(&theme))

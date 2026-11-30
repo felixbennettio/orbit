@@ -148,15 +148,10 @@ impl MessageScrollerState {
         if !self.valid_range(&range) || range.start == range.end {
             return false;
         }
-        // These are the same rows, not replacements. GPUI's splice clears
-        // the intra-row offset when the anchor lies in the invalidated range;
-        // streaming a tall answer must not move the reader on every delta.
-        let anchor = (!self.is_following_tail()).then(|| self.list.logical_scroll_top());
-        let count = range.end - range.start;
-        self.list.splice(range, count);
-        if let Some(anchor) = anchor {
-            self.list.scroll_to(anchor);
-        } else {
+        // Mark stale in place so last-measured heights survive until prepaint;
+        // wheel events arriving before prepaint never clamp against a 0px row.
+        self.list.remeasure(range);
+        if self.is_following_tail() {
             self.stick_if_following();
         }
         true
@@ -207,7 +202,7 @@ impl MessageScrollerState {
             Some(self.list.logical_scroll_top())
         };
 
-        self.list.splice(ix..ix + 1, 1);
+        self.list.remeasure(ix..ix + 1);
         if let Some(anchor) = anchor {
             self.list.scroll_to(anchor);
         } else {
@@ -846,6 +841,48 @@ mod tests {
         assert!(state.is_following_tail());
         assert!(!state.has_unread());
         assert_eq!(cx.debug_bounds("probe-row-2").unwrap().bottom(), px(400.));
+    }
+
+    #[gpui::test]
+    fn wheel_between_remeasure_and_paint_keeps_the_tall_row_anchor(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let state = MessageScrollerState::new(10);
+        let heights: RowHeights =
+            Rc::new(std::cell::RefCell::new(std::collections::HashMap::new()));
+        heights.borrow_mut().insert(9, 2400.);
+        let cx = cx.add_empty_window();
+        let probe = cx.update(|_, cx| {
+            cx.new(|_| TranscriptProbe {
+                state: state.clone(),
+                heights: heights.clone(),
+            })
+        });
+        draw_probe(cx, &probe);
+        // Leave the live tail while remaining deep inside the tall streaming row.
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(px(300.), px(200.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(600.))),
+            ..Default::default()
+        });
+        draw_probe(cx, &probe);
+        let before = state.list_state().logical_scroll_top();
+        assert_eq!(before.item_ix, 9);
+        assert!(before.offset_in_item > px(1000.));
+
+        // A streaming subagent update invalidates row 9 in tick(), and a trackpad
+        // wheel arrives before the next frame's prepaint.
+        heights.borrow_mut().insert(9, 2600.);
+        assert!(state.remeasure_items(9..10));
+        cx.simulate_event(gpui::ScrollWheelEvent {
+            position: gpui::point(px(300.), px(200.)),
+            delta: gpui::ScrollDelta::Pixels(gpui::point(px(0.), px(24.))),
+            ..Default::default()
+        });
+        draw_probe(cx, &probe);
+        let after = state.list_state().logical_scroll_top();
+        assert_eq!(after.item_ix, 9, "wheel during remeasure must not jump to an earlier row");
+        assert_eq!(after.offset_in_item, before.offset_in_item - px(24.));
     }
 
     #[gpui::test]

@@ -12,17 +12,17 @@
 //! ink and the highlighted slice takes the accent, so two layers never need a
 //! second hue.
 
-use std::{cell::Cell, rc::Rc};
+use std::rc::Rc;
 
 use gpui::{
     canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, relative, size,
-    Animation, AnimationExt, AnyElement, App, Bounds, ContentMask, ElementId, FontWeight, Hsla,
-    IntoElement, MouseButton, PathBuilder, SharedString, Window,
+    AnyElement, App, Bounds, ContentMask, ElementId, FontWeight, Hsla, IntoElement, MouseButton,
+    PathBuilder, SharedString, Window,
 };
 
 use super::aggregate::{ChartMetric, LatencyMetric, TimeSeries};
 use super::format;
-use crate::theme::tokens::{chart, DynamicSpacing, StyledExt, TextSize};
+use crate::theme::tokens::{DynamicSpacing, StyledExt, TextSize};
 use crate::theme::Theme;
 
 const PLOT_H: f32 = 168.;
@@ -214,6 +214,7 @@ pub fn timeline(
     let on_select: SelectFn = Rc::new(on_select);
     let cells: Vec<AnyElement> = (0..count)
         .map(|ix| {
+            let hover_move = on_hover.clone();
             let on_hover = on_hover.clone();
             let on_select = on_select.clone();
             div()
@@ -223,6 +224,11 @@ pub fn timeline(
                 ))
                 .flex_1()
                 .h_full()
+                .on_mouse_move(move |event, window, cx| {
+                    if event.pressed_button.is_none() && !cx.has_active_drag() {
+                        hover_move(Some(ix), window, cx);
+                    }
+                })
                 .on_hover(move |entered, window, cx| {
                     if *entered {
                         on_hover(Some(ix), window, cx);
@@ -280,6 +286,7 @@ pub fn timeline(
         // The page owns the pointer: one invisible cell per bucket, plus a
         // guide line and a marker drawn over the plot.
         .children(hover.map(|ix| marker(ix, count, marked[ix], max, theme)))
+        .children(tooltip)
         .child(
             div()
                 .id(SharedString::new_static("usage-chart-overlay"))
@@ -293,8 +300,7 @@ pub fn timeline(
                     }
                 })
                 .children(cells),
-        )
-        .children(tooltip);
+        );
 
     div()
         .id(id)
@@ -330,11 +336,9 @@ fn plot_canvas(
     accent: Hsla,
     ink: Hsla,
     grid: Hsla,
-    reduced_motion: bool,
+    _reduced_motion: bool,
 ) -> AnyElement {
-    let reveal = Rc::new(Cell::new(1.0_f32));
-    let paint_reveal = reveal.clone();
-    let canvas = canvas(
+    canvas(
         |_, _, _| (),
         move |bounds: Bounds<gpui::Pixels>, _, window, _| {
             let width = f32::from(bounds.size.width);
@@ -417,7 +421,7 @@ fn plot_canvas(
             let mask = ContentMask {
                 bounds: Bounds::new(
                     bounds.origin,
-                    size(px(width * paint_reveal.get()), px(plot_h + 2.)),
+                    size(px(width), px(plot_h + 2.)),
                 ),
             };
             window.with_content_mask(Some(mask), |window| {
@@ -506,21 +510,8 @@ fn plot_canvas(
         },
     )
     .absolute()
-    .inset_0();
-    if reduced_motion {
-        canvas.into_any_element()
-    } else {
-        canvas
-            .with_animation(
-                "usage-chart-reveal",
-                Animation::new(chart::REVEAL).with_easing(chart::ease()),
-                move |canvas, progress| {
-                    reveal.set(progress);
-                    canvas
-                },
-            )
-            .into_any_element()
-    }
+    .inset_0()
+    .into_any_element()
 }
 
 /// Contiguous measured runs; a single bucket cannot form an envelope.
@@ -798,8 +789,7 @@ fn readout(
         .elevation_2(&theme)
         .flex()
         .flex_col()
-        .child(body)
-        .occlude();
+        .child(body);
     if on_left_half {
         card.ml(DynamicSpacing::Base12.px(&theme))
             .left(relative(fraction))
