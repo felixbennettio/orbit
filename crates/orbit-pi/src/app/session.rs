@@ -3793,7 +3793,7 @@ impl OrbitApp {
                             .flex_col()
                             .gap(DynamicSpacing::Base02.px(&theme))
                             .p(DynamicSpacing::Base06.px(&theme))
-                            .rounded(Radius::Small.px())
+                            .rounded(Radius::Small.px(&theme))
                             .bg(theme.surface_secondary)
                             .child(meta(tr!("transcript.command")))
                             .child(payload)

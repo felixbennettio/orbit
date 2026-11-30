@@ -237,7 +237,7 @@ struct ProviderModelDragGhost {
 
 impl Render for ProviderModelDragGhost {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        div().card_surface(&self.theme)
+        div().card_surface(&self.theme, self.theme.border_subtle, self.theme.surface_elevated)
             .p(DynamicSpacing::Base08.px(&self.theme))
             .child(self.id.clone())
     }
@@ -4848,7 +4848,7 @@ impl OrbitApp {
         let mut card = div()
             .id(ElementId::Name(format!("provider-model-card-{id}").into()))
             .w_full().min_w_0().flex().flex_col().gap(gap)
-            .p(gap).rounded(panel::RADIUS.px()).border_1().border_color(theme.border_subtle)
+            .p(gap).rounded(panel::RADIUS.px(&theme)).border_1().border_color(theme.border_subtle)
             .child(row);
         if definition {
             let target = id.to_owned();

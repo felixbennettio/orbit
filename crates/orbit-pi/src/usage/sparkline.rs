@@ -249,7 +249,7 @@ pub(super) fn sparkline(spec: Spark<'_>, on_hover: BucketHoverFn) -> AnyElement 
     // Match the point scale used to paint: points sit on the padded edges,
     // with half-width slots at either end. Leave gaps without hit targets.
     let count = source.len();
-    let cells = runs.iter().flatten().map(|ix| {
+    let cells = runs.iter().cloned().flatten().map(|ix| {
         let intervals = (count - 1) as f32;
         let left = (ix as f32 - 0.5).max(0.0) / intervals;
         let right = (ix as f32 + 0.5).min(intervals) / intervals;
@@ -543,7 +543,7 @@ mod tests {
         }
 
         let observed = Rc::new(Cell::new(None));
-        let (_, mut cx) = cx.add_window_view(|_, _| Probe(observed.clone()));
+        let (_, cx) = cx.add_window_view(|_, _| Probe(observed.clone()));
         cx.update(|window, cx| window.draw(cx).clear());
         for (x, y, expected) in [
             (100., 20., None),  // an unpriced range
