@@ -51,7 +51,7 @@ const HEADER_H: f32 = 19.;
 const CARD_GAP: f32 = 8.;
 
 /// The page's hover callback: the day under the pointer, or nothing.
-type HoverFn = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
+type HoverFn = Rc<dyn Fn(Option<(usize, bool)>, &mut Window, &mut App)>;
 /// The page's select callback: the day that was clicked (§9/§73).
 type SelectFn = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
@@ -137,7 +137,7 @@ pub fn calendar(
     selected: Option<usize>,
     theme: Theme,
     width: f32,
-    on_hover: impl Fn(Option<usize>, &mut Window, &mut App) + 'static,
+    on_hover: impl Fn(Option<(usize, bool)>, &mut Window, &mut App) + 'static,
     on_select: impl Fn(usize, &mut Window, &mut App) + 'static,
 ) -> impl IntoElement {
     let weeks = calendar.weeks().max(1);
@@ -389,11 +389,7 @@ fn day_cell(
         .when(dimmed, |cell| cell.opacity(0.45))
         .on_hover({
             let on_hover = on_hover.clone();
-            move |entered, window, cx| {
-                if *entered {
-                    on_hover(Some(ix), window, cx);
-                }
-            }
+            move |entered, window, cx| on_hover(Some((ix, *entered)), window, cx)
         })
         .on_mouse_down(MouseButton::Left, move |_, window, cx| {
             on_select(ix, window, cx);

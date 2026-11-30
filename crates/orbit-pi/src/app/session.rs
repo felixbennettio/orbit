@@ -1083,6 +1083,12 @@ impl OrbitApp {
             }
             return;
         }
+        // Approval history covers the inline approval bar. Leave the page
+        // before Escape can answer an approval the user cannot see.
+        if self.approval_history_open && !self.settings_open {
+            self.leave_approval_history(window, cx);
+            return;
+        }
         // A pending access-guard approval is answered first: escape denies it.
         if self.approval.is_some() {
             self.respond_to_approval(None, window, cx);
@@ -1314,6 +1320,7 @@ impl OrbitApp {
         self.settings_open = false;
         self.provider_editor = None;
         self.provider_key_editor = None;
+        self.approval_history_open = false;
         if self.git_open {
             self.close_git(cx);
         }
@@ -2029,8 +2036,6 @@ impl OrbitApp {
         // when pi auto-titled via `session_info_changed` and hasn't echoed
         // `sessionName` yet.
         self.seed_session_name_input(cx);
-        self.quota_entries_next_poll = Instant::now();
-        self.poll_quota_entries();
         cx.notify();
     }
 
@@ -2151,6 +2156,7 @@ impl OrbitApp {
     pub(super) fn open_git(&mut self, cx: &mut Context<Self>) {
         self.git_open = true;
         // One main-area feature at a time.
+        self.approval_history_open = false;
         self.usage_open = false;
         self.worktrees_open = false;
         self.session_details_open = false;
@@ -2211,6 +2217,10 @@ impl OrbitApp {
     /// is a main-area surface and Review owns the right dock, so leaving both
     /// mounted shows them side by side; opening either replaces the other.
     pub(super) fn close_git_for_review(&mut self, cx: &mut Context<Self>) {
+        if std::mem::take(&mut self.approval_history_open) {
+            self.sync_terminal_active(cx);
+            cx.notify();
+        }
         if self.git_open {
             self.git_open = false;
             self.git_panel.update(cx, |panel, cx| panel.hide(cx));
@@ -2234,6 +2244,7 @@ impl OrbitApp {
     /// Open the Usage card and let it load (or refresh) the session store.
     pub(super) fn open_usage(&mut self, cx: &mut Context<Self>) {
         self.usage_open = true;
+        self.approval_history_open = false;
         self.git_open = false;
         self.worktrees_open = false;
         self.session_details_open = false;
@@ -2248,6 +2259,41 @@ impl OrbitApp {
     pub(super) fn close_usage(&mut self, cx: &mut Context<Self>) {
         self.usage_open = false;
         self.usage.update(cx, |page, cx| page.close(cx));
+        self.sync_terminal_active(cx);
+        cx.notify();
+    }
+
+    /// Toggle the full-page history for the active session. Keep the shared
+    /// cursor and page when reopening, and request entries immediately.
+    pub(super) fn toggle_approval_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.approval_history_open {
+            self.leave_approval_history(window, cx);
+            return;
+        }
+        if self.git_open {
+            self.close_git(cx);
+        }
+        if self.usage_open {
+            self.close_usage(cx);
+        }
+        if self.worktrees_open {
+            self.close_worktrees(cx);
+        }
+        if self.file_viewer.read(cx).is_open() {
+            self.close_files(cx);
+        }
+        self.close_session_details(cx);
+        self.sidepane.update(cx, |pane, cx| pane.close(cx));
+        self.approval_history_open = true;
+        self.quota_entries_next_poll = Instant::now();
+        self.poll_quota_entries();
+        self.sync_terminal_active(cx);
+        cx.notify();
+    }
+
+    pub(super) fn leave_approval_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.approval_history_open = false;
+        self.input.read(cx).focus(window);
         self.sync_terminal_active(cx);
         cx.notify();
     }
@@ -2875,7 +2921,6 @@ impl OrbitApp {
             .children(activity_section)
             .children(usage_section)
             .children(changes_section)
-            .children((!session_id.is_empty()).then(|| self.render_approval_history(theme, cx)))
             .children(identifiers)
             .child(div().flex_none().h(DynamicSpacing::Base08.px(&theme)));
 
@@ -3602,12 +3647,33 @@ impl OrbitApp {
             )
     }
 
-    fn render_approval_history(&self, theme: Theme, cx: &Context<Self>) -> Div {
-        use super::approval_history::{Disposition, HumanChoice, PAGE_SIZE};
+    pub(super) fn render_approval_history(
+        &self,
+        theme: Theme,
+        cx: &Context<Self>,
+    ) -> impl IntoElement {
+        use super::approval_history::{CommandPayload, Disposition, HumanChoice, PAGE_SIZE};
 
+        let mut section = div().w_full().flex().flex_col().gap(DynamicSpacing::Base06.px(&theme));
+        let unavailable = self.client.is_none() || !self.runtime.alive;
+        if self.session_id.is_none() {
+            let status = if unavailable {
+                tr!("approval.history_unavailable")
+            } else if self.current_session_path.is_some() {
+                tr!("approval.history_loading")
+            } else {
+                tr!("approval.history_empty")
+            };
+            return section.child(
+                div()
+                    .px(DynamicSpacing::Base12.px(&theme))
+                    .text_size(TextSize::Small.px(&theme))
+                    .text_color(theme.text_muted)
+                    .child(status),
+            );
+        }
         let history = &self.approval_history;
-        let mut section = Self::details_section(tr!("approval.history_title"), true, theme);
-        let unavailable = history.unavailable || self.client.is_none() || !self.runtime.alive;
+        let unavailable = unavailable || history.unavailable;
         let status = match (history.rows.is_empty(), unavailable, history.received) {
             (false, true, _) => Some(tr!("approval.history_stale")),
             (true, true, _) => Some(tr!("approval.history_unavailable")),
@@ -3632,15 +3698,18 @@ impl OrbitApp {
             return section;
         }
 
-        let newest_end = history.rows.len().saturating_sub(history.page * PAGE_SIZE);
-        let oldest_start = newest_end.saturating_sub(PAGE_SIZE);
-        for (offset, record) in history.rows[oldest_start..newest_end].iter().rev().enumerate() {
+        let rows = history.visible_rows();
+        let start = history.page.saturating_mul(PAGE_SIZE).min(rows.len());
+        let end = start.saturating_add(PAGE_SIZE).min(rows.len());
+        for &(index, record) in &rows[start..end] {
             let disposition = match record.disposition {
                 Disposition::AutoAllowed => tr!("approval.history_auto_allowed"),
+                Disposition::Pending => tr!("approval.history_pending"),
                 Disposition::Manual => tr!("approval.history_manual"),
+                Disposition::Cancelled => tr!("approval.history_cancelled"),
                 Disposition::Superseded => tr!("approval.history_superseded"),
             };
-            let choice = record.human.as_ref().map(|choice| match choice {
+            let human = record.human.as_ref().map(|choice| match choice {
                 HumanChoice::AllowOnce => tr!("approval.history_allow_once"),
                 HumanChoice::AlwaysAllow => tr!("approval.history_always_allow"),
                 HumanChoice::Deny => tr!("approval.history_denied"),
@@ -3667,18 +3736,68 @@ impl OrbitApp {
                     .text_size(TextSize::Small.px(&theme))
                     .text_color(theme.text_primary)
                     .child(format!("{family} · {disposition}"))
-                    .children(choice.map(meta))
-                    .children(record.reason.as_ref().map(|reason| meta(reason.label())))
                     .children(record.model.as_ref().map(|(provider, id)| {
                         let model = format!("{provider} / {id}");
-                        div()
-                            .id(("approval-history-model", newest_end - offset))
-                            .truncate()
-                            .tip(model.clone())
-                            .text_color(theme.text_muted)
-                            .child(model)
+                        let reviewer_step = if record.review_superseded {
+                            tr!("approval.history_superseded")
+                        } else if matches!(record.disposition, Disposition::AutoAllowed) {
+                            tr!("approval.history_auto_allowed")
+                        } else {
+                            record.reason.as_ref().map_or_else(
+                                || tr!("approval.history_manual"),
+                                |reason| reason.label(),
+                            )
+                        };
+                        meta(format!("{model} · {reviewer_step}"))
                     }))
-                    .child(meta(record.timestamp.clone())),
+                    .children(human.map(|choice| {
+                        if record.model.is_some() {
+                            meta(format!("→ {choice}"))
+                        } else {
+                            meta(choice)
+                        }
+                    }))
+                    .children(record.reason.as_ref().filter(|_| record.model.is_none()).map(|reason| meta(reason.label())))
+                    .children(record.approval_id.as_ref().zip(record.opinion.as_ref()).map(|(id, opinion)| {
+                        let expanded = history.expanded_opinion.as_ref() == Some(id);
+                        let this = cx.entity();
+                        let id = id.clone();
+                        div()
+                            .child(Self::name_action_button(
+                                "approval-history-opinion", tr!("approval.history_opinion"), false, theme,
+                                move |_, cx| {
+                                    this.update(cx, |app, cx| {
+                                        let selected = &mut app.approval_history.expanded_opinion;
+                                        *selected = (selected.as_ref() != Some(&id)).then(|| id.clone());
+                                        cx.notify();
+                                    });
+                                },
+                            ))
+                            .id(("approval-history-entry-opinion", index))
+                            .when(expanded, |row| row.child(div().whitespace_normal().child(gpui::StyledText::new(opinion.clone()))))
+                    }))
+                    .child(meta(record.timestamp.clone()))
+                    .children(record.command.as_ref().map(|command| {
+                        let payload = match command {
+                            CommandPayload::Text(text) => div()
+                                .w_full()
+                                .min_w_0()
+                                .whitespace_normal()
+                                .font_family(crate::theme::code_font_family())
+                                .child(gpui::StyledText::new(text.clone())),
+                            CommandPayload::Omitted => meta("[…]".into()),
+                        };
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(DynamicSpacing::Base02.px(&theme))
+                            .p(DynamicSpacing::Base06.px(&theme))
+                            .rounded(Radius::Small.px())
+                            .bg(theme.surface_secondary)
+                            .child(meta(tr!("transcript.command")))
+                            .child(payload)
+                    })),
             );
         }
 
@@ -3692,7 +3811,7 @@ impl OrbitApp {
                 });
             })
         };
-        if history.page > 0 || oldest_start > 0 {
+        if history.page > 0 || end < rows.len() {
             section = section.child(
                 div()
                     .px(DynamicSpacing::Base12.px(&theme))
@@ -3706,7 +3825,7 @@ impl OrbitApp {
                             history.page - 1,
                         )
                     }))
-                    .children((oldest_start > 0).then(|| {
+                    .children((end < rows.len()).then(|| {
                         page_button(
                             "approval-history-older",
                             tr!("approval.history_older"),
@@ -3946,7 +4065,14 @@ impl OrbitApp {
             return;
         }
         let pane_open = self.sidepane.read(cx).is_open();
+        if pane_open && self.side_chat_selected() {
+            self.activate_dock_tab(crate::right_dock::DockTab::Review, cx);
+            return;
+        }
         if !pane_open {
+            if self.side_chat_selected() {
+                self.activate_dock_tab(crate::right_dock::DockTab::Review, cx);
+            }
             // Opening Review replaces the Git page, which shares the window.
             self.close_git_for_review(cx);
             // One right dock at a time.
@@ -4076,6 +4202,7 @@ impl OrbitApp {
             return;
         }
         self.settings_open = false;
+        self.approval_history_open = false;
         self.git_open = false;
         self.usage_open = false;
         self.worktrees_open = false;
@@ -4254,6 +4381,10 @@ impl OrbitApp {
 
     /// Leave the Files surface and return to the chat.
     pub(super) fn close_files(&mut self, cx: &mut Context<Self>) {
+        // Worktrees closes Files as part of claiming the main column.
+        if self.worktrees_open {
+            self.approval_history_open = false;
+        }
         self.file_viewer.update(cx, |viewer, cx| viewer.hide(cx));
         self.sync_terminal_active(cx);
         cx.notify();
@@ -4410,6 +4541,10 @@ impl OrbitApp {
             self.refresh_catalogs();
             self.refresh_context_stats();
             self.refresh_auth();
+            if self.approval_history_open {
+                self.quota_entries_next_poll = Instant::now();
+                self.poll_quota_entries();
+            }
         }
         self.toast_info(tr!("view.refreshed"));
         cx.notify();
@@ -4710,6 +4845,38 @@ fn quota_provider_card(
     }
 
     block.into_any_element()
+}
+
+#[cfg(test)]
+mod approval_history_page_tests {
+    use super::*;
+
+    #[gpui::test]
+    fn escape_leaves_history_without_answering_the_hidden_approval(cx: &mut gpui::TestAppContext) {
+        let app = cx.update(|cx| {
+            cx.set_global(Theme::for_id(theme::ThemeId::Orbit));
+            cx.new(OrbitApp::new)
+        });
+        let cx = cx.add_empty_window();
+        cx.update(|window, cx| {
+            app.update(cx, |app, cx| {
+                app.toggle_approval_history(window, cx);
+                let request = crate::dialog::ApprovalRequest {
+                    id: "pending-approval".into(),
+                    tool: "write".into(),
+                    detail: "notes.md".into(),
+                    reason: None,
+                    options: vec!["Allow once".into(), "Deny".into()],
+                };
+                app.open_approval(request.clone(), cx);
+
+                app.on_abort(&crate::AbortRun, window, cx);
+
+                assert!(!app.approval_history_open);
+                assert_eq!(app.approval.as_ref(), Some(&request));
+            });
+        });
+    }
 }
 
 #[cfg(test)]

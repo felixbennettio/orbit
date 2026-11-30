@@ -24,13 +24,14 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use gpui::{
-    canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, size, Animation,
-    AnimationExt, AnyElement, App, Bounds, ContentMask, ElementId, Hsla, PathBuilder, Pixels,
-    Window,
+    canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, relative, size,
+    Animation, AnimationExt, AnyElement, App, Bounds, ContentMask, ElementId, Hsla, PathBuilder,
+    Pixels, Window,
 };
 
 use super::aggregate::{ChartMetric, SeriesPoint, TimeSeries};
 use super::chart::curve_controls;
+use super::{track_bucket, BucketHoverFn};
 use crate::theme::tokens::{chart, TextSize};
 use crate::theme::Theme;
 
@@ -206,10 +207,6 @@ fn finite_runs(values: &[f64]) -> Vec<Range<usize>> {
     runs
 }
 
-fn last_measured(values: &[f64]) -> Option<usize> {
-    (0..values.len()).rev().find(|ix| values[*ix].is_finite())
-}
-
 /// Everything one sparkline needs to paint.
 pub(super) struct Spark<'a> {
     pub id: &'static str,
@@ -225,10 +222,7 @@ pub(super) struct Spark<'a> {
     pub theme: Theme,
 }
 
-/// The page's pointer callback: the bucket under the pointer, or nothing.
-pub(super) type HoverFn = Rc<dyn Fn(Option<usize>, &mut Window, &mut App)>;
-
-pub(super) fn sparkline(spec: Spark<'_>, on_hover: HoverFn) -> AnyElement {
+pub(super) fn sparkline(spec: Spark<'_>, on_hover: BucketHoverFn) -> AnyElement {
     let Spark {
         id,
         values: source,
@@ -240,11 +234,40 @@ pub(super) fn sparkline(spec: Spark<'_>, on_hover: HoverFn) -> AnyElement {
         theme,
     } = spec;
 
-    let sparse = source.iter().filter(|value| value.is_finite()).count() < 2;
+    let runs: Vec<_> = finite_runs(source).into_iter().filter(|run| run.len() >= 2).collect();
+    let root = div().relative().w_full().h(px(HEIGHT));
+    if runs.is_empty() {
+        return root
+            .flex()
+            .items_center()
+            .text_size(TextSize::XSmall.px(&theme))
+            .text_color(theme.text_muted)
+            .child(tr!("usage.not_enough_data"))
+            .into_any_element();
+    }
+
+    // Match the point scale used to paint: points sit on the padded edges,
+    // with half-width slots at either end. Leave gaps without hit targets.
+    let count = source.len();
+    let cells = runs.iter().flatten().map(|ix| {
+        let intervals = (count - 1) as f32;
+        let left = (ix as f32 - 0.5).max(0.0) / intervals;
+        let right = (ix as f32 + 0.5).min(intervals) / intervals;
+        track_bucket(
+            div()
+                .id(ElementId::NamedInteger(format!("{id}-cell").into(), ix as u64))
+                .absolute()
+                .left(relative(left))
+                .w(relative(right - left))
+                .h_full(),
+            ix,
+            on_hover.clone(),
+        )
+    });
+    let overlay = div().absolute().inset(px(PAD)).children(cells);
     let values = source.to_vec();
     let previous = source_previous.map(|values| values.to_vec());
-    let count = values.len();
-    let hover = hover.filter(|ix| *ix < count);
+    let hover = hover.filter(|ix| runs.iter().any(|run| run.contains(ix)));
     // Reading the board is immediate: the line dims and the read segment
     // highlights the moment the pointed bucket changes.
     let dim = if hover.is_some() { 0.5 } else { 1.0 };
@@ -303,14 +326,9 @@ pub(super) fn sparkline(spec: Spark<'_>, on_hover: HoverFn) -> AnyElement {
             }
         };
 
-        let runs = finite_runs(&values);
         let build_area = || {
             let mut area = PathBuilder::fill();
-            let mut drawn = false;
             for run in &runs {
-                if run.end - run.start < 2 {
-                    continue;
-                }
                 area.move_to(at(x_at(run.start), y_at_point(run.start)));
                 for ix in run.start + 1..run.end {
                     let (first, second) =
@@ -324,13 +342,11 @@ pub(super) fn sparkline(spec: Spark<'_>, on_hover: HoverFn) -> AnyElement {
                 area.line_to(at(x_at(run.end - 1), baseline));
                 area.line_to(at(x_at(run.start), baseline));
                 area.close();
-                drawn = true;
             }
-            drawn.then(|| area.build().ok()).flatten()
+            area.build().ok()
         };
         let build_line = || {
             let mut line = PathBuilder::stroke(px(STROKE));
-            let mut drawn = false;
             for run in &runs {
                 line.move_to(at(x_at(run.start), y_at_point(run.start)));
                 for ix in run.start + 1..run.end {
@@ -342,9 +358,8 @@ pub(super) fn sparkline(spec: Spark<'_>, on_hover: HoverFn) -> AnyElement {
                         at(second.0, second.1),
                     );
                 }
-                drawn = true;
             }
-            drawn.then(|| line.build().ok()).flatten()
+            line.build().ok()
         };
 
         // The marker sits on the pointed bucket; there is nothing to travel
@@ -388,7 +403,7 @@ pub(super) fn sparkline(spec: Spark<'_>, on_hover: HoverFn) -> AnyElement {
             }
             // The latest point is marked while nothing is hovered.
             if hover.is_none() {
-                if let Some(ix) = last_measured(&values) {
+                if let Some(ix) = runs.last().map(|run| run.end - 1) {
                     paint_marker(
                         window,
                         at(x_at(ix), y_at_point(ix)),
@@ -399,8 +414,7 @@ pub(super) fn sparkline(spec: Spark<'_>, on_hover: HoverFn) -> AnyElement {
             }
         });
 
-        // A card with no measured point has nothing to point at.
-        if hover.is_some() && !runs.is_empty() {
+        if hover.is_some() {
             paint_crosshair(window, &at, marker_x, height, theme);
             if marker_y.is_finite() {
                 paint_marker(
@@ -414,20 +428,7 @@ pub(super) fn sparkline(spec: Spark<'_>, on_hover: HoverFn) -> AnyElement {
     };
 
     let painted = canvas(|_, _, _| (), paint).absolute().inset_0();
-    let painted: AnyElement = if sparse {
-        // One measured bucket is a dot, not a trend: say so instead of drawing
-        // a shape that reads as broken. The bucket cells stay, so pointing at
-        // the card still reads the board.
-        div()
-            .absolute()
-            .inset_0()
-            .flex()
-            .items_center()
-            .text_size(TextSize::XSmall.px(&theme))
-            .text_color(theme.text_muted)
-            .child(tr!("usage.not_enough_data"))
-            .into_any_element()
-    } else if reduced_motion {
+    let painted: AnyElement = if reduced_motion {
         painted.into_any_element()
     } else {
         painted
@@ -450,42 +451,7 @@ pub(super) fn sparkline(spec: Spark<'_>, on_hover: HoverFn) -> AnyElement {
             .into_any_element()
     };
 
-    // One invisible cell per bucket, so hit-testing is the layout's job (the
-    // page's timeline uses the same trick) and the readout lands on a real
-    // measurement, never an interpolated pixel.
-    let clear = on_hover.clone();
-    let cells: Vec<AnyElement> = (0..count)
-        .map(|ix| {
-            let set = on_hover.clone();
-            div()
-                .id(ElementId::NamedInteger(
-                    format!("{id}-cell").into(),
-                    ix as u64,
-                ))
-                .flex_1()
-                .h_full()
-                .on_hover(move |entered, window, cx| {
-                    if *entered {
-                        set(Some(ix), window, cx);
-                    }
-                })
-                .into_any_element()
-        })
-        .collect();
-
-    div()
-        .id(ElementId::Name(format!("{id}-hover").into()))
-        .relative()
-        .w_full()
-        .h(px(HEIGHT))
-        .on_hover(move |entered, window, cx| {
-            if !*entered {
-                clear(None, window, cx);
-            }
-        })
-        .child(painted)
-        .child(div().absolute().inset_0().flex().children(cells))
-        .into_any_element()
+    root.child(painted).child(overlay).into_any_element()
 }
 
 /// A filled circle ringed in the card's own colour, so it reads as a point on
@@ -537,6 +503,60 @@ fn paint_crosshair(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[gpui::test]
+    fn only_drawn_sparkline_buckets_retarget_the_board(cx: &mut gpui::TestAppContext) {
+        use gpui::{Context, Modifiers, Render};
+
+        struct Probe(Rc<Cell<Option<usize>>>);
+
+        impl Render for Probe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                let observed = self.0.clone();
+                let track: BucketHoverFn = Rc::new(move |bucket, entered, _, _| {
+                    observed.set(super::super::next_hover(observed.get(), bucket, entered));
+                });
+                let theme = Theme::dark();
+                div().w(px(210.)).flex().flex_col().children(
+                    [
+                        ("empty-cost", &[f64::NAN; 5][..]),
+                        ("single-cost", &[f64::NAN, 0., f64::NAN][..]),
+                        ("measured-cost", &[0., 0., f64::NAN, 3., 4.][..]),
+                    ]
+                    .map(|(id, values)| {
+                        sparkline(
+                            Spark {
+                                id,
+                                values,
+                                previous: None,
+                                hover: self.0.get(),
+                                morph_serial: 0,
+                                color: theme.accent,
+                                reduced_motion: true,
+                                theme,
+                            },
+                            track.clone(),
+                        )
+                    }),
+                )
+            }
+        }
+
+        let observed = Rc::new(Cell::new(None));
+        let (_, mut cx) = cx.add_window_view(|_, _| Probe(observed.clone()));
+        cx.update(|window, cx| window.draw(cx).clear());
+        for (x, y, expected) in [
+            (100., 20., None),  // an unpriced range
+            (100., 60., None),  // a single quote, with no trend drawn
+            (55., 100., Some(1)), // a drawn zero-cost bucket
+            (105., 100., None), // an unpriced gap in an otherwise drawn trend
+            (155., 100., Some(3)),
+            (155., 83., None), // above the padded plot
+        ] {
+            cx.simulate_mouse_move(point(px(x), px(y)), None, Modifiers::none());
+            assert_eq!(observed.get(), expected, "at ({x}, {y})");
+        }
+    }
 
     #[test]
     fn recipe_easing_starts_and_ends_exactly() {

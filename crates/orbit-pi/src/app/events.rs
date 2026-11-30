@@ -76,6 +76,7 @@ impl OrbitApp {
         // The open subagent tab's live transcript: read what its child's log
         // gained since the last tick, off the UI thread.
         self.tick_child_logs(cx);
+        self.tick_side_chats(cx);
         // Persist a settled panel layout (a drag writes once it stops).
         crate::layout::flush_if_settled();
         // Debug builds only: time the frames a run actually produces, so a
@@ -1865,6 +1866,7 @@ impl OrbitApp {
         self.file_viewer.read(cx).is_open()
             || self.git_open
             || self.usage_open
+            || self.approval_history_open
             || self.worktrees_open
             || review_covers_chat
     }

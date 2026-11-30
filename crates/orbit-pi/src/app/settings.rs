@@ -1,6 +1,5 @@
 use super::format::*;
 use super::*;
-use crate::ui::button::{Button, ButtonVariant};
 use crate::git_panel::widgets::check_box;
 use crate::motion::Hover;
 use crate::quota::note_should_render;
@@ -9,7 +8,7 @@ use crate::theme::tokens::{
     DynamicSpacing, HeadlineSize, IconSize, Radius, TextSize, BORDER_WIDTH,
 };
 use crate::theme::MotionPreference;
-use crate::ui::button::{ButtonGroup, SegmentFill};
+use crate::ui::button::{Button, ButtonGroup, ButtonVariant, SegmentFill};
 use crate::ui::chip::{Badge, BadgeFill, ChipButton, ChipStyle};
 use crate::ui::feedback::{progress_bar, ProgressSize, ProgressTrack};
 use crate::ui::field::search_field;
@@ -40,9 +39,21 @@ pub(super) fn archived_session_matches<'a>(
         .collect()
 }
 
-const PROVIDER_MODEL_FIELDS: &[&str] = &[
-    "name", "contextWindow", "maxTokens", "input", "reasoning", "thinkingLevelMap",
-];
+const PROVIDER_MODEL_FIELDS: &[&str] = &["name", "contextWindow", "maxTokens"];
+
+type ProviderActivate = std::rc::Rc<dyn Fn(&FocusHandle, &mut Window, &mut App)>;
+
+impl SettingsSelect {
+    fn is_provider_editor(self) -> bool {
+        matches!(self, Self::ProviderApi | Self::ProviderModelApi | Self::ProviderThinking(_))
+    }
+}
+
+impl ProviderModelDraft {
+    fn field(&self, key: &str) -> Option<&Entity<ComposerInput>> {
+        self.fields.iter().find(|(field, _)| *field == key).map(|(_, input)| input)
+    }
+}
 
 impl ProviderEditor {
     fn model_override(&self, id: &str, key: &str) -> Option<&Value> {
@@ -57,9 +68,45 @@ impl ProviderEditor {
         let override_value = (!matches!(key, "id" | "api" | "baseUrl"))
             .then(|| self.model_override(id, key))
             .flatten();
-        override_value.or_else(|| {
-            definition.then(|| self.definition_value(id, key)).flatten()
-        })
+        override_value.or_else(|| definition.then(|| self.definition_value(id, key)).flatten())
+    }
+
+    fn model_input_text(&self, id: &str, definition: bool, key: &str) -> String {
+        if key == "id" {
+            return providers::format_editor_model_ids(&[id.to_owned()]);
+        }
+        self.model_value(id, definition, key)
+            .filter(|value| !value.is_null())
+            .map(|value| provider_value_text(key, value))
+            .unwrap_or_default()
+    }
+
+    fn model_choices(&self, id: &str, definition: bool, key: &str) -> Option<&Value> {
+        self.model_edits
+            .get(&(id.to_owned(), definition))
+            .and_then(|draft| draft.choices.get(key))
+            .or_else(|| self.model_value(id, definition, key))
+    }
+
+    fn thinking_choice(&self, id: &str, definition: bool, level: &str) -> Option<&Value> {
+        if let Some(choice) = self.model_edits.get(&(id.to_owned(), definition))
+            .and_then(|draft| draft.thinking.get(level))
+        {
+            return choice.as_ref();
+        }
+        self.model_override(id, "thinkingLevelMap").and_then(|value| value.get(level))
+            .or_else(|| {
+                definition.then(|| self.definition_value(id, "thinkingLevelMap"))
+                    .flatten().and_then(|value| value.get(level))
+            })
+    }
+
+    fn reasoning(&self, id: &str, definition: bool) -> bool {
+        self.model_choices(id, definition, "reasoning")
+            .and_then(Value::as_bool)
+            .unwrap_or_else(|| !definition && self.catalog.get(id).is_some_and(|model| {
+                model.thinking_levels.iter().any(|level| level != "off")
+            }))
     }
 }
 
@@ -69,8 +116,6 @@ fn model_field_default(id: &str, key: &str, definition: bool, catalog: Option<&M
             "name" => id,
             "contextWindow" => "128000",
             "maxTokens" => "16384",
-            "input" => "text",
-            "reasoning" => "false",
             _ => return None,
         }.to_owned())
     } else {
@@ -104,23 +149,7 @@ fn provider_model_value(key: &str, text: &str) -> Option<Value> {
         "contextWindow" | "maxTokens" => serde_json::from_str::<Value>(text)
             .ok()
             .filter(|value| value.as_f64().is_some_and(|tokens| tokens > 0.0)),
-        "input" => text
-            .split(',')
-            .map(|value| match value.trim() {
-                input @ ("text" | "image") => Some(Value::from(input)),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()
-            .map(Value::Array),
-        "reasoning" => text.parse::<bool>().ok().map(Value::Bool),
         "baseUrl" => providers::valid_editor_url(text).then(|| Value::from(text)),
-        "thinkingLevelMap" => serde_json::from_str::<Value>(text).ok().filter(|value| {
-            value.as_object().is_some_and(|map| {
-                map.iter().all(|(level, value)| {
-                    THINKING_LEVELS.contains(&level.as_str()) && (value.is_string() || value.is_null())
-                })
-            })
-        }),
         _ => Some(Value::from(text)),
     }
 }
@@ -159,49 +188,84 @@ fn provider_setting_value(label: String, value: String, theme: &Theme) -> Div {
 }
 
 #[derive(IntoElement)]
-struct ProviderModelDisclosure {
+struct ProviderControl {
     id: SharedString,
-    title: String,
-    open: bool,
-    theme: Theme,
-    app: Entity<OrbitApp>,
+    element: Stateful<Div>,
+    activate: ProviderActivate,
 }
 
-impl gpui::RenderOnce for ProviderModelDisclosure {
+impl gpui::RenderOnce for ProviderControl {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
-        let id = self.id;
-        let row_id: SharedString = format!("provider-model-{}", id).into();
         let focus = window
-            .use_keyed_state(ElementId::Name(row_id.clone()), cx, |_, cx| {
+            .use_keyed_state(ElementId::Name(self.id), cx, |_, cx| {
                 cx.focus_handle().tab_stop(true)
             })
             .read(cx)
             .clone();
-        let app = self.app;
-        let toggle = move |cx: &mut App| {
-            app.update(cx, |app, cx| app.toggle_provider_model(id.as_ref(), cx));
-        };
-        let mouse_toggle = toggle.clone();
-        crate::ui::button::disclosure_toggle(
-            ElementId::Name(row_id),
-            &self.theme,
-            ButtonSize::Medium,
-        )
-        .track_focus(&focus)
-        .key_context("ActivityToggle")
-        .justify_start()
-        .w_full()
-        .child(disclosure_chevron(
-            format!("provider-model-chevron-{}", self.title),
-            self.open,
-            IconSize::Small.px(&self.theme),
-            self.theme.text_muted,
-            &self.theme,
-        ))
-        .child(div().min_w_0().truncate().child(self.title))
-        .on_mouse_up(MouseButton::Left, move |_, _, cx| mouse_toggle(cx))
-        .on_action(move |_: &crate::ActivityToggle, _, cx| toggle(cx))
+        let activate = self.activate;
+        let click = activate.clone();
+        let click_focus = focus.clone();
+        self.element
+            .track_focus(&focus)
+            .key_context("ActivityToggle")
+            .on_mouse_up(MouseButton::Left, move |_, window, cx| {
+                cx.stop_propagation();
+                click(&click_focus, window, cx);
+            })
+            .on_action(move |_: &crate::ActivityToggle, window, cx| {
+                cx.stop_propagation();
+                activate(&focus, window, cx);
+            })
     }
+}
+
+fn provider_control(
+    id: impl Into<SharedString>,
+    element: Stateful<Div>,
+    activate: impl Fn(&FocusHandle, &mut Window, &mut App) + 'static,
+) -> ProviderControl {
+    ProviderControl { id: id.into(), element, activate: std::rc::Rc::new(activate) }
+}
+
+#[derive(Clone)]
+struct ProviderModelDrag(String);
+
+struct ProviderModelDragGhost {
+    id: String,
+    theme: Theme,
+}
+
+impl Render for ProviderModelDragGhost {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().card_surface(&self.theme)
+            .p(DynamicSpacing::Base08.px(&self.theme))
+            .child(self.id.clone())
+    }
+}
+
+fn provider_api_options(current: &str) -> Vec<(String, String)> {
+    let mut options = vec![(String::new(), tr!("settings.provider_inherited"))];
+    options.extend(PROVIDER_APIS.map(|api| (api.to_owned(), api.to_owned())));
+    if !current.is_empty() && !PROVIDER_APIS.contains(&current) {
+        options.push((current.to_owned(), current.to_owned()));
+    }
+    options
+}
+
+fn provider_thinking_options(current: Option<&Value>) -> Vec<(Option<Value>, String)> {
+    let mut options = vec![
+        (None, tr!("settings.provider_inherited")),
+        (Some(Value::Null), tr!("settings.provider_thinking_hidden")),
+    ];
+    options.extend(THINKING_LEVELS.map(|level| {
+        (Some(Value::from(level)), crate::model_selector::thinking_display(level))
+    }));
+    if let Some(value) = current.filter(|value| value.as_str().is_some()) {
+        if !options.iter().any(|(choice, _)| choice.as_ref() == Some(value)) {
+            options.push((Some(value.clone()), provider_value_text("thinkingLevelMap", value)));
+        }
+    }
+    options
 }
 
 /// The pinned GPUI release (`crates/orbit-pi/Cargo.toml`), shown on About.
@@ -3914,7 +3978,10 @@ impl OrbitApp {
         let head_id = format!("provider-models-toggle-{}", view.id);
         let head = div()
             .id(ElementId::Name(head_id.clone().into()))
-            .debug_selector(move || head_id.clone())
+            .debug_selector({
+                let head_id = head_id.clone();
+                move || head_id.clone()
+            })
             .w_full()
             .px(DynamicSpacing::Base16.px(&theme))
             .py(DynamicSpacing::Base12.px(&theme))
@@ -3922,21 +3989,15 @@ impl OrbitApp {
             .items_center()
             .gap(DynamicSpacing::Base16.px(&theme))
             .cursor_pointer()
-            .tip(if open {
-                tr!("settings.hide_provider_details")
-            } else {
-                tr!("settings.show_provider_details")
-            })
-            .on_mouse_up(MouseButton::Left, {
-                let this = this.clone();
-                let id = view.id.clone();
-                move |_, _, cx| {
-                    let id = id.clone();
-                    this.update(cx, |app, cx| app.toggle_provider_models(id, open, cx));
-                }
-            })
             .child(identity)
             .child(trailing);
+        let head = provider_control(head_id, head, {
+            let this = this.clone();
+            let id = view.id.clone();
+            move |_, _, cx| {
+                this.update(cx, |app, cx| app.toggle_provider_models(id.clone(), open, cx));
+            }
+        });
 
         // ── panel ──
         // Indented to the text column, so the panel reads as the row's own.
@@ -4184,20 +4245,7 @@ impl OrbitApp {
         })
         .cursor_pointer()
         .hover_state(&theme)
-        .tip(format!(
-            "{} — {}",
-            label,
-            if shown {
-                tr!("settings.hide_from_model_picker")
-            } else {
-                tr!("settings.show_in_model_picker")
-            }
-        ))
-        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-            crate::hidden_models::set(&provider, &id, shown);
-            this.update(cx, |_, cx| cx.notify());
-        })
-        .child(check_box(shown, theme))
+        .child(check_box(shown, theme).flex_none())
         .child(
             div()
                 .flex_1()
@@ -4217,7 +4265,11 @@ impl OrbitApp {
                     .child(crate::context_meter::format_tokens(context)),
             );
         }
-        chip.into_any_element()
+        provider_control(chip_id, chip, move |_, _, cx| {
+            crate::hidden_models::set(&provider, &id, shown);
+            this.update(cx, |_, cx| cx.notify());
+        })
+        .into_any_element()
     }
 
     /// A small status/source pill on a provider card.
@@ -4651,6 +4703,268 @@ impl OrbitApp {
             .into_any_element()
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn provider_api_select(
+        &self,
+        id: &str,
+        kind: SettingsSelect,
+        api: &str,
+        theme: Theme,
+        this: &Entity<OrbitApp>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let options = provider_api_options(api);
+        let selected = options.iter().position(|(value, _)| value == api).unwrap_or(0);
+        self.provider_select(
+            id, kind, tr!("settings.api_type"), options.into_iter().map(|(_, label)| label).collect(),
+            selected, theme, this, cx,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn provider_select(
+        &self,
+        id: &str,
+        kind: SettingsSelect,
+        label: String,
+        options: Vec<String>,
+        selected: usize,
+        theme: Theme,
+        this: &Entity<OrbitApp>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let id: SharedString = id.to_owned().into();
+        let open = self.settings_select == Some(kind);
+        let current = options[selected].clone();
+        let size = ButtonSize::Medium;
+        let toggle_app = this.clone();
+        let toggle = provider_control(
+            id.clone(),
+            div().id(ElementId::Name(format!("{id}-control").into())).child(
+                ChipButton::new(id, ChipStyle::Outlined { inset: false })
+                    .size(size)
+                    .label(current)
+                    .caret(true)
+                    .open(open)
+                    .render(&theme),
+            ),
+            move |focus, window, cx| toggle_app.update(cx, |app, cx| {
+                if app.menu_dismissed_at.swallows() {
+                    return;
+                }
+                if app.settings_select == Some(kind) {
+                    app.close_provider_select(window, cx);
+                } else if let Some(editor) = app.provider_editor.as_mut() {
+                    editor.select_focus = Some(focus.clone());
+                    app.settings_select = Some(kind);
+                    app.settings_select_highlight = Some(selected);
+                    app.settings_select_scroll.scroll_to_item(selected, ScrollStrategy::Center);
+                    app.settings_select_query.clear();
+                    app.settings_filter.update(cx, |filter, cx| filter.clear(cx));
+                    window.focus(&app.settings_filter.read(cx).focus_handle(cx));
+                }
+                cx.notify();
+            }),
+        );
+        div()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(DynamicSpacing::Base08.px(&theme))
+            .child(input_label(label, &theme).min_w_0())
+            .child(div().relative().flex_none()
+                .children(self.settings_select_popup(kind, size, options, selected, theme, this, cx))
+                .child(toggle))
+            .into_any_element()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn provider_model_card(
+        &self,
+        editor: &ProviderEditor,
+        id: &str,
+        configured: &[String],
+        field: &impl Fn(&str, Option<&str>, Entity<ComposerInput>) -> AnyElement,
+        theme: Theme,
+        this: &Entity<OrbitApp>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let index = configured.iter().position(|model| model == id);
+        let definition = index.is_some();
+        let open = editor.expanded_model.as_deref() == Some(id);
+        let draft = editor.model_edits.get(&(id.to_owned(), definition));
+        let toggle_id = format!("provider-model-toggle-{id}");
+        let disclosure = provider_control(
+            toggle_id.clone(),
+            crate::ui::button::disclosure_toggle(
+                ElementId::Name(toggle_id.into()), &theme, ButtonSize::Medium,
+            )
+            .flex_1()
+            .min_w_0()
+            .justify_start()
+            .child(disclosure_chevron(
+                format!("provider-model-chevron-{id}"), open, IconSize::Small.px(&theme),
+                theme.text_muted, &theme,
+            ))
+            .child(div().min_w_0().truncate().font_family(theme::code_font_family()).child(id.to_owned())),
+            {
+                let this = this.clone();
+                let id = id.to_owned();
+                move |_, _, cx| this.update(cx, |app, cx| app.toggle_provider_model(&id, cx))
+            },
+        );
+        let gap = DynamicSpacing::Base08.px(&theme);
+        let mut row = div().flex().items_center().min_w_0().gap(gap);
+        if definition && configured.len() > 1 {
+            let drag_id = format!("provider-model-drag-{id}");
+            row = row.child(
+                div().id(ElementId::Name(drag_id.into()))
+                    .flex_none().cursor_move()
+                    .p(DynamicSpacing::Base04.px(&theme))
+                    .child(icon("icons/sort.svg", IconSize::Small.px(&theme), theme.text_muted))
+                    .on_drag(ProviderModelDrag(id.to_owned()), move |drag, _, _, cx| {
+                        let id = drag.0.clone();
+                        cx.new(|_| ProviderModelDragGhost { id, theme })
+                    }),
+            );
+        }
+        row = row.child(disclosure);
+        if definition {
+            let remove_id = format!("provider-model-remove-{id}");
+            // Bespoke: use the provider editor's focus manager for the row's delete action.
+            row = row.child(provider_control(
+                remove_id.clone(),
+                button_frame(div().id(ElementId::Name(remove_id.into())), &theme, ButtonSize::Medium)
+                    .flex_none().cursor_pointer()
+                    .tip(tr!("settings.provider_model_remove", id = id))
+                    .child(icon("icons/trash.svg", IconSize::Small.px(&theme), theme.text_muted)),
+                {
+                    let this = this.clone();
+                    let id = id.to_owned();
+                    move |_, _, cx| this.update(cx, |app, cx| app.remove_provider_model(&id, cx))
+                },
+            ));
+        }
+        let mut card = div()
+            .id(ElementId::Name(format!("provider-model-card-{id}").into()))
+            .w_full().min_w_0().flex().flex_col().gap(gap)
+            .p(gap).rounded(panel::RADIUS.px()).border_1().border_color(theme.border_subtle)
+            .child(row);
+        if definition {
+            let target = id.to_owned();
+            let this = this.clone();
+            card = card.on_drop::<ProviderModelDrag>(move |source, _, cx| {
+                this.update(cx, |app, cx| app.reorder_provider_models(&source.0, &target, cx));
+            });
+        }
+        let Some(draft) = draft.filter(|_| open) else {
+            return card.into_any_element();
+        };
+        let mut detail = div().flex().flex_col().gap(gap);
+        for key in ["id", "name"] {
+            if let Some(input) = draft.field(key) {
+                detail = detail.child(field(&provider_field_label(key), None, input.clone()));
+            }
+        }
+        let mut token_fields = div().flex().gap(gap);
+        for key in ["contextWindow", "maxTokens"] {
+            if let Some(input) = draft.field(key) {
+                token_fields = token_fields.child(div().min_w_0().flex_1().child(field(
+                    &provider_field_label(key), None, input.clone(),
+                )));
+            }
+        }
+        detail = detail.child(token_fields);
+
+        let mut inputs = div().flex().flex_wrap().items_center().gap(gap)
+            .child(input_label(provider_field_label("input"), &theme));
+        let modalities = editor.model_choices(id, definition, "input").and_then(Value::as_array);
+        for (kind, label) in [("text", tr!("settings.provider_input_text")), ("image", tr!("settings.provider_input_image"))] {
+            let checked = modalities.map_or(definition && kind == "text", |values| {
+                values.iter().any(|value| value.as_str() == Some(kind))
+            });
+            let control_id = format!("provider-model-{id}-input-{kind}");
+            // Bespoke: the model capability checkbox uses the editor's shared keyboard handling.
+            inputs = inputs.child(provider_control(
+                control_id.clone(),
+                button_frame(div().id(ElementId::Name(control_id.into())), &theme, ButtonSize::Medium)
+                    .cursor_pointer().child(check_box(checked, theme).flex_none()).child(label),
+                {
+                    let this = this.clone();
+                    let id = id.to_owned();
+                    move |_, _, cx| this.update(cx, |app, cx| app.toggle_provider_model_input(&id, definition, kind, cx))
+                },
+            ));
+        }
+        if modalities.is_none() && !definition {
+            inputs = inputs.child(div().text_color(theme.text_muted).child(tr!("settings.provider_inherited")));
+        }
+        let reasoning = editor.reasoning(id, definition);
+        let reasoning_switch = crate::ui::switch::switch(format!("provider-model-reasoning-{id}"), reasoning, &theme, {
+            let this = this.clone();
+            let id = id.to_owned();
+            move |_, cx| this.update(cx, |app, cx| app.set_provider_model_choice(&id, definition, "reasoning", Value::Bool(!reasoning), cx))
+        });
+        detail = detail.child(inputs).child(div().flex().items_center().justify_between()
+            .child(input_label(provider_field_label("reasoning"), &theme))
+            .child(reasoning_switch));
+        if reasoning {
+            for level in THINKING_LEVELS {
+                let current = editor.thinking_choice(id, definition, level);
+                let options = provider_thinking_options(current);
+                let selected = options.iter().position(|(value, _)| value.as_ref() == current).unwrap_or(0);
+                detail = detail.child(self.provider_select(
+                    &format!("provider-model-{id}-thinking-{level}"), SettingsSelect::ProviderThinking(level),
+                    crate::model_selector::thinking_display(level),
+                    options.into_iter().map(|(_, label)| label).collect(), selected, theme, this, cx,
+                ));
+            }
+        }
+        if definition {
+            let api = editor.model_choices(id, definition, "api").and_then(Value::as_str).unwrap_or_default();
+            detail = detail.child(self.provider_api_select(
+                &format!("provider-model-{id}-api"), SettingsSelect::ProviderModelApi, api, theme, this, cx,
+            ));
+            if let Some(input) = draft.field("baseUrl") {
+                detail = detail.child(field(&tr!("settings.base_url"), None, input.clone()));
+            }
+        }
+        if let Some(index) = index {
+            let mut move_actions = div().flex().gap(gap);
+            for (target, direction, label) in [
+                (index.checked_sub(1), "up", tr!("sidebar.move_up")),
+                (index.checked_add(1), "down", tr!("sidebar.move_down")),
+            ] {
+                let Some(target) = target.and_then(|index| configured.get(index)) else {
+                    continue;
+                };
+                let control_id = format!("provider-model-{id}-move-{direction}");
+                // Bespoke: the reorder action participates in the provider editor's focus cycle.
+                move_actions = move_actions.child(provider_control(
+                    control_id.clone(),
+                    button_frame(div().id(ElementId::Name(control_id.into())), &theme, ButtonSize::Default)
+                        .cursor_pointer().child(label),
+                    {
+                        let (source, target, this) = (id.to_owned(), target.clone(), this.clone());
+                        move |_, _, cx| this.update(cx, |app, cx| app.reorder_provider_models(&source, &target, cx))
+                    },
+                ));
+            }
+            detail = detail.child(move_actions);
+        }
+        for key in ["inputLimits", "cost", "promptCache", "samplingParams", "samplingParamsByThinkingLevel", "headers", "compat"] {
+            if let Some(value) = editor.model_value(id, definition, key) {
+                let text = if key == "headers" {
+                    tr!("settings.provider_headers_stored")
+                } else {
+                    provider_value_text(key, value)
+                };
+                detail = detail.child(provider_setting_value(provider_field_label(key), text, &theme));
+            }
+        }
+        card.child(detail).into_any_element()
+    }
+
     /// The provider editor modal (add / configure), or `None` when closed.
     pub(super) fn provider_editor_layer(
         &self,
@@ -4694,38 +5008,6 @@ impl OrbitApp {
             column.into_any_element()
         };
 
-        // API family chips.
-        let mut api_chips = div()
-            .flex()
-            .flex_wrap()
-            .gap(DynamicSpacing::Base06.px(&theme));
-        for api in std::iter::once("").chain(PROVIDER_APIS) {
-            let selected = editor.api == api;
-            let this = this.clone();
-            api_chips = api_chips.child(
-                ChipButton::new(
-                    format!("provider-api-{api}"),
-                    ChipStyle::Outlined { inset: false },
-                )
-                .size(ButtonSize::Default)
-                .label(if api.is_empty() {
-                    tr!("settings.provider_inherited")
-                } else {
-                    api.to_owned()
-                })
-                .mono()
-                .selected(selected)
-                .on_mouse_up(&theme, move |_, _, cx| {
-                    this.update(cx, |app, cx| {
-                        if let Some(editor) = app.provider_editor.as_mut() {
-                            editor.api = api.to_string();
-                            cx.notify();
-                        }
-                    });
-                }),
-            );
-        }
-
         // Identity: editable only when adding.
         let identity: AnyElement = if editing {
             div()
@@ -4766,66 +5048,16 @@ impl OrbitApp {
             .flex_col()
             .gap(DynamicSpacing::Base04.px(&theme));
         let configured = providers::editor_model_ids(&editor.models.read(cx).text());
-        let ids: std::collections::BTreeSet<&str> = configured
-            .iter()
-            .map(String::as_str)
-            .chain(editor.catalog.keys().map(String::as_str))
-            .chain(editor.details.overrides.keys().map(String::as_str))
-            .collect();
-        for id in ids {
-            let is_definition = configured.iter().any(|model| model == id);
-            let open = editor.expanded_model.as_deref() == Some(id);
-            models = models.child(ProviderModelDisclosure {
-                id: id.to_owned().into(),
-                title: id.to_owned(),
-                open,
-                theme,
-                app: this.clone(),
-            });
-            if open {
-                let mut detail = div()
-                    .flex()
-                    .flex_col()
-                    .gap(DynamicSpacing::Base08.px(&theme))
-                    .pl(DynamicSpacing::Base16.px(&theme));
-                if !is_definition {
-                    detail = detail.child(provider_setting_value(
-                        tr!("settings.provider_model_id"),
-                        id.to_owned(),
-                        &theme,
-                    ));
-                }
-                if let Some(draft) = editor.model_edits.get(&(id.to_owned(), is_definition)) {
-                    for (key, input) in &draft.fields {
-                        detail = detail.child(field(&provider_field_label(key), None, input.clone()));
-                    }
-                }
-                for key in [
-                    "inputLimits",
-                    "cost",
-                    "promptCache",
-                    "samplingParams",
-                    "samplingParamsByThinkingLevel",
-                    "headers",
-                    "compat",
-                ] {
-                    let value = editor.model_value(id, is_definition, key)
-                        .map(|value| {
-                            if key == "headers" {
-                                tr!("settings.provider_headers_stored")
-                            } else {
-                                provider_value_text(key, value)
-                            }
-                        })
-                        .unwrap_or_else(|| inherited.clone());
-                    detail = detail.child(provider_setting_value(
-                        provider_field_label(key),
-                        value,
-                        &theme,
-                    ));
-                }
-                models = models.child(detail);
+        let catalog: std::collections::BTreeSet<_> = editor
+            .catalog.keys().chain(editor.details.overrides.keys()).collect();
+        let mut seen = std::collections::HashSet::new();
+        for id in configured.iter().chain(catalog.into_iter()) {
+            if !seen.insert(id) {
+                continue;
             }
+            models = models.child(self.provider_model_card(
+                editor, id, &configured, &field, theme, &this, cx,
+            ));
         }
 
         let body = div()
@@ -4844,29 +5076,9 @@ impl OrbitApp {
                 Some(&tr!("settings.base_url_hint")),
                 editor.base_url.clone(),
             ))
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(input::gap(&theme))
-                    .child(
-                        input_label(tr!("settings.api_type"), &theme)
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(theme.text_secondary),
-                    )
-                    .when(
-                        !editor.api.is_empty() && !PROVIDER_APIS.contains(&editor.api.as_str()),
-                        |column| {
-                            column.child(
-                                div()
-                                    .text_size(TextSize::Small.px(&theme))
-                                    .text_color(theme.text_muted)
-                                    .child(editor.api.clone()),
-                            )
-                        },
-                    )
-                    .child(api_chips),
-            )
+            .child(self.provider_api_select(
+                "provider-api", SettingsSelect::ProviderApi, &editor.api, theme, &this, cx,
+            ))
             .child(field(
                 &tr!("settings.api_key"),
                 Some(&api_key_hint),
@@ -4951,8 +5163,9 @@ impl OrbitApp {
             Button::keyed("provider-editor-cancel", ButtonVariant::Secondary)
                 .size(ButtonSize::Large)
                 .render(&theme)
-                .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                .on_mouse_up(MouseButton::Left, move |_, window, cx| {
                     this.update(cx, |app, cx| {
+                        app.close_provider_select(window, cx);
                         app.provider_editor = None;
                         cx.notify();
                     });
@@ -8252,6 +8465,9 @@ impl OrbitApp {
             | SettingsSelect::DefaultThinking
             | SettingsSelect::SubagentModel
             | SettingsSelect::ActiveModel
+            | SettingsSelect::ProviderApi
+            | SettingsSelect::ProviderModelApi
+            | SettingsSelect::ProviderThinking(_)
             | SettingsSelect::RetentionMode
             | SettingsSelect::RetentionDays
             | SettingsSelect::AccessMode
@@ -8639,10 +8855,14 @@ impl OrbitApp {
                                 })
                                 .on_mouse_up(
                                     MouseButton::Left,
-                                    move |_, _, cx| {
+                                    move |_, window, cx| {
                                         this.update(cx, |app, cx| {
                                             if app.apply_settings_select(kind, orig_ix, cx) {
-                                                app.settings_select = None;
+                                                if kind.is_provider_editor() {
+                                                    app.close_provider_select(window, cx);
+                                                } else {
+                                                    app.settings_select = None;
+                                                }
                                             }
                                             cx.notify();
                                         });
@@ -8671,9 +8891,14 @@ impl OrbitApp {
         .w(px(360.))
         .dismiss_on_outside({
             let this = this.clone();
-            move |_: &MouseDownEvent, _, cx: &mut App| {
+            move |_: &MouseDownEvent, window, cx: &mut App| {
                 this.update(cx, |app, cx| {
-                    if app.settings_select.take().is_some() {
+                    if app.settings_select == Some(kind) {
+                        if kind.is_provider_editor() {
+                            app.close_provider_select(window, cx);
+                        } else {
+                            app.settings_select = None;
+                        }
                         // Arm the click-through guard so this same click's
                         // mouse-up on the chip cannot immediately re-open
                         // the dropdown.
@@ -8703,9 +8928,16 @@ impl OrbitApp {
         .on_action({
             let this = this.clone();
             let options = options.clone();
-            move |_: &crate::PickerConfirm, _, cx: &mut App| {
-                this.update(cx, |app, cx| app.settings_select_confirm(&options, cx));
+            move |_: &crate::PickerConfirm, window, cx: &mut App| {
+                this.update(cx, |app, cx| app.settings_select_confirm(&options, window, cx));
             }
+        })
+        .when(kind.is_provider_editor(), |popup| {
+            let this = this.clone();
+            popup.on_action(move |_: &crate::PickerCancel, window, cx| {
+                cx.stop_propagation();
+                this.update(cx, |app, cx| app.close_provider_select(window, cx));
+            })
         })
         // Search field — filters the options below.
         .child(search_field(self.settings_filter.clone(), &theme))
@@ -8759,7 +8991,12 @@ impl OrbitApp {
     /// Choose the option under the settings dropdown's keyboard cursor (or
     /// the first match when the query filtered the cursor away) and close
     /// the popup.
-    pub(super) fn settings_select_confirm(&mut self, options: &[String], cx: &mut Context<Self>) {
+    pub(super) fn settings_select_confirm(
+        &mut self,
+        options: &[String],
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let Some(kind) = self.settings_select else {
             return;
         };
@@ -8774,7 +9011,11 @@ impl OrbitApp {
         // A disclosure row ("All themes…") only reshapes the list, so the
         // dropdown stays open on what it just revealed.
         if self.apply_settings_select(kind, ix, cx) {
-            self.settings_select = None;
+            if kind.is_provider_editor() {
+                self.close_provider_select(window, cx);
+            } else {
+                self.settings_select = None;
+            }
         }
         cx.notify();
     }
@@ -8933,6 +9174,12 @@ impl OrbitApp {
                 self.apply_subagent_model_choice(ix, cx);
                 return true;
             }
+            SettingsSelect::ProviderApi
+            | SettingsSelect::ProviderModelApi
+            | SettingsSelect::ProviderThinking(_) => {
+                self.apply_provider_select(kind, ix, cx);
+                return true;
+            }
             SettingsSelect::ActiveModel => {
                 if let Some(model) = self.available_models.get(ix) {
                     let (id, provider) = (model.id.clone(), model.provider.clone());
@@ -9016,6 +9263,9 @@ impl OrbitApp {
             | SettingsSelect::DefaultThinking
             | SettingsSelect::SubagentModel
             | SettingsSelect::ActiveModel
+            | SettingsSelect::ProviderApi
+            | SettingsSelect::ProviderModelApi
+            | SettingsSelect::ProviderThinking(_)
             | SettingsSelect::RetentionMode
             | SettingsSelect::RetentionDays
             | SettingsSelect::AccessMode
@@ -9865,9 +10115,20 @@ impl OrbitApp {
             id_input.read(cx).focus_handle(cx)
         };
         window.focus(&focus);
-        let models_observer = cx.observe(&models_input, |app, _, cx| {
+        let models_observer = cx.observe(&models_input, |app, models, cx| {
             if let Some(editor) = app.provider_editor.as_mut() {
-                editor.expanded_model = None;
+                // Keep a draft open when moving it within the configured list.
+                let ids = providers::editor_model_ids(&models.read(cx).text());
+                if editor.expanded_model.as_ref().is_some_and(|id| {
+                    !editor.model_edits.contains_key(&(id.clone(), ids.contains(id)))
+                        || !(ids.contains(id) || editor.catalog.contains_key(id) || editor.details.overrides.contains_key(id))
+                }) {
+                    editor.expanded_model = None;
+                    if matches!(app.settings_select, Some(SettingsSelect::ProviderModelApi | SettingsSelect::ProviderThinking(_))) {
+                        editor.select_focus = None;
+                        app.settings_select = None;
+                    }
+                }
             }
             cx.notify();
         });
@@ -9876,9 +10137,9 @@ impl OrbitApp {
             in_catalog,
             catalog,
             details,
-            original_model_ids,
             model_edits: Default::default(),
             expanded_model: None,
+            select_focus: None,
             _models_observer: models_observer,
             id: id_input,
             name: name_input,
@@ -9894,7 +10155,120 @@ impl OrbitApp {
         cx.notify();
     }
 
+    fn close_provider_select(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings_select.is_some_and(SettingsSelect::is_provider_editor) {
+            return;
+        }
+        self.settings_select = None;
+        if let Some(focus) = self.provider_editor.as_mut().and_then(|editor| editor.select_focus.take()) {
+            window.focus(&focus);
+        }
+        cx.notify();
+    }
+
+    fn apply_provider_select(&mut self, kind: SettingsSelect, index: usize, cx: &mut Context<Self>) {
+        let Some(editor) = self.provider_editor.as_mut() else {
+            return;
+        };
+        if kind == SettingsSelect::ProviderApi {
+            if let Some((api, _)) = provider_api_options(&editor.api).into_iter().nth(index) {
+                editor.api = api;
+            }
+            return;
+        }
+        let Some(id) = editor.expanded_model.clone() else {
+            return;
+        };
+        let definition = providers::editor_model_ids(&editor.models.read(cx).text()).contains(&id);
+        let key = (id.clone(), definition);
+        match kind {
+            SettingsSelect::ProviderModelApi if definition => {
+                let current = editor.model_choices(&id, definition, "api")
+                    .and_then(Value::as_str).unwrap_or_default();
+                if let Some((api, _)) = provider_api_options(current).into_iter().nth(index) {
+                    if let Some(draft) = editor.model_edits.get_mut(&key) {
+                        draft.choices.insert("api".into(), provider_model_value("api", &api).unwrap_or(Value::Null));
+                    }
+                }
+            }
+            SettingsSelect::ProviderThinking(level) => {
+                let current = editor.thinking_choice(&id, definition, level);
+                if let Some((choice, _)) = provider_thinking_options(current).into_iter().nth(index) {
+                    if let Some(draft) = editor.model_edits.get_mut(&key) {
+                        draft.thinking.insert(level.to_owned(), choice);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn set_provider_model_choice(
+        &mut self,
+        id: &str,
+        definition: bool,
+        key: &str,
+        value: Value,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(draft) = self.provider_editor.as_mut()
+            .and_then(|editor| editor.model_edits.get_mut(&(id.to_owned(), definition)))
+        {
+            draft.choices.insert(key.to_owned(), value);
+            cx.notify();
+        }
+    }
+
+    fn toggle_provider_model_input(&mut self, id: &str, definition: bool, kind: &str, cx: &mut Context<Self>) {
+        let Some(editor) = self.provider_editor.as_ref() else {
+            return;
+        };
+        let mut inputs = editor.model_choices(id, definition, "input")
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_else(|| if definition { vec![Value::from("text")] } else { Vec::new() });
+        if inputs.iter().any(|value| value.as_str() == Some(kind)) {
+            inputs.retain(|value| value.as_str() != Some(kind));
+        } else {
+            inputs.push(Value::from(kind));
+        }
+        self.set_provider_model_choice(id, definition, "input", Value::Array(inputs), cx);
+    }
+
+    fn reorder_provider_models(&mut self, source: &str, target: &str, cx: &mut Context<Self>) {
+        self.edit_provider_model_order(cx, |ids| providers::reorder_editor_model_ids(ids, source, target));
+    }
+
+    fn remove_provider_model(&mut self, id: &str, cx: &mut Context<Self>) {
+        self.edit_provider_model_order(cx, |ids| {
+            let before = ids.len();
+            ids.retain(|model| model != id);
+            ids.len() != before
+        });
+    }
+
+    fn edit_provider_model_order(&mut self, cx: &mut Context<Self>, edit: impl FnOnce(&mut Vec<String>) -> bool) {
+        let Some(editor) = self.provider_editor.as_ref() else {
+            return;
+        };
+        if crate::composer::any_composing(cx, &[&editor.models]) {
+            return;
+        }
+        let mut ids = providers::editor_model_ids(&editor.models.read(cx).text());
+        if edit(&mut ids) {
+            editor.models.update(cx, |input, cx| {
+                input.set_text(providers::format_editor_model_ids(&ids), cx);
+            });
+        }
+    }
+
     fn toggle_provider_model(&mut self, id: &str, cx: &mut Context<Self>) {
+        if matches!(self.settings_select, Some(SettingsSelect::ProviderModelApi | SettingsSelect::ProviderThinking(_))) {
+            self.settings_select = None;
+            if let Some(editor) = self.provider_editor.as_mut() {
+                editor.select_focus = None;
+            }
+        }
         let Some(editor) = self.provider_editor.as_mut() else {
             return;
         };
@@ -9908,19 +10282,13 @@ impl OrbitApp {
             let draft_key = (id.to_owned(), is_definition);
             if !editor.model_edits.contains_key(&draft_key) {
                 let catalog_model = editor.catalog.get(id);
-                let fields = is_definition.then_some(["id", "api", "baseUrl"])
+                let fields = is_definition.then_some(["id", "baseUrl"])
                     .into_iter().flatten()
                     .chain(PROVIDER_MODEL_FIELDS.iter().copied())
                     .map(|key| {
                         let saved = editor.model_value(id, is_definition, key);
                         let hidden_url = key == "baseUrl" && saved.is_some_and(Value::is_null);
-                        let value = if key == "id" {
-                            providers::format_editor_model_ids(&[id.to_owned()])
-                        } else {
-                            saved.filter(|value| !value.is_null())
-                                .map(|value| provider_value_text(key, value))
-                                .unwrap_or_default()
-                        };
+                        let value = editor.model_input_text(id, is_definition, key);
                         let placeholder = model_field_default(id, key, is_definition, catalog_model);
                         let input = cx.new(|cx| {
                             let input = ComposerInput::new(cx)
@@ -9940,7 +10308,7 @@ impl OrbitApp {
                         (key, input)
                     })
                     .collect();
-                editor.model_edits.insert(draft_key, ProviderModelDraft { fields });
+                editor.model_edits.insert(draft_key, ProviderModelDraft { fields, ..Default::default() });
             }
         }
         cx.notify();
@@ -10010,9 +10378,14 @@ impl OrbitApp {
     pub(super) fn provider_editor_cancel(
         &mut self,
         _: &crate::PickerCancel,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.settings_select.is_some_and(SettingsSelect::is_provider_editor) {
+            cx.stop_propagation();
+            self.close_provider_select(window, cx);
+            return;
+        }
         let closed = self.provider_editor.take().is_some()
             | self.provider_key_editor.take().is_some()
             | self.account_editor.take().is_some()
@@ -10041,9 +10414,10 @@ impl OrbitApp {
     pub(super) fn provider_editor_scrim(
         &mut self,
         _: &MouseDownEvent,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.close_provider_select(window, cx);
         let closed = self.provider_editor.take().is_some()
             | self.provider_key_editor.take().is_some()
             | self.account_editor.take().is_some()
@@ -10054,7 +10428,7 @@ impl OrbitApp {
     }
 
     /// Validate and write the editor's values to models.json.
-    pub(super) fn provider_save(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn provider_save(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(editor) = self.provider_editor.as_ref() else {
             return;
         };
@@ -10095,6 +10469,8 @@ impl OrbitApp {
         let adding = editor.original_id.is_none();
         let external_catalog =
             providers::builtin(&id).is_some() || (in_catalog && original_ids.is_empty());
+        let original_base_url = existing.map(|provider| provider.base_url.as_str()).unwrap_or_default();
+        let visible_base_url = if providers::editor_url_is_hidden(original_base_url) { "" } else { original_base_url };
         let mut changes = providers::ProviderChanges::default();
         for (key, value, previous) in [
             (
@@ -10104,13 +10480,7 @@ impl OrbitApp {
                     .and_then(|provider| provider.name.as_deref())
                     .unwrap_or_default(),
             ),
-            (
-                "baseUrl",
-                base_url.as_str(),
-                existing
-                    .map(|provider| provider.base_url.as_str())
-                    .unwrap_or_default(),
-            ),
+            ("baseUrl", base_url.as_str(), visible_base_url),
             (
                 "api",
                 api.as_str(),
@@ -10139,33 +10509,59 @@ impl OrbitApp {
             if *is_definition != models.contains(model_id) {
                 continue;
             }
-            let (draft, saved) = if *is_definition {
-                (&mut changes.models, &editor.details.models)
-            } else {
-                (&mut changes.overrides, &editor.details.overrides)
+            let definition = *is_definition;
+            let mut apply_field = |key: &str, value: Value| {
+                let destination = if definition
+                    && (matches!(key, "api" | "baseUrl") || editor.model_override(model_id, key).is_none())
+                {
+                    &mut changes.models
+                } else {
+                    &mut changes.overrides
+                };
+                destination.entry(model_id.clone()).or_default().insert(key.to_owned(), value);
             };
             for (key, input) in &model_draft.fields {
                 let text = input.read(cx).text();
-                let saved_text = saved
-                    .get(model_id)
-                    .and_then(|model| model.get(*key))
-                    .map(|value| provider_value_text(key, value))
-                    .unwrap_or_default();
-                if text.trim() == saved_text.trim() {
+                if text.trim() == editor.model_input_text(model_id, definition, key).trim() {
                     continue;
                 }
-                if let Some(value) = provider_model_value(key, &text) {
-                    draft
-                        .entry(model_id.clone())
-                        .or_default()
-                        .insert((*key).to_owned(), value);
+                if *key == "id" {
+                    match providers::editor_model_ids(&text).as_slice() {
+                        [new] if !new.is_empty() => {
+                            if new != model_id {
+                                changes.model_renames.insert(model_id.clone(), new.clone());
+                            }
+                        }
+                        _ => invalid_model_field = Some(providers::invalid_model_id(model_id)),
+                    }
+                } else if let Some(value) = provider_model_value(key, &text) {
+                    apply_field(key, value);
                 } else {
                     invalid_model_field = Some(tr!(
                         "settings.provider_model_invalid",
                         id = model_id,
                         field = provider_field_label(key)
                     ));
-                    break;
+                }
+            }
+            for (key, value) in &model_draft.choices {
+                if editor.model_value(model_id, definition, key).unwrap_or(&Value::Null) != value {
+                    apply_field(key, value.clone());
+                }
+            }
+            for (level, choice) in &model_draft.thinking {
+                let overridden = editor.model_override(model_id, "thinkingLevelMap")
+                    .and_then(|map| map.get(level));
+                let saved = overridden.or_else(|| definition.then(|| {
+                    editor.definition_value(model_id, "thinkingLevelMap").and_then(|map| map.get(level))
+                }).flatten());
+                if saved != choice.as_ref() {
+                    let destination = if definition && overridden.is_none() {
+                        &mut changes.model_thinking
+                    } else {
+                        &mut changes.override_thinking
+                    };
+                    destination.entry(model_id.clone()).or_default().insert(level.clone(), choice.clone());
                 }
             }
         }
@@ -10182,33 +10578,12 @@ impl OrbitApp {
         {
             Some(tr!("settings.provider_id_invalid"))
         } else if changes.fields.contains_key("baseUrl")
-            && !(base_url.is_empty()
-                || base_url.starts_with("http://")
-                || base_url.starts_with("https://"))
+            && !base_url.is_empty()
+            && !providers::valid_editor_url(&base_url)
         {
             Some(tr!("settings.base_url_scheme"))
-        } else if base_url.is_empty()
-            && !external_catalog
-            && (adding || changes.fields.contains_key("baseUrl"))
-        {
-            Some(tr!("settings.base_url_required"))
-        } else if models.is_empty() && !external_catalog && (adding || changes.model_ids.is_some())
-        {
+        } else if models.is_empty() && !external_catalog && (adding || changes.model_ids.is_some()) {
             Some(tr!("settings.add_model_id"))
-        } else if api.is_empty()
-            && !external_catalog
-            && (adding || changes.fields.contains_key("api") || changes.model_ids.is_some())
-            && models.iter().any(|id| {
-                editor
-                    .details
-                    .models
-                    .get(id)
-                    .and_then(|model| model.get("api"))
-                    .and_then(Value::as_str)
-                    .is_none_or(str::is_empty)
-            })
-        {
-            Some(tr!("settings.provider_api_required"))
         } else {
             invalid_model_field
         };
@@ -10223,6 +10598,7 @@ impl OrbitApp {
 
         match providers::write_provider_changes(&id, changes) {
             Ok(()) => {
+                self.close_provider_select(window, cx);
                 self.provider_editor = None;
                 self.reload_custom_providers(cx);
                 self.refresh_catalogs();

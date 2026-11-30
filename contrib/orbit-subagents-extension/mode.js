@@ -87,11 +87,15 @@ export function loadConfig(filePath = configPath()) {
   const agents = {};
   if (source.agents && typeof source.agents === "object" && !Array.isArray(source.agents)) {
     for (const [name, entry] of Object.entries(source.agents)) {
+      const hasOverrideToggle = Object.hasOwn(entry ?? {}, "allowParentModelOverride");
       agents[name] = {
         enabled: entry?.enabled !== false,
         mode: ["inherit", "plan", "build", "ask"].includes(entry?.mode) ? entry.mode : "inherit",
         access: Object.hasOwn(entry ?? {}, "access") ? normalizeAgentAccess(entry.access) : "inherit",
-        parentChoosesModel: entry?.modelMode === "parent-chooses",
+        // Legacy opt-in remains visible, with an empty list until the user selects models.
+        allowParentModelOverride: hasOverrideToggle ? entry.allowParentModelOverride === true : entry?.modelMode === "parent-chooses",
+        allowedModels: hasOverrideToggle && Array.isArray(entry.allowedModels)
+          ? entry.allowedModels.filter(isExactModelId) : [],
       };
     }
   }
@@ -112,6 +116,12 @@ export function loadConfig(filePath = configPath()) {
     agents,
     disabled,
   };
+}
+
+export function isExactModelId(id) {
+  if (typeof id !== "string" || id !== id.trim()) return false;
+  const slash = id.indexOf("/");
+  return slash > 0 && slash < id.length - 1;
 }
 
 function normalizeAgentAccess(access) {

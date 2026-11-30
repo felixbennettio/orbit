@@ -28,10 +28,9 @@ impl OrbitApp {
 
     fn raise_error(&mut self, message: impl Into<String>, source: Option<String>) {
         let message = message.into();
-        // The banner renders on the chat and settings surfaces. The Git and
-        // Usage pages own the main area, so an error raised while one of them
-        // is open also surfaces as a toast — the failure is never off-screen.
-        if self.git_open || self.usage_open {
+        // The banner renders on the chat and settings surfaces. Feature pages
+        // without that banner surface errors as toasts.
+        if self.git_open || self.usage_open || self.approval_history_open {
             self.toast_error(message.clone());
         }
         self.error = Some(message);
@@ -440,8 +439,10 @@ impl OrbitApp {
     /// Poll native session entries for quota snapshots and guard approvals.
     /// The shared cursor avoids retrieving the session transcript twice.
     pub(super) fn poll_quota_entries(&mut self) {
-        let history_requested = self.session_details_open && self.session_id.is_some();
-        if !history_requested && self.extensions.quota().is_none() && self.extensions.workflow().is_none()
+        let history_requested = self.approval_history_open && self.session_id.is_some();
+        if !history_requested
+            && self.extensions.quota().is_none()
+            && self.extensions.workflow().is_none()
         {
             return;
         }

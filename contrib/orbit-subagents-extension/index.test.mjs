@@ -175,7 +175,7 @@ function childModel(call) {
 
 for (const shape of ["single", "chain", "parallel"]) {
   test(`parent chooses uses an exact model per ${shape} task and otherwise inherits`, async () => {
-    writeOrbitFile("subagents.json", { agents: { scout: { modelMode: "parent-chooses" } } });
+    writeOrbitFile("subagents.json", { agents: { scout: { allowParentModelOverride: true, allowedModels: [chosenModelId] } } });
     const requested = { agent: "scout", task: "read", model: chosenModelId };
     const inherited = { agent: "scout", task: "read again" };
     const spawn = fakeSpawn(successfulChild);
@@ -196,12 +196,12 @@ for (const shape of ["single", "chain", "parallel"]) {
 }
 
 test("registration exposes per-task model input and identifies opted-in agents", () => {
-  writeOrbitFile("subagents.json", { agents: { scout: { modelMode: "parent-chooses" } } });
+  writeOrbitFile("subagents.json", { agents: { scout: { allowParentModelOverride: true, allowedModels: [chosenModelId] } } });
   const pi = fakePi();
   startSession(pi);
   const { description, parameters } = pi.tools[0];
-  assert.match(description, /scout.*Parent chooses/);
-  assert.doesNotMatch(description, /reviewer.*Parent chooses/);
+  assert.ok(description.split("\n").some((line) => line.includes("scout") && line.includes(JSON.stringify(chosenModelId))));
+  assert.doesNotMatch(description, /reviewer.*allowlisted model overrides/);
   assert.match(description, /exact `provider\/model` ID/);
   assert.equal(parameters.properties.model.type, "string");
   for (const input of ["chain", "tasks"]) {
@@ -224,28 +224,58 @@ test("a child blocks its task before inference if Pi resolves a fallback model",
   assert.equal(input({}, { ...modelContext, model: chosenModel }), undefined);
 });
 
-test("model override is refused on inherited and fixed profiles", async () => {
+test("overrides are independent of a fixed pin; omitting model preserves the pin", async () => {
   fs.writeFileSync(path.join(home, ".pi", "agent", "agents", "reviewer.md"),
     "---\nname: reviewer\ndescription: Review\nmodel: example/fixed\ntools: read\n---\nReview.");
-  // A portable pin still applies if an external edit adds it to an opt-in profile.
-  writeOrbitFile("subagents.json", { agents: { reviewer: { modelMode: "parent-chooses" } } });
   const spawn = fakeSpawn(successfulChild);
-  for (const agent of ["scout", "reviewer"]) {
-    const result = await callTool(fakePi(), spawn, { agent, task: "read", model: chosenModelId }, { modelContext });
-    assert.match(result.content[0].text, /Parent chooses/);
+  for (const profile of [
+    { allowParentModelOverride: false, allowedModels: [chosenModelId], modelMode: "parent-chooses" },
+    { modelMode: "parent-chooses" },
+    { modelMode: "parent-chooses", allowedModels: [chosenModelId] },
+    { allowParentModelOverride: "true", allowedModels: [chosenModelId] },
+    { allowParentModelOverride: true, allowedModels: [] },
+  ]) {
+    writeOrbitFile("subagents.json", { agents: { reviewer: profile } });
+    const result = await callTool(fakePi(), spawn, { agent: "reviewer", task: "read", model: chosenModelId }, { modelContext });
+    assert.match(result.content[0].text, /does not allow|not on.*allowlist/);
   }
   assert.equal(spawn.calls.length, 0);
+  writeOrbitFile("subagents.json", { agents: { reviewer: { allowParentModelOverride: true, allowedModels: [chosenModelId] } } });
+  await callTool(fakePi(), spawn, { agent: "reviewer", task: "read", model: chosenModelId }, { modelContext });
   await callTool(fakePi(), spawn, { agent: "reviewer", task: "read" }, { modelContext });
-  assert.deepEqual(spawn.calls.map(childModel), ["example/fixed"]);
+  assert.deepEqual(spawn.calls.map(childModel), [chosenModelId, "example/fixed"]);
+});
+
+test("an exact available model off the profile allowlist is refused", async () => {
+  writeOrbitFile("subagents.json", { agents: { scout: { allowParentModelOverride: true, allowedModels: [chosenModelId] } } });
+  const spawn = fakeSpawn(successfulChild);
+  const result = await callTool(fakePi(), spawn, { agent: "scout", task: "read", model: "example/parent" }, { modelContext });
+  assert.match(result.content[0].text, /not on.*allowlist/);
+  assert.equal(spawn.calls.length, 0);
+});
+
+test("a chain checks the saved allowlist again before launching each child", async () => {
+  writeOrbitFile("subagents.json", { agents: { scout: { allowParentModelOverride: true, allowedModels: [chosenModelId] } } });
+  const spawn = fakeSpawn((child) => {
+    writeOrbitFile("subagents.json", { agents: { scout: { allowParentModelOverride: true, allowedModels: [] } } });
+    successfulChild(child);
+  });
+  const result = await callTool(fakePi(), spawn, { chain: [
+    { agent: "scout", task: "first" }, { agent: "scout", task: "second", model: chosenModelId },
+  ] }, { modelContext });
+  assert.equal(spawn.calls.length, 1);
+  assert.equal(result.details.children[1].status, "failed");
+  assert.match(result.content[0].text, /not on.*allowlist/);
 });
 
 test("invalid, unavailable and out-of-scope models refuse the entire batch before spawn", async () => {
-  writeOrbitFile("subagents.json", { agents: { scout: { modelMode: "parent-chooses" } } });
+  const unavailable = "configured~account/org/choose";
+  writeOrbitFile("subagents.json", { agents: { scout: { allowParentModelOverride: true, allowedModels: [chosenModelId, unavailable] } } });
   const spawn = fakeSpawn(successfulChild);
   for (const [model, sessionModels, expected] of [
     ["chosen", modelContext, /provider\/model/],
     ["", modelContext, /provider\/model/],
-    ["configured~account/org/choose", modelContext, /not available/],
+    [unavailable, modelContext, /not available/],
     [chosenModelId, { ...modelContext, modelRegistry: undefined }, /not available/],
     [chosenModelId, { ...modelContext, scopedModels: [{ model: parentModel }] }, /outside.*scope/],
   ]) {

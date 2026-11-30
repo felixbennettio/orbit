@@ -276,14 +276,15 @@ export function buildDescription(agents) {
   ];
   for (const agent of agents) {
     const capability = agent.ceiling === "read" ? "read only" : agent.ceiling === "edit" ? "edits files" : "runs commands";
-    const model = agent.parentChoosesModel ? " · Parent chooses" : "";
-    lines.push(`  ${agent.name.padEnd(10)} ${capability} · ${agent.description}${model}`);
+    const models = [...new Set(agent.allowedModels)].sort().map((id) => JSON.stringify(id));
+    const overrides = models.length ? ` · allowlisted model overrides: ${models.join(", ")}` : "";
+    lines.push(`  ${agent.name.padEnd(10)} ${capability} · ${agent.description}${overrides}`);
   }
   lines.push(
     "",
     "The capability shown is what the agent may do; do not ask an agent to exceed it.",
     "Modes: single {agent, task}; chain {chain:[…]} with {previous}; parallel {tasks:[…]}.",
-    "For a Parent chooses profile, pass optional `model` as an exact `provider/model` ID in the call or on each chain step or parallel task. Omit it to inherit the current model.",
+    "For a profile with allowlisted model overrides, pass optional `model` as an exact `provider/model` ID in the call or on each chain step or parallel task. Omit it to use the profile’s default model.",
     "The child sees only `task`, so put paths, decisions and the wanted result in it; it returns",
     "a short report, not a transcript.",
     "",

@@ -13,19 +13,21 @@
 //! leaves every key it does not own byte-for-byte.
 
 use super::*;
+use crate::git_panel::widgets::check_box;
 use crate::subagent_file::{self, Agent, Source, Tier};
-use crate::subagents;
+use crate::subagents::{self, ModelOverrides};
 use crate::theme::tokens::{
     button, input, ButtonSize, DynamicSpacing, IconSize, Radius, TextSize, BORDER_WIDTH,
 };
-use crate::ui::chip::{ChipButton, ChipStyle};
 use crate::ui::banner::{truncated_line, Banner, BannerTone};
 use crate::ui::button::{Button, ButtonVariant, IconButton, LinkButton};
 use crate::ui::button::{ButtonGroup, SegmentFill};
+use crate::ui::chip::{ChipButton, ChipStyle};
 use crate::ui::field::search_field;
 use crate::ui::field::{FormRow, TextField};
 use crate::ui::prelude::*;
 use crate::ui::style::surface::SurfaceExt;
+use std::collections::BTreeMap;
 
 /// One Skills-page-style dispatch point for every Subagents control.
 #[derive(Clone)]
@@ -47,6 +49,8 @@ pub(super) enum SubagentAction {
     ToggleTool(String),
     SetMode(&'static str),
     SetAccess(Option<AccessMode>),
+    SetModelOverrideEnabled(bool),
+    ToggleAllowedModel(String),
     SetThinking(String),
     SetLimit(SubagentLimit, i32),
     /// Show the machine-wide delegation limits in the detail pane.
@@ -86,7 +90,8 @@ pub(super) struct SubagentEditor {
     pub name: Entity<ComposerInput>,
     pub description: Entity<ComposerInput>,
     pub model: Entity<ComposerInput>,
-    parent_chooses_model: bool,
+    model_overrides: ModelOverrides,
+    model_override_search: Entity<ComposerInput>,
     pub thinking: Entity<ComposerInput>,
     pub prompt: Entity<ComposerInput>,
     pub tools: Option<Vec<String>>,
@@ -106,7 +111,7 @@ struct Baseline {
     name: String,
     description: String,
     model: String,
-    parent_chooses_model: bool,
+    model_overrides: ModelOverrides,
     thinking: String,
     prompt: String,
     tools: Option<Vec<String>>,
@@ -129,16 +134,28 @@ impl SubagentEditor {
     }
 
     fn differs_from_baseline(&self, cx: &Context<OrbitApp>) -> bool {
+        !self.file_matches_baseline(cx)
+            || self.model_overrides != self.baseline.model_overrides
+            || self.mode != self.baseline.mode
+            || self.access != self.baseline.access
+    }
+
+    fn file_matches_baseline(&self, cx: &Context<OrbitApp>) -> bool {
         let same = |field: &Entity<ComposerInput>, value: &str| field.read(cx).text() == value;
-        !(same(&self.name, &self.baseline.name)
+        same(&self.name, &self.baseline.name)
             && same(&self.description, &self.baseline.description)
             && same(&self.model, &self.baseline.model)
-            && self.parent_chooses_model == self.baseline.parent_chooses_model
             && same(&self.thinking, &self.baseline.thinking)
             && same(&self.prompt, &self.baseline.prompt)
             && self.tools == self.baseline.tools
+    }
+
+    fn only_model_overrides_changed(&self, cx: &Context<OrbitApp>) -> bool {
+        !self.is_new
+            && self.model_overrides != self.baseline.model_overrides
             && self.mode == self.baseline.mode
-            && self.access == self.baseline.access)
+            && self.access == self.baseline.access
+            && self.file_matches_baseline(cx)
     }
 }
 
@@ -612,7 +629,10 @@ impl OrbitApp {
             can_save,
             is_builtin_agent,
             overrides_builtin,
-            builtin_save_tip(&name_now, is_builtin_agent),
+            builtin_save_tip(
+                &name_now,
+                is_builtin_agent && !editor.only_model_overrides_changed(cx),
+            ),
         );
 
         let mut column = div()
@@ -1317,15 +1337,14 @@ impl OrbitApp {
 
     pub(super) fn apply_subagent_model_choice(&mut self, ix: usize, cx: &mut Context<Self>) {
         let value = match ix {
-            0 | 1 => String::new(),
-            _ => match self.available_models.get(ix - 2) {
+            0 => String::new(),
+            _ => match self.available_models.get(ix - 1) {
                 Some(model) => format!("{}/{}", model.provider, model.id),
                 // Keep a file pin missing from this machine's catalog intact.
                 None => return,
             },
         };
-        if let Some(editor) = self.subagent_editor.as_mut() {
-            editor.parent_chooses_model = ix == 1;
+        if let Some(editor) = self.subagent_editor.as_ref() {
             let model = editor.model.clone();
             model.update(cx, |input, cx| input.set_text(value, cx));
         }
@@ -1340,8 +1359,7 @@ impl OrbitApp {
         cx: &Context<Self>,
     ) -> AnyElement {
         let model_text = editor.model.read(cx).text().trim().to_string();
-        // The first two rows are policy choices, followed by catalog pins.
-        // An unavailable pin keeps its own row.
+        // An unavailable pin keeps its own row after the session and catalog choices.
         let session_label = if self.model_label.is_empty() {
             tr!("subagents_ui.use_session_model")
         } else {
@@ -1350,7 +1368,7 @@ impl OrbitApp {
                 model = self.model_label.clone()
             )
         };
-        let mut options = vec![session_label, tr!("subagents_ui.parent_chooses_model")];
+        let mut options = vec![session_label];
         options.extend(self.available_models.iter().map(|model| {
             format!(
                 "{} · {}",
@@ -1359,18 +1377,14 @@ impl OrbitApp {
             )
         }));
         let selected = if model_text.is_empty() {
-            if editor.parent_chooses_model {
-                1
-            } else {
-                0
-            }
+            0
         } else {
             match self
                 .available_models
                 .iter()
                 .position(|model| format!("{}/{}", model.provider, model.id) == model_text)
             {
-                Some(ix) => ix + 2,
+                Some(ix) => ix + 1,
                 None => {
                     options.push(model_text.clone());
                     options.len() - 1
@@ -1489,8 +1503,165 @@ impl OrbitApp {
         self.settings_section(
             *theme,
             &tr!("subagents_ui.model"),
-            vec![model_row, thinking_row.into_any_element()],
+            vec![
+                model_row,
+                self.subagent_model_overrides(theme, this, editor, cx),
+                thinking_row.into_any_element(),
+            ],
         )
+    }
+
+    fn subagent_model_overrides(
+        &self,
+        theme: &Theme,
+        this: Entity<OrbitApp>,
+        editor: &SubagentEditor,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let enabled = editor.model_overrides.enabled;
+        let toggle = switch("subagent-model-overrides", enabled, theme, {
+            let this = this.clone();
+            move |_, cx| {
+                this.update(cx, |app, cx| {
+                    app.apply_subagent_action(
+                        SubagentAction::SetModelOverrideEnabled(!enabled),
+                        cx,
+                    );
+                })
+            }
+        });
+        let mut section = div()
+            .px(DynamicSpacing::Base16.px(theme))
+            .py(DynamicSpacing::Base12.px(theme))
+            .flex()
+            .flex_col()
+            .gap(input::gap(theme))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(input::gap(theme))
+                    .child(
+                        input_label(tr!("subagents_ui.parent_chooses_model"), theme)
+                            .flex_1()
+                            .min_w_0()
+                            .whitespace_normal(),
+                    )
+                    .child(toggle),
+            );
+        if enabled {
+            let allowed = &editor.model_overrides.allowed_models;
+            let mut models: BTreeMap<_, _> = self
+                .available_models
+                .iter()
+                .map(|model| {
+                    (
+                        format!("{}/{}", model.provider, model.id),
+                        Some(model.name.as_str()),
+                    )
+                })
+                .filter(|(id, _)| subagents::is_exact_model_id(id))
+                .collect();
+            // A saved selection stays visible and removable when its provider is offline.
+            for id in allowed {
+                models.entry(id.clone()).or_insert(None);
+            }
+            let search = models.len() > 8;
+            if search {
+                section = section.child(search_field(editor.model_override_search.clone(), theme));
+            }
+            let needle = if search {
+                editor
+                    .model_override_search
+                    .read(cx)
+                    .text()
+                    .trim()
+                    .to_lowercase()
+            } else {
+                String::new()
+            };
+            let rows: Vec<_> = models
+                .into_iter()
+                .filter(|(id, name)| {
+                    id.to_lowercase().contains(&needle)
+                        || name.is_some_and(|name| name.to_lowercase().contains(&needle))
+                })
+                .map(|(id, name)| {
+                    let checked = allowed.contains(&id);
+                    (id, checked, name.is_some())
+                })
+                .collect();
+            section = section.child(
+                div()
+                    .text_size(TextSize::XSmall.px(theme))
+                    .text_color(theme.text_muted)
+                    .whitespace_normal()
+                    .child(tr!("subagents_ui.model_override_hint")),
+            );
+            if rows.is_empty() {
+                section = section.child(
+                    div()
+                        .text_size(TextSize::XSmall.px(theme))
+                        .text_color(theme.text_muted)
+                        .child(if needle.is_empty() {
+                            tr!("settings.no_models_reported")
+                        } else {
+                            tr!("settings.no_models_match")
+                        }),
+                );
+            } else {
+                let theme = *theme;
+                let height = ButtonSize::Medium.height(&theme) * rows.len().min(8) as f32;
+                section = section.child(
+                    uniform_list(
+                        "subagent-model-overrides-list",
+                        rows.len(),
+                        move |range, window, cx| {
+                            range
+                                .map(|ix| {
+                                    let (id, checked, available) = &rows[ix];
+                                    let row_id = format!("subagent-model-override-{id}");
+                                    let focus = window
+                                        .use_keyed_state(
+                                            ElementId::Name(format!("{row_id}-focus").into()),
+                                            cx,
+                                            |_, cx| cx.focus_handle().tab_stop(true),
+                                        )
+                                        .read(cx)
+                                        .clone();
+                                    let label = if *available {
+                                        id.clone()
+                                    } else {
+                                        tr!("subagents_ui.unavailable_allowed_model", model = id)
+                                    };
+                                    let this = this.clone();
+                                    let id = id.clone();
+                                    Button::new(row_id, ButtonVariant::Ghost)
+                                        .size(ButtonSize::Medium)
+                                        .leading(check_box(*checked, theme))
+                                        .focus(&focus)
+                                        .label(label.clone())
+                                        .tip(label)
+                                        .on_click(&theme, move |_, _, cx| {
+                                            this.update(cx, |app, cx| {
+                                                app.apply_subagent_action(
+                                                    SubagentAction::ToggleAllowedModel(id.clone()),
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .w_full()
+                                        .justify_start()
+                                })
+                                .collect()
+                        },
+                    )
+                    .h(height)
+                    .w_full(),
+                );
+            }
+        }
+        section.into_any_element()
     }
 
     fn subagent_prompt_section(&self, theme: &Theme, editor: &SubagentEditor) -> AnyElement {
@@ -2303,7 +2474,7 @@ impl OrbitApp {
             agent.name(),
             &agent.fields.description,
             agent.fields.model.clone(),
-            self.subagent_config.parent_chooses_model(agent.name()),
+            self.subagent_config.model_overrides(agent.name()),
             agent.fields.thinking.clone(),
             agent.fields.tools.clone(),
             mode,
@@ -2322,7 +2493,7 @@ impl OrbitApp {
         name: &str,
         description: &str,
         model: Option<String>,
-        parent_chooses_model: bool,
+        model_overrides: ModelOverrides,
         thinking: Option<String>,
         tools: Option<Vec<String>>,
         mode: &'static str,
@@ -2345,7 +2516,6 @@ impl OrbitApp {
                 })
             };
         let model_value = model.unwrap_or_default();
-        let parent_chooses_model = parent_chooses_model && model_value.is_empty();
         let thinking_value = thinking.unwrap_or_default();
         let name_input = text_input(
             cx,
@@ -2384,11 +2554,19 @@ impl OrbitApp {
             "subagents_ui.prompt_placeholder",
         );
 
+        let model_override_search = text_input(
+            cx,
+            "subagent-model-override-search",
+            String::new(),
+            1,
+            "model_selector.search_models",
+        );
         let mut subs = Vec::new();
         for field in [
             &name_input,
             &description_input,
             &model_input,
+            &model_override_search,
             &thinking_input,
             &prompt_input,
         ] {
@@ -2399,7 +2577,8 @@ impl OrbitApp {
             name: name_input,
             description: description_input,
             model: model_input,
-            parent_chooses_model,
+            model_overrides: model_overrides.clone(),
+            model_override_search,
             thinking: thinking_input,
             prompt: prompt_input,
             tools: tools.clone(),
@@ -2412,7 +2591,7 @@ impl OrbitApp {
                 name: name.to_string(),
                 description: description.to_string(),
                 model: model_value,
-                parent_chooses_model,
+                model_overrides,
                 thinking: thinking_value,
                 prompt,
                 tools,
@@ -2432,7 +2611,7 @@ impl OrbitApp {
             "",
             "",
             None,
-            false,
+            ModelOverrides::default(),
             None,
             Some(Tier::Read.tools()),
             "inherit",
@@ -2474,7 +2653,7 @@ impl OrbitApp {
             &name,
             &format!("{} (copy)", agent.fields.description),
             agent.fields.model.clone(),
-            self.subagent_config.parent_chooses_model(agent.name()),
+            self.subagent_config.model_overrides(agent.name()),
             agent.fields.thinking.clone(),
             agent.fields.tools.clone(),
             mode,
@@ -2694,6 +2873,27 @@ impl OrbitApp {
                     editor.mode = mode;
                 }
             }
+            SubagentAction::SetModelOverrideEnabled(enabled) => {
+                if let Some(editor) = self.subagent_editor.as_mut() {
+                    editor.model_overrides.enabled = enabled;
+                }
+            }
+            SubagentAction::ToggleAllowedModel(id) => {
+                let available = subagents::is_exact_model_id(&id)
+                    && self.available_models.iter().any(|model| {
+                        id.split_once('/') == Some((model.provider.as_str(), model.id.as_str()))
+                    });
+                if let Some(editor) = self
+                    .subagent_editor
+                    .as_mut()
+                    .filter(|editor| editor.model_overrides.enabled)
+                {
+                    let models = &mut editor.model_overrides.allowed_models;
+                    if !models.remove(&id) && available {
+                        models.insert(id);
+                    }
+                }
+            }
             SubagentAction::SetThinking(level) => {
                 if let Some(input) = self.subagent_editor.as_ref().map(|e| e.thinking.clone()) {
                     input.update(cx, |input, cx| input.set_text(level, cx));
@@ -2754,6 +2954,26 @@ impl OrbitApp {
         let Some(editor) = self.subagent_editor.as_ref() else {
             return;
         };
+        if editor.only_model_overrides_changed(cx) {
+            if let Some(name) = self.selected_subagent.clone() {
+                let mut config = self.subagent_config.clone();
+                config.set_model_overrides(&name, &editor.model_overrides);
+                match subagents::save(&config) {
+                    Ok(()) => {
+                        self.subagent_config = config;
+                        // Keep the original file hash so a future file edit still uses the
+                        // same external-edit check. Only this Orbit setting was saved.
+                        if let Some(editor) = self.subagent_editor.as_mut() {
+                            editor.baseline.model_overrides = editor.model_overrides.clone();
+                        }
+                        self.subagent_error = None;
+                        self.toast_success(tr!("subagents_ui.saved_agent", name = name));
+                    }
+                    Err(error) => self.subagent_error = Some(error),
+                }
+                return;
+            }
+        }
         let name = editor.name.read(cx).text().trim().to_string();
         let description = editor.description.read(cx).text().trim().to_string();
         let prompt = editor.prompt.read(cx).text();
@@ -2808,7 +3028,9 @@ impl OrbitApp {
                 }
                 config.set_mode(&name, editor.mode);
                 config.set_access(&name, editor.access);
-                config.set_parent_chooses_model(&name, editor.parent_chooses_model);
+                if editor.is_new || editor.model_overrides != editor.baseline.model_overrides {
+                    config.set_model_overrides(&name, &editor.model_overrides);
+                }
                 if let Err(error) = subagents::save(&config) {
                     self.subagent_error = Some(error);
                     return;
@@ -2909,11 +3131,19 @@ impl OrbitApp {
                 capability_label(agent.ceiling()),
                 agent.fields.description.trim()
             );
-            if agent.fields.model.is_none()
-                && self.subagent_config.parent_chooses_model(agent.name())
-            {
+            let policy = self.subagent_config.model_overrides(agent.name());
+            if policy.enabled && !policy.allowed_models.is_empty() {
+                let models = policy
+                    .allowed_models
+                    .iter()
+                    .map(|id| serde_json::Value::String(id.clone()).to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
                 line.push_str(" · ");
-                line.push_str(&tr!("subagents_ui.parent_chooses_model"));
+                line.push_str(&tr!(
+                    "subagents_ui.preview_allows_model_overrides",
+                    models = models
+                ));
             }
             lines.push(line);
         }
@@ -3312,7 +3542,13 @@ mod tests {
             app.update(cx, |app, _| {
                 app.subagents = crate::subagent_file::builtin_agents();
                 app.subagent_config = crate::subagents::Config::default();
-                app.subagent_config.set_parent_chooses_model("scout", true);
+                app.subagent_config.set_model_overrides(
+                    "scout",
+                    &ModelOverrides {
+                        enabled: true,
+                        allowed_models: ["orbit/scout-model".into()].into(),
+                    },
+                );
                 app.subagent_preview()
             })
         });
@@ -3323,7 +3559,10 @@ mod tests {
         assert!(
             preview.lines().any(|line| {
                 line.trim_start().starts_with("scout ")
-                    && line.ends_with(&tr!("subagents_ui.parent_chooses_model"))
+                    && line.ends_with(&tr!(
+                        "subagents_ui.preview_allows_model_overrides",
+                        models = "\"orbit/scout-model\""
+                    ))
             }),
             "{preview}"
         );
@@ -3733,26 +3972,61 @@ mod tests {
                 };
                 assert_eq!(current(app, cx), "", "a builtin inherits until pinned");
 
-                assert!(app.apply_settings_select(SettingsSelect::SubagentModel, 1, cx));
-                let editor = app.subagent_editor.as_ref().unwrap();
-                assert!(editor.parent_chooses_model);
+                app.apply_subagent_action(SubagentAction::SetModelOverrideEnabled(true), cx);
                 assert_eq!(current(app, cx), "");
-                assert!(editor.is_dirty(cx));
+                assert!(app
+                    .subagent_editor
+                    .as_ref()
+                    .unwrap()
+                    .only_model_overrides_changed(cx));
+                app.apply_subagent_action(
+                    SubagentAction::ToggleAllowedModel("orbit/scout-model".into()),
+                    cx,
+                );
 
-                assert!(app.apply_settings_select(SettingsSelect::SubagentModel, 2, cx));
+                assert!(app.apply_settings_select(SettingsSelect::SubagentModel, 1, cx));
                 assert_eq!(current(app, cx), "orbit/scout-model");
                 let editor = app.subagent_editor.as_ref().unwrap();
-                assert!(!editor.parent_chooses_model);
+                assert!(editor.model_overrides.enabled);
+                assert!(editor
+                    .model_overrides
+                    .allowed_models
+                    .contains("orbit/scout-model"));
                 assert!(editor.is_dirty(cx));
 
                 assert!(app.apply_settings_select(SettingsSelect::SubagentModel, 0, cx));
                 assert_eq!(current(app, cx), "");
-                assert!(!app.subagent_editor.as_ref().unwrap().is_dirty(cx));
+                app.apply_subagent_action(SubagentAction::SetModelOverrideEnabled(false), cx);
+                assert!(app
+                    .subagent_editor
+                    .as_ref()
+                    .unwrap()
+                    .model_overrides
+                    .allowed_models
+                    .contains("orbit/scout-model"));
+                assert!(app.subagent_editor.as_ref().unwrap().is_dirty(cx));
 
-                // A pin outside this machine's catalog is its own row; clicking
-                // it must not clear the value.
+                // A temporarily unavailable saved model can be removed, but a stale row
+                // cannot add it back after the catalog changes.
+                app.available_models.clear();
+                app.apply_subagent_action(SubagentAction::SetModelOverrideEnabled(true), cx);
+                for _ in 0..2 {
+                    app.apply_subagent_action(
+                        SubagentAction::ToggleAllowedModel("orbit/scout-model".into()),
+                        cx,
+                    );
+                    assert!(app
+                        .subagent_editor
+                        .as_ref()
+                        .unwrap()
+                        .model_overrides
+                        .allowed_models
+                        .is_empty());
+                }
+
+                // A pin outside this machine's catalog keeps its own row.
                 model.update(cx, |input, cx| input.set_text("elsewhere/missing", cx));
-                assert!(app.apply_settings_select(SettingsSelect::SubagentModel, 3, cx));
+                assert!(app.apply_settings_select(SettingsSelect::SubagentModel, 1, cx));
                 assert_eq!(current(app, cx), "elsewhere/missing");
             });
         });

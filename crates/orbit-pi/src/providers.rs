@@ -200,6 +200,9 @@ fn read_provider_details_at(path: &Path, id: &str) -> Result<ProviderDetails, St
     })
 }
 
+/// The inner `None` removes one mapping (inherit); `Some(Null)` hides it.
+pub(crate) type ThinkingChanges = std::collections::BTreeMap<String, Option<Value>>;
+
 /// Sparse edits. Missing keys leave the current file alone; null removes a setting.
 #[derive(Default)]
 pub(crate) struct ProviderChanges {
@@ -208,6 +211,8 @@ pub(crate) struct ProviderChanges {
     pub(crate) model_renames: std::collections::BTreeMap<String, String>,
     pub(crate) models: std::collections::BTreeMap<String, Map<String, Value>>,
     pub(crate) overrides: std::collections::BTreeMap<String, Map<String, Value>>,
+    pub(crate) model_thinking: std::collections::BTreeMap<String, ThinkingChanges>,
+    pub(crate) override_thinking: std::collections::BTreeMap<String, ThinkingChanges>,
 }
 
 pub(crate) fn write_provider_changes(id: &str, changes: ProviderChanges) -> Result<(), String> {
@@ -272,6 +277,8 @@ fn write_provider_changes_at(
         && changes.model_renames.is_empty()
         && changes.models.is_empty()
         && changes.overrides.is_empty()
+        && changes.model_thinking.is_empty()
+        && changes.override_thinking.is_empty()
     {
         return Ok(());
     }
@@ -283,6 +290,23 @@ fn write_provider_changes_at(
                 entry.insert(key, value);
             }
         }
+    }
+    fn patch_thinking(entry: &mut Map<String, Value>, fields: ThinkingChanges) -> Result<(), String> {
+        let map = entry
+            .entry("thinkingLevelMap")
+            .or_insert_with(|| Value::Object(Map::new()))
+            .as_object_mut()
+            .ok_or_else(|| tr!("errors.models_json_invalid", error = "thinkingLevelMap"))?;
+        for (level, choice) in fields {
+            match choice {
+                Some(value) => { map.insert(level, value); }
+                None => { map.remove(&level); }
+            }
+        }
+        if map.is_empty() {
+            entry.remove("thinkingLevelMap");
+        }
+        Ok(())
     }
     let mut entry = providers
         .get(id)
@@ -311,34 +335,48 @@ fn write_provider_changes_at(
             entry.insert("models".into(), Value::Array(models));
         }
     }
+    let mut model_thinking = changes.model_thinking;
     if let Some(models) = entry.get_mut("models").and_then(Value::as_array_mut) {
-        for model in models {
-            if let Some(fields) = model
-                .get("id")
-                .and_then(Value::as_str)
-                .and_then(|id| changes.models.get(id))
-            {
-                if let Some(model) = model.as_object_mut() {
-                    patch(model, fields.clone());
-                }
+        for model in models.iter_mut().filter_map(Value::as_object_mut) {
+            let Some(id) = model.get("id").and_then(Value::as_str) else {
+                continue;
+            };
+            let fields = changes.models.get(id);
+            let thinking = model_thinking.remove(id);
+            if let Some(fields) = fields {
+                patch(model, fields.clone());
+            }
+            if let Some(thinking) = thinking {
+                patch_thinking(model, thinking)?;
             }
         }
     }
-    if !changes.overrides.is_empty() {
+    let mut override_thinking = changes.override_thinking;
+    let mut override_fields = changes.overrides;
+    if !override_fields.is_empty() || !override_thinking.is_empty() {
         let overrides = entry
             .entry("modelOverrides")
             .or_insert_with(|| Value::Object(Map::new()));
         let overrides = overrides
             .as_object_mut()
             .ok_or_else(|| tr!("errors.models_json_invalid", error = "modelOverrides"))?;
-        for (id, fields) in changes.overrides {
+        let ids: std::collections::BTreeSet<_> = override_fields
+            .keys()
+            .chain(override_thinking.keys())
+            .cloned()
+            .collect();
+        for id in ids {
             let model = overrides
                 .entry(id.clone())
-                .or_insert_with(|| Value::Object(Map::new()));
-            let model = model
+                .or_insert_with(|| Value::Object(Map::new()))
                 .as_object_mut()
                 .ok_or_else(|| tr!("errors.models_json_invalid", error = "modelOverrides"))?;
-            patch(model, fields);
+            if let Some(fields) = override_fields.remove(&id) {
+                patch(model, fields);
+            }
+            if let Some(thinking) = override_thinking.remove(&id) {
+                patch_thinking(model, thinking)?;
+            }
             if model.is_empty() {
                 overrides.remove(&id);
             }
@@ -1215,6 +1253,22 @@ pub(crate) fn editor_model_ids(existing: &str) -> Vec<String> {
         .collect()
 }
 
+/// Drop a configured model at the target’s index, preserving every ID verbatim.
+pub(crate) fn reorder_editor_model_ids(ids: &mut Vec<String>, source: &str, target: &str) -> bool {
+    if source == target {
+        return false;
+    }
+    let Some(from) = ids.iter().position(|id| id == source) else {
+        return false;
+    };
+    let Some(to) = ids.iter().position(|id| id == target) else {
+        return false;
+    };
+    let model = ids.remove(from);
+    ids.insert(to, model);
+    true
+}
+
 pub(crate) fn merge_model_ids(mut ids: Vec<String>, fetched: &[String]) -> Vec<String> {
     for id in fetched {
         if !ids.contains(id) {
@@ -1535,6 +1589,51 @@ mod tests {
         assert_eq!(snapshot.provider["headers"], true);
         assert!(snapshot.provider.get("apiKey").is_none());
         assert_eq!(snapshot.overrides["catalog"]["headers"], true);
+    }
+
+    #[test]
+    fn editor_reorder_keeps_exact_id_order_and_model_objects() {
+        let path = temp_models("editor-reorder");
+        let before = serde_json::json!({"providers": {"p": {
+            "baseUrl": "https://example.invalid/v1", "api": "openai-completions",
+            "models": [
+                {"id":"z, v2", "headers":{"X-Key":"$TOKEN"}},
+                {"id":"a", "future":true},
+                {"id":"m", "contextWindow":8192}
+            ]
+        }}});
+        std::fs::write(&path, before.to_string()).unwrap();
+        let models = before["providers"]["p"]["models"].as_array().unwrap();
+        let mut ids = vec!["z, v2".into(), "a".into(), "m".into()];
+        assert!(reorder_editor_model_ids(&mut ids, "z, v2", "m"));
+        assert!(!reorder_editor_model_ids(&mut ids, "a", "missing"));
+        assert_eq!(ids, ["a", "m", "z, v2"]);
+        write_provider_changes_at(&path, "p", ProviderChanges {
+            model_ids: Some(ids),
+            ..Default::default()
+        }).unwrap();
+        assert_eq!(read_root_at(&path).unwrap()["providers"]["p"]["models"],
+            Value::Array(vec![models[1].clone(), models[2].clone(), models[0].clone()]));
+    }
+
+    #[test]
+    fn thinking_edit_distinguishes_hidden_from_inherited_and_keeps_unknown_entries() {
+        let path = temp_models("editor-thinking");
+        let before = serde_json::json!({"providers": {"p": {
+            "baseUrl": "https://example.invalid/v1", "api": "openai-completions",
+            "models": [{"id":"m", "thinkingLevelMap": {
+                "low":"low", "future":"provider-specific"
+            }}]
+        }}});
+        std::fs::write(&path, before.to_string()).unwrap();
+        let mut changes = ProviderChanges::default();
+        changes.model_thinking.insert("m".into(), ThinkingChanges::from([
+            ("low".into(), None),
+            ("high".into(), Some(Value::Null)),
+        ]));
+        write_provider_changes_at(&path, "p", changes).unwrap();
+        assert_eq!(read_root_at(&path).unwrap()["providers"]["p"]["models"][0]["thinkingLevelMap"],
+            serde_json::json!({"high":null,"future":"provider-specific"}));
     }
 
     #[test]

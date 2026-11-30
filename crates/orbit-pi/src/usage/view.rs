@@ -848,8 +848,11 @@ impl UsagePage {
             .collect();
 
         let entity = cx.entity();
-        let on_hover = move |day: Option<usize>, _: &mut Window, cx: &mut App| {
-            entity.update(cx, |page, cx| page.set_hover_day(day, cx));
+        let on_hover = move |event: Option<(usize, bool)>, _: &mut Window, cx: &mut App| {
+            entity.update(cx, |page, cx| {
+                let next = event.and_then(|(day, entered)| super::next_hover(page.hover_day(), day, entered));
+                page.set_hover_day(next, cx);
+            });
         };
         let select_entity = cx.entity();
         let on_select = move |ix: usize, _: &mut Window, cx: &mut App| {
@@ -1199,10 +1202,13 @@ impl UsagePage {
         let cells = self.kpi_cells(snapshot, &series);
         let previous = self.kpi_previous();
         let reduced_motion = theme::reduce_motion(cx);
-        let on_hover: sparkline::HoverFn = {
+        let on_hover: super::BucketHoverFn = {
             let entity = cx.entity();
-            Rc::new(move |bucket, _, cx| {
-                entity.update(cx, |page, cx| page.set_kpi_hover(bucket, cx));
+            Rc::new(move |bucket, entered, _, cx| {
+                entity.update(cx, |page, cx| {
+                    let next = super::next_hover(page.kpi_hover(), bucket, entered);
+                    page.set_kpi_hover(next, cx);
+                });
             })
         };
         let mut grid = div().w_full().flex().flex_col();

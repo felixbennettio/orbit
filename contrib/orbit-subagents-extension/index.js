@@ -31,6 +31,7 @@ import {
   allowedCeiling,
   ceilingAllowed,
   effectiveCeiling,
+  isExactModelId,
   loadConfig,
   modeLabel,
   readAccessMode,
@@ -76,7 +77,7 @@ export const PROMPT_SNIPPET =
  */
 const MODEL_PARAMETER = {
   type: "string",
-  description: "Optional exact provider/model ID, only for a Parent chooses profile. Omit to inherit the parent’s current model.",
+  description: "Optional exact provider/model ID allowed by the selected profile. Omit to use the profile’s default model.",
 };
 const REQUESTED_MODEL_ENV = "ORBIT_SUBAGENT_REQUESTED_MODEL";
 
@@ -171,10 +172,13 @@ export default function activate(pi, overrides = {}) {
     const config = loadConfig(configPath(deps));
     const enabled = agents.filter((agent) => agentEntry(config, agent.name).enabled);
     const prompt = {
-      description: buildDescription(enabled.map((agent) => ({
-        ...agent,
-        parentChoosesModel: parentChoosesModel(agent, agentEntry(config, agent.name)),
-      }))),
+      description: buildDescription(enabled.map((agent) => {
+        const profile = agentEntry(config, agent.name);
+        return {
+          ...agent,
+          allowedModels: profile.allowParentModelOverride ? profile.allowedModels : [],
+        };
+      })),
       promptGuidelines: buildPromptGuidelines(enabled),
     };
     const signature = JSON.stringify(prompt);
@@ -562,6 +566,18 @@ export async function executeTool({ params, signal, onUpdate, ctx, pi, deps, cou
       now: now(),
     });
     children.push(state);
+    if (requestedModel !== undefined) {
+      // Chain steps and queued parallel jobs can start after the user edits the profile.
+      const liveProfile = agentEntry(loadConfig(configPath(deps)), agent.name);
+      const error = validateRequestedModel(ctx, agent, liveProfile, requestedModel);
+      if (error) {
+        state.status = "failed";
+        state.phase = "spawning";
+        state.error = error;
+        state.endedAt = now();
+        return state;
+      }
+    }
     return runChild(state, {
       agent,
       deps,
@@ -696,10 +712,6 @@ function canonicalWorkspace(cwd) {
   }
 }
 
-function parentChoosesModel(agent, profile) {
-  return !agent.model && profile.parentChoosesModel === true;
-}
-
 function availableModel(ctx, id) {
   try {
     return ctx?.modelRegistry?.getAvailable().some((model) => modelId(model) === id) === true;
@@ -714,12 +726,12 @@ function modelLabel(id) {
 
 function validateRequestedModel(ctx, agent, profile, id) {
   if (id === undefined) return null;
-  if (!parentChoosesModel(agent, profile)) {
-    return `Agent "${agent.name}" only accepts a model override when its profile is set to Parent chooses.`;
+  if (profile.allowParentModelOverride !== true) {
+    return `Agent "${agent.name}" does not allow parent model overrides.`;
   }
-  const slash = typeof id === "string" ? id.indexOf("/") : -1;
-  if (slash < 1 || slash === id.length - 1 || id !== id.trim()) {
-    return "`model` must be an exact provider/model ID.";
+  if (!isExactModelId(id)) return "`model` must be an exact provider/model ID.";
+  if (!profile.allowedModels.includes(id)) {
+    return `Requested model ${modelLabel(id)} is not on the allowlist for "${agent.name}".`;
   }
   if (!availableModel(ctx, id)) return `Requested model ${modelLabel(id)} is not available in Pi’s model registry.`;
   if (ctx.scopedModels?.length && !ctx.scopedModels.some(({ model }) => modelId(model) === id)) {

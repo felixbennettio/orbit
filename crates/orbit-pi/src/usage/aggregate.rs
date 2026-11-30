@@ -262,10 +262,14 @@ impl ChartMetric {
     /// no source data (cost without prices, latency without durations) is not
     /// offered rather than drawn as a flat zero line.
     pub fn available(self, summary: &UsageSummary) -> bool {
+        self.available_for(&summary.totals)
+    }
+
+    pub(super) fn available_for(self, totals: &Totals) -> bool {
         match self {
-            Self::Cost => summary.totals.priced_requests > 0,
-            Self::Latency => summary.totals.duration_samples > 0,
-            Self::Tokens | Self::Cache => summary.totals.tokens.total > 0,
+            Self::Cost => totals.priced_requests > 0,
+            Self::Latency => totals.duration_samples > 0,
+            Self::Tokens | Self::Cache => totals.tokens.total > 0,
             _ => true,
         }
     }

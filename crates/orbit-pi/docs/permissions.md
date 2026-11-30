@@ -155,9 +155,11 @@ approval for sensitive requests. Tool arguments that exceed the
 24,000-character evidence limit require manual approval. Auto Review cannot
 authorize a call from partial evidence.
 
-Session Details → **Approval history** lists the recorded disposition and human
-choice, when available. It refreshes while the panel is open even without the
-quota or workflow extension. If a refresh fails, it shows a notice and keeps
+The sidebar’s **Approval history** lists the recorded disposition and human
+choice, when available. New shell approval records include the full command as
+plain text. Orbit shows `[…]` instead of the command when its evidence check
+finds recognized credentials or configured secret values. Older entries keep
+their original fields. If a refresh fails, the page shows a notice and keeps
 the previously loaded entries visible.
 
 ## Storage and failure behaviour

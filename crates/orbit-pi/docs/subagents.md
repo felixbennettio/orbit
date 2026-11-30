@@ -92,13 +92,14 @@ subagent({ tasks: [
 ] })
 ```
 
-Set a profile to **Parent chooses** to enable the optional `model` field.
-Use the exact `provider/model` ID of a model available in Pi’s registry and
-within the session’s model scope, if configured. Add it to the single call
-or to each `chain` step or `tasks` entry that needs a specific model.
-Omitting it uses the parent’s current model. Fixed and inherited profiles
-reject the field. If the child cannot load the requested model, it fails
-with an error before sending the task to a model.
+In **Settings → Subagents**, enable **Allow parent model overrides**, check the
+exact models this profile may use for overrides, and save. Pass one of these
+`provider/model` IDs in a single call, a `chain` step, or a parallel `tasks`
+entry. Pi must report the model as available, and the ID must be within the
+session’s model scope when one is configured. Omit `model` to use the profile’s
+fixed model or inherit the parent’s current model when the profile has no pin.
+A disabled switch or an empty allowlist rejects explicit model requests. A child
+that cannot load the requested model fails before sending the task to a model.
 
 Limits: **8 tasks per run, 4 concurrent, 24 children per session, depth 1**. A
 child cannot start another subagent. Every cap is reported in the error text
@@ -173,12 +174,15 @@ one:
 - **Mode** — inherit the session, or pin Plan / Build / Ask. The more
   restrictive of this and the session's mode wins.
 - **Access** — Inherit follows the parent session live, including its remembered grants. A custom mode applies to new children and uses its own baseline without the parent’s remembered grants. In Auto Review, eligible local subagents in the same workspace use the parent's reviewer. Requests the reviewer declines or cannot review go to the parent’s manual approval bar. Tool ceilings, Plan and Ask, explicit denies, and remote Supervised access still apply.
-- **Model and thinking** — use the session model, fix a model from the Pi
-  catalog, or select **Parent chooses** to allow a model per task. Fixed
-  models stay in the markdown `model:` field, which takes precedence if
-  present. Orbit stores the Parent chooses opt-in in `subagents.json`.
-  Thinking can inherit the session level or use a pinned level from `off`
-  to `max`.
+- **Model and thinking** — inherit the session model or pin a model from Pi’s
+  catalog. The independent **Allow parent model overrides** switch lets a task
+  request a model from the profile’s checkbox allowlist. Orbit stores the switch
+  and the exact IDs in `subagents.json`, separate from the markdown `model:` pin.
+  Turning the switch off retains the checked IDs. Saved models that disappear
+  from the local catalog stay visible and can be unchecked. On upgrade, existing
+  **Parent chooses** profiles have the switch on and start with an empty
+  allowlist. Thinking can inherit the session level or use a pinned level from
+  `off` to `max`.
 - **Description** — paid for on every turn of every session, so the page counts
   the characters and warns past 200.
 - **Prompt** — appended to the child's system prompt.
@@ -199,9 +203,11 @@ reload — an external edit is never clobbered silently.
 | your file that shadows a builtin | **Reset to builtin** |
 | any | **Duplicate** (starts a `<name>-copy`), **Reveal file**, **Open in editor** |
 
-Writing a builtin's page creates `~/.pi/agent/agents/<name>.md`, which overrides
-the shipped definition for Orbit **and** for `pi-subagents`; the page labels the
-row *modified* so the divergence is visible.
+The page saves changes to Orbit-only model overrides in `subagents.json`.
+Editing only these settings leaves the agent’s Markdown file intact. Other
+changes to a builtin’s profile create `~/.pi/agent/agents/<name>.md`, which
+shadows the shipped definition for Orbit and `pi-subagents`. The page labels that
+row *modified*.
 
 ### When another extension provides `subagent`
 
@@ -212,8 +218,8 @@ list, naming the file that owns it. The model then calls that extension's tool.
 
 The page stays editable in that state on purpose: agents are markdown files in
 `~/.pi/agent/agents/`, and the extension that owns the name reads the same
-directory. The **Parent chooses** setting is specific to Orbit’s tool. Turn
-the other extension off under **Settings → Plugins** to use Orbit’s tool again.
+directory. The model override switch and allowlist are specific to Orbit’s tool.
+Turn the other extension off under **Settings → Plugins** to use Orbit’s tool again.
 The banner clears at the next session.
 
 ## Running the checks
@@ -227,6 +233,6 @@ cargo test -p orbit-pi --bin orbit-pi bundled_extensions
 ## Current state
 
 The delegation tool, Settings → Subagents, and inspectable child transcripts
-are shipped. The model picker supports session inheritance, fixed models,
-and **Parent chooses**. The original design is in
+are shipped. Profiles support inherited or fixed default models and a separate
+allowlist for per-task overrides. The original design is in
 [`docs/plans/subagents.md`](../../../docs/plans/subagents.md).

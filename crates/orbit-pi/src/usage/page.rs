@@ -1587,8 +1587,10 @@ impl UsagePage {
 
     pub fn set_filter(&mut self, filter: UsageFilter, cx: &mut Context<Self>) {
         self.filter = filter;
-        // The board's readout names a bucket of the old range.
+        // A hover index belongs to the range that produced it.
         self.clear_kpi_hover();
+        self.hover_bucket = None;
+        self.hover_day = None;
         // A narrower or different result set invalidates the current page (§28).
         self.page = 1;
         self.bucket_page = 1;
@@ -1613,6 +1615,9 @@ impl UsagePage {
             return;
         }
         self.metric = metric;
+        self.hover_bucket = None;
+        self.hover_day = None;
+        self.clear_kpi_hover();
         self.persist();
         cx.notify();
     }

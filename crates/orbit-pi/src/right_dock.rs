@@ -22,9 +22,11 @@ pub(crate) struct SubagentTab {
 }
 
 /// What the right pane is showing.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) enum DockTab {
+    #[default]
     Review,
+    SideChat,
     Subagent(SubagentTab),
 }
 
@@ -33,8 +35,7 @@ pub(crate) enum DockTab {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct DockTabs {
     subagents: Vec<SubagentTab>,
-    /// `None` is Review.
-    active: Option<SubagentTab>,
+    active: DockTab,
 }
 
 impl DockTabs {
@@ -49,10 +50,7 @@ impl DockTabs {
     }
 
     pub(crate) fn active(&self) -> DockTab {
-        match self.active {
-            Some(tab) => DockTab::Subagent(tab),
-            None => DockTab::Review,
-        }
+        self.active
     }
 
     /// Open `tab` (or bring an already open one forward) and make it active.
@@ -60,17 +58,18 @@ impl DockTabs {
         if !self.subagents.contains(&tab) {
             self.subagents.push(tab);
         }
-        self.active = Some(tab);
+        self.active = DockTab::Subagent(tab);
     }
 
     /// Make `tab` active. A subagent tab that is not open is ignored, so a
     /// stale click cannot conjure a tab.
     pub(crate) fn activate(&mut self, tab: DockTab) {
-        match tab {
-            DockTab::Review => self.active = None,
-            DockTab::Subagent(tab) if self.subagents.contains(&tab) => self.active = Some(tab),
-            DockTab::Subagent(_) => {}
+        if let DockTab::Subagent(child) = tab {
+            if !self.subagents.contains(&child) {
+                return;
+            }
         }
+        self.active = tab;
     }
 
     /// Close `tab`. Closing the active one moves to its left neighbour, then
@@ -81,12 +80,12 @@ impl DockTabs {
             return false;
         };
         self.subagents.remove(ix);
-        if self.active == Some(tab) {
+        if self.active == DockTab::Subagent(tab) {
             self.active = ix
                 .checked_sub(1)
                 .and_then(|left| self.subagents.get(left))
                 .or_else(|| self.subagents.get(ix))
-                .copied();
+                .map_or(DockTab::Review, |tab| DockTab::Subagent(*tab));
         }
         true
     }
@@ -95,11 +94,10 @@ impl DockTabs {
     /// delegation). An active tab that goes falls back to Review.
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(&SubagentTab) -> bool) {
         self.subagents.retain(|tab| keep(tab));
-        if self
-            .active
-            .is_some_and(|active| !self.subagents.contains(&active))
-        {
-            self.active = None;
+        if let DockTab::Subagent(active) = self.active {
+            if !self.subagents.contains(&active) {
+                self.active = DockTab::Review;
+            }
         }
     }
 }
@@ -161,6 +159,17 @@ mod tests {
         dock.close(tab(0));
         assert_eq!(dock.active(), DockTab::Subagent(tab(1)));
         assert!(!dock.close(tab(0)), "closing twice is a no-op");
+    }
+
+    #[test]
+    fn side_chat_selection_survives_subagent_pruning() {
+        let mut dock = DockTabs::default();
+        dock.open(tab(0));
+        dock.activate(DockTab::SideChat);
+        dock.retain(|_| false);
+        assert_eq!(dock.active(), DockTab::SideChat);
+        dock.activate(DockTab::Review);
+        assert_eq!(dock.active(), DockTab::Review);
     }
 
     #[test]

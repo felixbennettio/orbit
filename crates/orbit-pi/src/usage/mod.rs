@@ -32,5 +32,37 @@ pub mod sparkline;
 pub mod table;
 pub mod view;
 
+use std::rc::Rc;
+
+use gpui::{prelude::*, App, Div, Stateful, Window};
+
+type BucketHoverFn = Rc<dyn Fn(usize, bool, &mut Window, &mut App)>;
+
+/// Track an individual painted bucket. Mouse moves can re-establish hover
+/// after an invalidation even when GPUI still remembers the old hitbox as hot.
+fn track_bucket(cell: Stateful<Div>, index: usize, track: BucketHoverFn) -> Stateful<Div> {
+    let leave = track.clone();
+    cell.on_mouse_move(move |event, window, cx| {
+        if event.pressed_button.is_none() && !cx.has_active_drag() {
+            track(index, true, window, cx);
+        }
+    })
+    .on_hover(move |entered, window, cx| {
+        if !*entered {
+            leave(index, false, window, cx);
+        }
+    })
+}
+
+/// An exit only clears its own target. GPUI can dispatch a neighboring cell's
+/// entry first when the pointer jumps directly between two targets.
+fn next_hover<T: Copy + PartialEq>(current: Option<T>, target: T, entered: bool) -> Option<T> {
+    if entered {
+        Some(target)
+    } else {
+        current.filter(|current| *current != target)
+    }
+}
+
 #[cfg(test)]
 mod tests;

@@ -285,6 +285,7 @@ pub fn timeline(
                 .id(SharedString::new_static("usage-chart-overlay"))
                 .absolute()
                 .inset_0()
+                .bottom(px(AXIS_GAP))
                 .flex()
                 .on_hover(move |entered, window, cx| {
                     if !*entered {

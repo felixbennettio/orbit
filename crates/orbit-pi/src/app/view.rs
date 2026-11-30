@@ -492,14 +492,17 @@ impl Render for OrbitApp {
         let pane_visible = pane_open
             && !self.settings_open
             && !self.usage_open
+            && !self.approval_history_open
             && self.dependencies_ready()
             && self.remote.is_none();
-        // Feature pages (Files / Git / Usage / Worktrees) own the main column, so a
-        // full-page Review pane yields to the one that just opened rather than
-        // covering it. `OrbitApp::chat_column_covered` (events.rs) answers the
-        // same question for the review-mark bookkeeping — keep them in step.
+        // Feature pages own the main column, so full-page Review yields to
+        // the one that just opened rather than covering it.
         let viewer_open = self.file_viewer.read(cx).is_open();
-        let feature_open = viewer_open || self.git_open || self.usage_open || self.worktrees_open;
+        let feature_open = viewer_open
+            || self.git_open
+            || self.usage_open
+            || self.worktrees_open
+            || self.approval_history_open;
         // A page that opens under a full-page Review pane gets the window
         // back; one that was already open does not block maximizing over it.
         if pane_visible
@@ -647,6 +650,9 @@ impl Render for OrbitApp {
             self.usage
                 .update(cx, |page, cx| page.top_bar_leading(theme, cx))
         });
+        let approval_history_leading = self
+            .approval_history_open
+            .then(|| self.approval_history_top_bar_leading(theme, cx));
         let worktrees_leading = self
             .worktrees_open
             .then(|| self.worktrees_top_bar_leading(theme, cx));
@@ -681,7 +687,8 @@ impl Render for OrbitApp {
         top_controls = top_controls
             .child(self.render_header_open_in_control(theme, cx))
             .child(self.render_git_control(theme, compact_chrome, cx))
-            .child(self.render_review_panel_control(theme, pane_visible, cx))
+            .child(self.render_review_panel_control(theme, pane_visible && !self.side_chat_selected(), cx))
+            .child(self.side_chat_control(theme, pane_visible, cx))
             .child(self.render_terminal_control(theme, terminal_visible, terminal_available, cx))
             .child(self.render_explorer_control(theme, explorer_visible, cx));
 
@@ -1241,7 +1248,7 @@ impl Render for OrbitApp {
                                                 .child(div().w(px(8.)))
                                         },
                                     )
-                                    .child(self.sidebar_footer_actions(theme, cx)),
+                                    .child(self.sidebar_footer_actions(theme, sidebar_shown, cx)),
                             ),
                     );
                 // The slide owns the outer extent and clips the panel at its
@@ -1306,6 +1313,7 @@ impl Render for OrbitApp {
                                 .items_center();
                             if let Some(leading) = git_leading
                                 .or(usage_leading)
+                                .or(approval_history_leading)
                                 .or(worktrees_leading)
                                 .or(terminal_leading)
                             {
@@ -1399,6 +1407,8 @@ impl Render for OrbitApp {
                     self.git_panel.clone().into_any_element()
                 } else if self.usage_open {
                     self.usage.clone().into_any_element()
+                } else if self.approval_history_open {
+                    self.render_approval_history_page(theme, cx)
                 } else if self.worktrees_open {
                     self.render_worktrees_page(cx).into_any_element()
                 } else {
@@ -1793,6 +1803,8 @@ impl Render for OrbitApp {
                                     "page-git"
                                 } else if self.usage_open {
                                     "page-usage"
+                                } else if self.approval_history_open {
+                                    "page-approval-history"
                                 } else {
                                     "page-worktrees"
                                 };
@@ -1965,6 +1977,7 @@ impl Render for OrbitApp {
                     let pane = if app.sidepane.read(cx).is_open()
                         && !app.settings_open
                         && !app.usage_open
+                        && !app.approval_history_open
                         && app.dependencies_ready()
                     {
                         app.sidepane.read(cx).width()
@@ -3045,6 +3058,7 @@ impl OrbitApp {
         let pane_visible = pane_open
             && !self.settings_open
             && !self.usage_open
+            && !self.approval_history_open
             && self.dependencies_ready()
             && self.remote.is_none();
         let sidebar_shown = sidebar_shows(self.sidebar_visible, self.settings_open, viewport.width);
@@ -3132,6 +3146,7 @@ impl OrbitApp {
         let pane_visible = pane_open
             && !self.settings_open
             && !self.usage_open
+            && !self.approval_history_open
             && self.dependencies_ready()
             && self.remote.is_none();
         let details_visible = self.session_details_visible(cx);
@@ -3180,7 +3195,10 @@ impl OrbitApp {
                     crate::right_dock::DockTab::Subagent(_) => {
                         self.render_subagent_dock(theme, window.viewport_size().height, cx)
                     }
-                    crate::right_dock::DockTab::Review => self.sidepane.clone().into_any_element(),
+                    crate::right_dock::DockTab::SideChat if self.has_side_chat() => {
+                        self.render_side_chat(theme, window.viewport_size().height, cx)
+                    }
+                    _ => self.sidepane.clone().into_any_element(),
                 },
                 RightDock::Details => self.render_session_details_panel(cx),
                 RightDock::None => div().into_any_element(),
@@ -4333,7 +4351,9 @@ impl OrbitApp {
         let tooltip = commands::tooltip(CommandId::ToggleSidePanel, pane_visible);
         if let Some(reason) = self
             .local_toolbar_unavailable()
-            .or_else(|| self.usage_open.then(|| tr!("sidepane.back_to_chat")))
+            .or_else(|| {
+                (self.usage_open || self.approval_history_open).then(|| tr!("sidepane.back_to_chat"))
+            })
         {
             return disabled_toolbar_control(id, glyph, tooltip, reason, &theme);
         }
@@ -4527,15 +4547,120 @@ impl OrbitApp {
             .child(new_session)
     }
 
-    /// The sidebar footer's utility icons: Git, Usage and Settings. Icon-only —
-    /// each glyph is labelled by its tooltip, which
-    /// also names its chord — so the column keeps labels for the primary
-    /// action and the session list alone.
+    fn approval_history_top_bar_leading(&self, theme: Theme, cx: &Context<Self>) -> AnyElement {
+        div()
+            .flex()
+            .min_w_0()
+            .items_center()
+            .gap(DynamicSpacing::Base08.px(&theme))
+            .child(
+                Button::keyed("approval-history-back", ButtonVariant::Ghost)
+                    .size(ButtonSize::Medium)
+                    .render(&theme)
+                    .flex_none()
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.leave_approval_history(window, cx);
+                    }))
+                    .child(icon(
+                        "icons/arrow-left.svg",
+                        ButtonSize::Medium.icon_size().px(&theme),
+                        theme.text_secondary,
+                    ))
+                    .child(div().text_color(theme.text_secondary).child(tr!("view.back"))),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(TextSize::Large.px(&theme))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(theme.text_primary)
+                    .child(tr!("approval.history_title")),
+            )
+            .into_any_element()
+    }
+
+    fn render_approval_history_page(&self, theme: Theme, cx: &Context<Self>) -> AnyElement {
+        let title =
+            session_display_title(self.session_name.as_deref(), self.current_title.as_deref());
+        div()
+            .id("approval-history-page-body")
+            .debug_selector(|| "approval-history-page-body".into())
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .font_family(theme::ui_font_family())
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(CONTENT_MAX_W))
+                    .mx_auto()
+                    .px(DynamicSpacing::Base20.px(&theme))
+                    .py(DynamicSpacing::Base20.px(&theme))
+                    .flex()
+                    .flex_col()
+                    .gap(DynamicSpacing::Base12.px(&theme))
+                    .child(
+                        div()
+                            .id("approval-history-session-name")
+                            .truncate()
+                            .tip(title.clone())
+                            .text_size(TextSize::Default.px(&theme))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(theme.text_secondary)
+                            .child(title),
+                    )
+                    .child(self.render_approval_history(theme, cx)),
+            )
+            .into_any_element()
+    }
+
+    /// The sidebar footer's utility icons. The tooltips name the destinations
+    /// and show the shortcuts where available.
     pub(super) fn sidebar_footer_actions(
         &self,
         theme: Theme,
+        sidebar_shown: bool,
         cx: &Context<Self>,
     ) -> impl IntoElement + use<> {
+        let approval_history = navigation_icon_button(
+            div()
+                .id("sidebar-approval-history")
+                .debug_selector(|| "sidebar-approval-history".into())
+                .when(sidebar_shown, |button| {
+                    button.track_focus(&self.approval_history_nav_focus)
+                }),
+            &theme,
+            ButtonSize::Medium,
+            self.approval_history_open,
+        )
+        .tip(tr!("approval.history_title"))
+        .on_click(cx.listener(|this, _, window, cx| this.toggle_approval_history(window, cx)))
+        .on_action(cx.listener(|this, _: &crate::SidebarConfirm, window, cx| {
+            cx.stop_propagation();
+            this.toggle_approval_history(window, cx);
+        }))
+        .when(self.approval_history_open, |button| {
+            button.on_action(cx.listener(|this, _: &crate::SidebarClose, window, cx| {
+                cx.stop_propagation();
+                this.leave_approval_history(window, cx);
+            }))
+        })
+        .on_key_down(cx.listener(|this, event: &gpui::KeyDownEvent, window, cx| {
+            if event.keystroke.key == "space" {
+                cx.stop_propagation();
+                this.toggle_approval_history(window, cx);
+            }
+        }))
+        .child(icon(
+            "icons/clock.svg",
+            ButtonSize::Medium.icon_size().px(&theme),
+            if self.approval_history_open {
+                theme.text_primary
+            } else {
+                theme.text_secondary
+            },
+        ));
         // Git also stays here beside Usage as a workbench destination.
         // A dot marks local changes or new issues / pull requests; the tooltip
         // names which, so the dot is never the only signal.
@@ -4616,6 +4741,7 @@ impl OrbitApp {
             .flex()
             .items_center()
             .gap(DynamicSpacing::Base06.px(&theme))
+            .child(approval_history)
             .child(git)
             .child(usage)
             .child(settings)

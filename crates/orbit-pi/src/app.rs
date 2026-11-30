@@ -1214,6 +1214,10 @@ pub struct OrbitApp {
     /// Delegated children's live transcripts, keyed by their event log
     /// (see `crate::subagent_log`). Filled as the reader opens their tabs.
     child_logs: HashMap<PathBuf, crate::subagent_log::ChildLog>,
+    /// Whether the selected session's Approval history replaces the chat area.
+    approval_history_open: bool,
+    side_chats: side_chat_ui::SideChats,
+    approval_history_nav_focus: FocusHandle,
     /// Whether the Git page replaces the chat area.
     git_open: bool,
     /// The full-page Git panel (tabs + commit bar).
@@ -2880,6 +2884,9 @@ impl OrbitApp {
             terminal_panel,
             right_dock_scroll: ScrollHandle::new(),
             child_logs: HashMap::new(),
+            approval_history_open: false,
+            side_chats: side_chat_ui::SideChats::new(cx),
+            approval_history_nav_focus: cx.focus_handle().tab_stop(true),
             git_open: false,
             git_panel: git_panel.clone(),
             usage_open: false,
@@ -3458,6 +3465,7 @@ impl OrbitApp {
         let pane_full = pane_visible && self.sidepane.read(cx).is_full_width();
         let visible = self.terminal_panel.read(cx).is_open()
             && !self.settings_open
+            && !self.approval_history_open
             && !self.usage_open
             && !self.git_open
             && !self.worktrees_open
@@ -4605,16 +4613,16 @@ struct ProviderEditor {
     in_catalog: bool,
     catalog: std::collections::BTreeMap<String, ModelEntry>,
     details: providers::ProviderDetails,
-    original_model_ids: Vec<String>,
     model_edits: std::collections::BTreeMap<(String, bool), ProviderModelDraft>,
     expanded_model: Option<String>,
+    select_focus: Option<FocusHandle>,
     _models_observer: Subscription,
     id: Entity<ComposerInput>,
     name: Entity<ComposerInput>,
     base_url: Entity<ComposerInput>,
     api_key: Entity<ComposerInput>,
     models: Entity<ComposerInput>,
-    /// Selected API family (chips above the fields).
+    /// Selected API family (empty inherits).
     api: String,
     /// A key is already stored in models.json (placeholder + hint).
     had_api_key: bool,
@@ -4625,8 +4633,11 @@ struct ProviderEditor {
     _fetch: Option<gpui::Task<()>>,
 }
 
+#[derive(Default)]
 struct ProviderModelDraft {
     fields: Vec<(&'static str, Entity<ComposerInput>)>,
+    choices: serde_json::Map<String, Value>,
+    thinking: providers::ThinkingChanges,
 }
 
 /// The API-key editor's open state (one field, provider-scoped).
@@ -4650,7 +4661,7 @@ struct AccountEditor {
     error: Option<String>,
 }
 
-/// API families pi can speak for a custom endpoint, shown as chips.
+/// API families pi can speak for a custom endpoint.
 const PROVIDER_APIS: [&str; 9] = [
     "openai-completions",
     "openai-responses",
@@ -4888,7 +4899,9 @@ enum SettingsSelect {
     SubagentAccess,
     /// The session's active model (Settings → Providers & models).
     ActiveModel,
-    /// The Models page's provider scope filter.
+    ProviderApi,
+    ProviderModelApi,
+    ProviderThinking(&'static str),
     /// The session-retention action and threshold (Settings → Privacy).
     RetentionMode,
     RetentionDays,
@@ -4929,6 +4942,7 @@ mod provider_accounts;
 mod remote_hosts_ui;
 mod repo_star;
 mod right_dock_ui;
+mod side_chat_ui;
 mod remote_providers_ui;
 mod remote_git_ui;
 mod remote_sessions_ui;

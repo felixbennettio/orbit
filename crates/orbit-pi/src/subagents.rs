@@ -12,7 +12,7 @@
 //! Lenient like [`crate::workflow`] and [`crate::access`]: a missing, partial
 //! or corrupt file falls back to the strict defaults, never to "unlimited".
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 
@@ -56,6 +56,19 @@ impl Default for Config {
             disabled: Vec::new(),
         }
     }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ModelOverrides {
+    pub enabled: bool,
+    pub allowed_models: BTreeSet<String>,
+}
+
+pub(crate) fn is_exact_model_id(id: &str) -> bool {
+    id.trim() == id
+        && id
+            .split_once('/')
+            .is_some_and(|(provider, model)| !provider.is_empty() && !model.is_empty())
 }
 
 impl Config {
@@ -102,27 +115,45 @@ impl Config {
         entry["access"] = json!(access.map_or("inherit", AccessMode::as_wire));
     }
 
-    /// Whether the profile opts in to a per-task model when it has no file pin.
-    pub(crate) fn parent_chooses_model(&self, name: &str) -> bool {
-        self.agents
-            .get(name)
-            .and_then(|entry| entry.get("modelMode"))
-            .and_then(Value::as_str)
-            == Some("parent-chooses")
+    /// Legacy Parent chooses profiles keep their opt-in, with no models selected.
+    pub(crate) fn model_overrides(&self, name: &str) -> ModelOverrides {
+        let Some(entry) = self.agents.get(name) else {
+            return ModelOverrides::default();
+        };
+        let Some(enabled) = entry.get("allowParentModelOverride") else {
+            return ModelOverrides {
+                enabled: entry.get("modelMode").and_then(Value::as_str) == Some("parent-chooses"),
+                ..ModelOverrides::default()
+            };
+        };
+        ModelOverrides {
+            enabled: enabled.as_bool() == Some(true),
+            allowed_models: entry
+                .get("allowedModels")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+                .filter(|id| is_exact_model_id(id))
+                .map(str::to_string)
+                .collect(),
+        }
     }
 
-    pub(crate) fn set_parent_chooses_model(&mut self, name: &str, enabled: bool) {
-        if enabled {
-            let entry = self
-                .agents
-                .entry(name.to_string())
-                .or_insert_with(|| json!({}));
-            if !entry.is_object() {
-                *entry = json!({});
+    pub(crate) fn set_model_overrides(&mut self, name: &str, policy: &ModelOverrides) {
+        let entry = self
+            .agents
+            .entry(name.to_string())
+            .or_insert_with(|| json!({}));
+        if !entry.is_object() {
+            *entry = json!({});
+        }
+        if let Some(object) = entry.as_object_mut() {
+            if object.get("modelMode").and_then(Value::as_str) == Some("parent-chooses") {
+                object.remove("modelMode");
             }
-            entry["modelMode"] = json!("parent-chooses");
-        } else if let Some(entry) = self.agents.get_mut(name).and_then(Value::as_object_mut) {
-            entry.remove("modelMode");
+            object.insert("allowParentModelOverride".into(), json!(policy.enabled));
+            object.insert("allowedModels".into(), json!(policy.allowed_models));
         }
     }
 
@@ -457,21 +488,29 @@ mod tests {
     }
 
     #[test]
-    fn parent_model_choice_round_trips_without_changing_other_profile_settings() {
+    fn model_overrides_migrate_and_round_trip_without_changing_other_profile_settings() {
         let mut config = Config::from_value(&json!({
-            "agents": { "scout": { "access": "inherit", "mode": "ask", "foreign": true } }
+            "agents": { "scout": {
+                "access": "inherit", "mode": "ask", "foreign": true,
+                "modelMode": "parent-chooses", "allowedModels": ["example/old-model"]
+            } }
         }));
-        assert!(!config.parent_chooses_model("scout"));
-        config.set_parent_chooses_model("scout", true);
+        let mut policy = config.model_overrides("scout");
+        assert!(policy.enabled);
+        assert!(policy.allowed_models.is_empty());
+        policy.allowed_models.insert("example/org/model".into());
+        config.set_model_overrides("scout", &policy);
         config.rename_agent("scout", "scout-copy");
         let mut config = Config::from_value(&config.to_value());
-        assert!(config.parent_chooses_model("scout-copy"));
-        config.set_parent_chooses_model("scout-copy", false);
-        assert!(!config.parent_chooses_model("scout-copy"));
+        assert_eq!(config.model_overrides("scout-copy"), policy);
+        policy.enabled = false;
+        config.set_model_overrides("scout-copy", &policy);
+        assert_eq!(config.model_overrides("scout-copy"), policy);
         assert_eq!(
             config.to_value()["agents"]["scout-copy"],
             json!({
-                "access": "inherit", "mode": "ask", "foreign": true
+                "access": "inherit", "mode": "ask", "foreign": true,
+                "allowParentModelOverride": false, "allowedModels": ["example/org/model"]
             })
         );
     }

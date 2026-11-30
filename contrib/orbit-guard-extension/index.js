@@ -174,7 +174,7 @@ function effectivePolicy({ sessionId, profileAccess = "inherit", remote, agent, 
 
 function canSendEvidence(userRequest, input) {
   const sensitiveKey = /(?:password|passwd|secret|token|credentials?|authorization|api.?key|private.?key|base64|image.?data)/i;
-  const sensitiveText = /(?:data:image\/|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+\S|\b(?:password|passwd|secret|token|api[_-]?key)\s*[:=]|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{8}|:\/\/[^\s/:@]+:[^\s/@]+@)/i;
+  const sensitiveText = /(?:data:image\/|-----BEGIN [A-Z ]*PRIVATE KEY-----|\b(?:Bearer|Basic)\s+\S|(?:\b|_)(?:password|passwd|secret|token|credentials?|authorization|api[_-]?key|private[_-]?key)\s*[:=]|--(?:password|passwd|secret|token|credentials?|authorization|api[_-]?key|private[_-]?key)\s+\S|\b(?:sk-|gh[pousr]_|github_pat_|xox[baprs]-)[\w-]{8}|:\/\/[^\s/:@]+:[^\s/@]+@)/i;
   const secretNames = Object.keys(process.env).filter((key) => key.startsWith("MCP_") || sensitiveKey.test(key));
   try {
     const configured = JSON.parse(process.env.ORBIT_MCP_SECRET_NAMES ?? "[]");
@@ -284,7 +284,7 @@ async function relay(directory, request, signal) {
 
 const AUDIT_REASONS = new Set([
   "allow", "reviewer", "reviewer_ask", "reviewer_reason_missing", "reviewer_reason_hidden",
-  "explicit_ask", "child_manual", "missing_model", "unsupported_model", "missing_auth", "timeout", "ineligible",
+  "explicit_ask", "child_manual", "different_workspace", "missing_model", "unsupported_model", "missing_auth", "timeout", "ineligible",
   "image_input", "image_only", "evidence_too_large", "review_failed", "review_superseded",
 ]);
 
@@ -294,19 +294,36 @@ function auditModel({ provider, id }) {
   return identifier(provider) && identifier(id) ? { provider, id } : undefined;
 }
 
+function auditCommand(input) {
+  // Prefer the same argument as the permission matcher, retaining even an
+  // empty or whitespace-only command when no nonempty argument was supplied.
+  const commands = [input?.command, input?.cmd, input?.script].filter((value) => typeof value === "string");
+  return commands.find((command) => command.trim() !== "") ?? commands[0];
+}
+
+function humanDecision(choice) {
+  if (choice === OPTION_ALLOW_ONCE) return "allow_once";
+  if (choice === OPTION_ALWAYS_ALLOW) return "always_allow";
+  if (choice === OPTION_DENY) return "deny";
+  return undefined;
+}
+
 export default function activate(pi) {
-  function recordApproval(ctx, sessionId, tool, child, disposition, reason, model, choice) {
-    if (!sessionId || sessionIdentity(ctx) !== sessionId) return;
-    const human = choice === OPTION_ALLOW_ONCE ? "allow_once"
-      : choice === OPTION_ALWAYS_ALLOW ? "always_allow"
-      : choice === OPTION_DENY ? "deny" : undefined;
-    try {
-      pi.appendEntry?.("orbit:approval-history", {
-        version: 1, sessionId, timestamp: new Date().toISOString(), family: classify(tool),
-        child, disposition, reason: AUDIT_REASONS.has(reason) ? reason : "manual",
-        ...(model && { model }), ...(human && { human }),
-      });
-    } catch { /* A persistence failure cannot change the approval decision. */ }
+  function approvalAudit(ctx, sessionId, tool, input, child) {
+    const family = classify(tool);
+    const command = family === "exec" ? auditCommand(input) : undefined;
+    let approvalId;
+    return (disposition, reason, review, human) => {
+      if (!sessionId || sessionIdentity(ctx) !== sessionId) return;
+      try {
+        approvalId ??= randomUUID();
+        pi.appendEntry?.("orbit:approval-history", {
+          version: 1, approvalId, sessionId, timestamp: new Date().toISOString(), family,
+          child, disposition, reason: AUDIT_REASONS.has(reason) ? reason : "manual",
+          ...review, ...(human && { human }), ...(command !== undefined && { command }),
+        });
+      } catch { /* A persistence failure cannot change the approval decision. */ }
+    };
   }
 
   // Pi 1.7 forwards the input transform's images array by identity to the
@@ -405,13 +422,13 @@ export default function activate(pi) {
     }
   }
 
-  async function resolveApproval(ctx, tool, input, signal, policy, canReview, manualFallback = null) {
+  async function resolveApproval(ctx, tool, input, signal, policy, canReview, manualFallback = null, ineligibleReason = "ineligible") {
     let current = policy();
     if (current.block || current.decision === "allow" || signal?.aborted) return { current };
     const manualReason = () => current.explicitAsk ? { code: "explicit_ask" }
-      : current.mode === "auto-review" && !canReview() ? { code: "ineligible" } : null;
+      : current.mode === "auto-review" && !canReview() ? { code: ineligibleReason } : null;
     let reason = manualReason();
-    let reviewModel;
+    let review;
     if (current.mode === "auto-review" && !reason) {
       const reviewer = readReviewer();
       const evidence = evidenceFor(ctx);
@@ -419,21 +436,24 @@ export default function activate(pi) {
       else if (!evidence.entryId) reason = evidence;
       else {
         const outcome = await reviewOnce(ctx, reviewer, tool, input, evidence, signal, (model) => {
-          reviewModel = auditModel(model);
+          review = { model: auditModel(model) };
         });
+        // Only successful completion's visible text reaches the audit.
+        if (review) review.opinion = outcome.code === "allow" ? "ALLOW" : outcome.reason;
         current = policy();
-        if (current.block || current.decision === "allow" || signal?.aborted) return { current, reviewModel };
+        if (current.block || current.decision === "allow" || signal?.aborted) return { current, review };
         const latest = readReviewer();
         const skipReason = manualReason();
         const currentEvidence = evidenceFor(ctx);
         const samePolicy = current.mode === "auto-review" && !skipReason
           && latest?.provider === reviewer.provider && latest?.id === reviewer.id
           && currentEvidence.entryId === evidence.entryId && currentEvidence.message === evidence.message;
-        if (samePolicy && outcome.code === "allow") return { current, approved: reviewer, reviewModel };
+        if (samePolicy && outcome.code === "allow") return { current, approved: reviewer, review };
+        if (review && !samePolicy) review.reviewSuperseded = true;
         reason = samePolicy ? outcome : skipReason ?? { code: "ineligible" };
       }
     }
-    return { current, reason: reason ?? manualFallback, reviewModel };
+    return { current, reason: reason ?? manualFallback, review };
   }
 
   pi.events?.on(RELAY_EVENT, ({ request, ctx, signal, resolve, agent, accept, delegation }) => {
@@ -459,28 +479,33 @@ export default function activate(pi) {
       // A private child relay supplies only the proposed tool call. Session,
       // workflow mode and ceiling come from the parent's delegation closure.
       if (parentOnlyTool(tool) || (delegation && !ceilingAllows(delegation.ceiling, tool)) || !build()) return null;
-      const audit = (disposition, reason, model, choice) => {
-        recordApproval(ctx, delegation?.sessionId, tool, true, disposition, reason, model, choice);
-      };
-      const { current, approved, reason, reviewModel } = await resolveApproval(ctx, tool, input, activeSignal, policy, canReview, { code: "child_manual" });
+      const audit = approvalAudit(ctx, delegation?.sessionId, tool, input, true);
+      const ineligibleReason = sameSession() && delegation.sameWorkspace === false
+        ? "different_workspace" : "ineligible";
+      const { current, approved, reason, review } = await resolveApproval(
+        ctx, tool, input, activeSignal, policy, canReview, { code: "child_manual" }, ineligibleReason,
+      );
       const blocked = activeSignal.aborted || current.block || !build();
-      if (reviewModel && (blocked || current.decision === "allow")) {
-        audit("superseded", "review_superseded", reviewModel);
+      if (review && (blocked || current.decision === "allow")) {
+        audit("superseded", "review_superseded", review);
       }
       if (blocked) return null;
       if (approved) {
-        audit("auto_allowed", "allow", reviewModel);
+        audit("auto_allowed", "allow", review);
         return { decision: RELAY_ALLOW_REVIEW, provider: approved.provider, id: approved.id };
       }
       if (current.decision === "allow") return { decision: RELAY_ALLOW_POLICY };
       const restriction = current.missingMode ? "Parent session access mode is unavailable. "
         : current.mode === "supervised" && !current.explicitAsk ? "Supervised access. "
         : current.mode === "auto-accept-edits" && !current.explicitAsk ? "Auto-accept edits requires approval for this tool. " : "";
+      const options = confirmOptions(tool).filter((option) => option !== OPTION_ALWAYS_ALLOW);
+      audit("pending", reason?.code, review);
       const choice = await ask(ctx, formatTitle(tool, `${agent} · ${restriction}${summarize(tool, input)}`, reason),
-        confirmOptions(tool).filter((option) => option !== OPTION_ALWAYS_ALLOW), activeSignal, true);
-      audit("manual", reason?.code, reviewModel, choice);
-      if (activeSignal.aborted || policy().block || !build()) return null;
-      return choice;
+        options, activeSignal, true);
+      const human = options.includes(choice) ? humanDecision(choice) : undefined;
+      const superseded = !activeSignal.aborted && (policy().block || !build());
+      audit(superseded ? "superseded" : human ? "manual" : "cancelled", reason?.code, review, human);
+      return activeSignal.aborted || superseded ? null : choice;
     }).then(resolve, () => resolve(null));
   });
 
@@ -522,25 +547,26 @@ export default function activate(pi) {
       if (signal?.aborted) return cancelled;
       const canReview = () => !child && !remote && !process.env.ORBIT_REMOTE_SESSION
         && sessionIdentity(ctx) === sessionId && reviewInBuild(ctx, sessionId);
-      const { current, approved, reason, reviewModel } = child ? { current: policy() }
+      const audit = child ? null : approvalAudit(ctx, sessionId, tool, event.input, false);
+      const { current, approved, reason, review } = child ? { current: policy() }
         : await resolveApproval(ctx, tool, event.input, signal, policy, canReview);
-      if (!child) {
-        if (approved && !signal?.aborted) recordApproval(ctx, sessionId, tool, false, "auto_allowed", "allow", reviewModel);
-        else if (reviewModel && (signal?.aborted || current.block || current.decision === "allow")) {
-          recordApproval(ctx, sessionId, tool, false, "superseded", "review_superseded", reviewModel);
-        }
+      if (approved && !signal?.aborted) audit?.("auto_allowed", "allow", review);
+      else if (review && (signal?.aborted || current.block || current.decision === "allow")) {
+        audit?.("superseded", "review_superseded", review);
       }
       if (signal?.aborted) return cancelled;
       if (current.block) return { block: true, reason: current.block };
       if (approved || current.decision === "allow") return;
 
+      const options = confirmOptions(tool).filter((option) => (current.grantFile && !current.explicitAsk) || option !== OPTION_ALWAYS_ALLOW);
+      audit?.("pending", reason?.code, review);
       const choice = child
         ? await relay(relayDirectory, { phase: "ask", tool, input: event.input }, signal)
-        : await ask(ctx, formatTitle(tool, summarize(tool, event.input), reason),
-          confirmOptions(tool).filter((option) => (current.grantFile && !current.explicitAsk) || option !== OPTION_ALWAYS_ALLOW), signal, true);
-      if (!child) recordApproval(ctx, sessionId, tool, false, "manual", reason?.code, reviewModel, choice);
-      if (signal?.aborted) return cancelled;
-      const latest = policy();
+        : await ask(ctx, formatTitle(tool, summarize(tool, event.input), reason), options, signal, true);
+      const latest = signal?.aborted ? null : policy();
+      const human = options.includes(choice) ? humanDecision(choice) : undefined;
+      audit?.(latest?.block ? "superseded" : human ? "manual" : "cancelled", reason?.code, review, human);
+      if (!latest) return cancelled;
       if (latest.block) return { block: true, reason: latest.block };
       if (!child && choice === OPTION_ALWAYS_ALLOW && current.grantFile && !current.explicitAsk && grantable(tool)) {
         if (latest.mode === current.mode && !latest.explicitAsk) addToAllowlist(current.mode, tool, current.grantFile);

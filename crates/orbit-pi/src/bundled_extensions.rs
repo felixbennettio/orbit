@@ -127,7 +127,7 @@ const SUBAGENTS_FILES: &[(&str, &str)] = &[
 ];
 
 /// The bundled extensions materialized on disk, kept for the process lifetime.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct BundledExtensions {
     /// The quota bridge's `index.js`; `None` when it could not be written
     /// (quota then depends on the `quota.*` RPC, as before).
@@ -231,6 +231,43 @@ impl BundledExtensions {
         routes: &str,
         approve_project: bool,
     ) -> anyhow::Result<PiClient> {
+        let args = if apply_default {
+            SessionDefault::load().cli_args()
+        } else {
+            Vec::new()
+        };
+        self.spawn_local(workspace, None, env, routes, &args, approve_project)
+    }
+
+    /// Side Chat uses Pi's cwd-filtered resume in a separate session store.
+    pub(crate) fn spawn_side_chat(
+        &self,
+        workspace: &Path,
+        session_dir: &Path,
+        env: &[(String, String)],
+        routes: &str,
+        approve_project: bool,
+    ) -> anyhow::Result<PiClient> {
+        anyhow::ensure!(self.guard().is_some(), "the Orbit access guard is unavailable");
+        self.spawn_local(
+            workspace,
+            Some(session_dir),
+            env,
+            routes,
+            &["--continue".into()],
+            approve_project,
+        )
+    }
+
+    fn spawn_local(
+        &self,
+        workspace: &Path,
+        session_dir: Option<&Path>,
+        env: &[(String, String)],
+        routes: &str,
+        args: &[String],
+        approve_project: bool,
+    ) -> anyhow::Result<PiClient> {
         // A `pi update` can restore the pristine RPC bundle while Orbit is
         // running; re-check before every spawn so a session switch or Runtime
         // restart still gets custom UI, quota, and auth. The unchanged fast
@@ -240,11 +277,6 @@ impl BundledExtensions {
             crate::rpc_patches::ensure_auth_profile_routing(routes, false)
                 .map_err(anyhow::Error::msg)?;
         }
-        let args = if apply_default {
-            SessionDefault::load().cli_args()
-        } else {
-            Vec::new()
-        };
         let extensions = self.extension_paths();
         let bundled = self.guardrails_json();
         // The extension sees names only, never values: cross-workspace
@@ -271,10 +303,10 @@ impl BundledExtensions {
         }
         PiClient::spawn_with_extensions_and_env_and_args(
             workspace,
-            None,
+            session_dir,
             &extensions,
             &env_refs,
-            &args,
+            args,
             approve_project,
         )
     }

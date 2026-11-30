@@ -229,18 +229,137 @@ test("approval history persists the invoked reviewer and observed human decision
   selectResult = undefined;
   await pi.fire("tool_call", sampleEdit, manual.ctx);
 
-  assert.equal(pi.entries.length, 3);
+  const settled = pi.entries.filter(({ data }) => data.disposition !== "pending");
+  assert.equal(settled.length, 3);
   for (const { customType, data } of pi.entries) {
     assert.equal(customType, "orbit:approval-history");
     assert.equal(data.sessionId, "session-a");
     assert.equal(new Date(data.timestamp).toISOString(), data.timestamp);
     assert.deepEqual(data.model, { provider: "test-provider", id: "review-model" });
     assert.equal(data.family, "edit");
-    assert.doesNotMatch(JSON.stringify(data), /example\.txt|closer inspection|Edit the example file|session-model/);
+    assert.doesNotMatch(JSON.stringify(data), /example\.txt|Edit the example file|session-model/);
   }
-  assert.deepEqual(pi.entries.map(({ data }) => [data.disposition, data.reason, data.human]), [
-    ["auto_allowed", "allow", undefined], ["manual", "reviewer", "deny"], ["manual", "reviewer", undefined],
+  assert.deepEqual(settled.map(({ data }) => [data.disposition, data.reason, data.human, data.opinion]), [
+    ["auto_allowed", "allow", undefined, "ALLOW"],
+    ["manual", "reviewer", "deny", "ASK: Requires closer inspection."],
+    ["cancelled", "reviewer", undefined, "ASK: Requires closer inspection."],
   ]);
+});
+
+test("approval history preserves full shell payloads across manual and model decisions", async () => {
+  const pi = fakePi();
+  activate(pi);
+  const command = `  printf '%s\\n' 'a  b'\n\n\tprintf '%s' '${"界".repeat(260)}'  \n`;
+  const event = { toolName: "bash", input: { command } };
+  setMode("supervised");
+  selectResult = OPTION_DENY;
+  assert.equal((await pi.fire("tool_call", event, fakeCtx())).block, true);
+  assert.equal(lastTitle.includes("\n"), false);
+  assert.equal(pi.entries.at(-1).data.disposition, "manual");
+  assert.equal(pi.entries.at(-1).data.human, "deny");
+  const reviewed = reviewContext(pi);
+  setReview(reviewed.model);
+  setMode("auto-review");
+  await pi.fire("tool_call", event, reviewed.ctx);
+  assert.equal(pi.entries.at(-1).data.disposition, "auto_allowed");
+  for (const { data } of pi.entries) {
+    assert.equal(data.family, "exec");
+    assert.equal(JSON.parse(JSON.stringify(data)).command, command);
+    assert.equal(data.commandOmitted, undefined);
+  }
+  setMode("supervised");
+  const oversized = `echo '${"a".repeat(25_000)}'`;
+  await pi.fire("tool_call", { toolName: "bash", input: { command: oversized } }, fakeCtx());
+  assert.equal(pi.entries.at(-1).data.command, oversized);
+});
+
+test("approval history records only the exact shell command even when reviewer evidence is withheld", async (t) => {
+  const pi = fakePi();
+  activate(pi);
+  setMode("supervised");
+  const secret = "fixture-configured-value";
+  const priorNames = process.env.ORBIT_MCP_SECRET_NAMES;
+  process.env.ORBIT_MCP_SECRET_NAMES = '["ORBIT_AUDIT_FIXTURE"]';
+  process.env.ORBIT_AUDIT_FIXTURE = secret;
+  t.after(() => {
+    if (priorNames === undefined) delete process.env.ORBIT_MCP_SECRET_NAMES;
+    else process.env.ORBIT_MCP_SECRET_NAMES = priorNames;
+    delete process.env.ORBIT_AUDIT_FIXTURE;
+  });
+  const { ctx, model, calls } = reviewContext(pi);
+  setMode("auto-review");
+  setReview(model);
+  for (const value of [
+    { command: "printf '%s' 'Authorization: Bearer fixture-private-value'" },
+    { command: "APP_TOKEN=fixture-private-value ./example" },
+    { command: "example --password 'fixture-private-value'" },
+    { command: `printf '%s' '${secret}'` },
+    { command: "echo harmless", credentials: "fixture-private-value", output: "discard me" },
+  ]) {
+    await pi.fire("tool_call", { toolName: "bash", input: value, output: "discard me" }, ctx);
+    const { data } = pi.entries.at(-1);
+    assert.equal(data.commandOmitted, undefined);
+    assert.equal(data.command, value.command);
+    assert.equal(data.reason, "ineligible");
+    assert.doesNotMatch(JSON.stringify(data), /discard me|"credentials"/);
+  }
+  assert.equal(calls.length, 0);
+  await pi.fire("tool_call", { toolName: "custom", input: { command: "echo harmless" } }, fakeCtx());
+  assert.equal(pi.entries.at(-1).data.command, undefined);
+  assert.equal(pi.entries.at(-1).data.commandOmitted, undefined);
+});
+
+test("relayed approval history records exact commands and actual parent choices", async () => {
+  const parent = { ...fakePi(), events: new EventEmitter() };
+  activate(parent);
+  const { ctx, model } = reviewContext(parent);
+  const delegation = {
+    sessionId: "session-a", access: "inherit", workflowMode: "build", ceiling: "exec", sameWorkspace: true, userEntryId: "user-current",
+  };
+  const approve = (input) => new Promise((resolve) => parent.events.emit("orbit:child-approval", {
+    request: { phase: "ask", tool: "shell", input },
+    ctx, signal: new AbortController().signal, resolve, accept() {}, agent: "worker", delegation,
+  }));
+  const script = "  echo relay\n\techo again  ";
+  setMode("supervised");
+  await approve({ script });
+  setMode("auto-review");
+  setReview(model);
+  assert.equal((await approve({ script })).decision, "orbit:allow-by-review");
+  const command = "echo 'https://test:fixture-password@example.invalid'";
+  await approve({ cmd: command });
+  const settled = parent.entries.filter(({ data }) => data.disposition !== "pending");
+  assert.deepEqual(settled.map(({ data }) => [data.child, data.disposition, data.command, data.human]), [
+    [true, "manual", script, "allow_once"],
+    [true, "auto_allowed", script, undefined],
+    [true, "manual", command, "allow_once"],
+  ]);
+});
+
+test("history links the pending request to its actual choice when policy supersedes it", async () => {
+  const pi = fakePi();
+  activate(pi);
+  setMode("auto-review");
+  const { ctx, model } = reviewContext(pi, { verdict: "ASK: Check the scope." });
+  setReview(model);
+  let duringPrompt;
+  ctx.ui.select = async () => {
+    duringPrompt = pi.entries.at(-1).data;
+    fs.writeFileSync(path.join(home, ".orbit-pi", "access-rules.json"), JSON.stringify({
+      rules: [{ scope: "all", target: "exec", pattern: "", action: "deny" }],
+    }));
+    return OPTION_ALLOW_ONCE;
+  };
+  assert.equal((await pi.fire("tool_call", sampleCommand, ctx)).block, true);
+  const [pending, final] = pi.entries.map(({ data }) => data);
+  assert.equal(duringPrompt, pending);
+  assert.equal(pending.disposition, "pending");
+  assert.equal(pending.human, undefined);
+  assert.ok(pending.approvalId);
+  assert.equal(final.approvalId, pending.approvalId);
+  assert.equal(final.disposition, "superseded");
+  assert.equal(final.human, "allow_once");
+  assert.equal(final.opinion, "ASK: Check the scope.");
 });
 
 test("Auto Review allows verified inspection and reviews changes and unknown tools", async () => {
@@ -631,6 +750,10 @@ test("trusted relay uses live Full access, explains missing modes, and reviews i
   assert.deepEqual(approvalReason(), {
     code: "reviewer", reason: "ASK destructive: This could overwrite valuable data.",
   });
+  await approve(sampleEdit, { ...delegation, sameWorkspace: false });
+  assert.equal(calls.length, 1);
+  assert.deepEqual(approvalReason(), { code: "different_workspace" });
+  assert.equal(parent.entries.at(-1).data.reason, "different_workspace");
   await approve(sampleEdit, { ...delegation, userEntryId: "old-turn" });
   assert.equal(calls.length, 1);
   const auditBeforeStaleRelay = parent.entries.length;
@@ -642,13 +765,13 @@ test("trusted relay uses live Full access, explains missing modes, and reviews i
   await approve(sampleEdit);
   assert.deepEqual(approvalReason(), { code: "explicit_ask" });
   assert.equal(calls.length, 1);
-  const reviewed = parent.entries.find(({ data }) => data.reason === "reviewer")?.data;
+  const reviewed = parent.entries.find(({ data }) => data.disposition === "manual" && data.reason === "reviewer")?.data;
   assert.deepEqual(reviewed?.model, { provider: model.provider, id: model.id });
   assert.equal(reviewed?.sessionId, "session-a");
   assert.equal(reviewed?.child, true);
   assert.equal(reviewed?.human, "allow_once");
   assert.equal(reviewed?.category, undefined);
-  assert.doesNotMatch(JSON.stringify(reviewed), /overwrite valuable data/);
+  assert.equal(reviewed?.opinion, "ASK destructive: This could overwrite valuable data.");
 });
 
 test("a relayed reviewer approval is single-call and cannot override an intervening Ask rule", async (t) => {
@@ -807,7 +930,7 @@ test("explicit Ask and Deny stay authoritative", async () => {
   assert.deepEqual(approvalReason(), { code: "explicit_ask" });
 });
 
-test("completed reviewer text reaches manual approval verbatim and stays out of history", async () => {
+test("completed reviewer text reaches manual approval and history verbatim", async () => {
   const pi = fakePi();
   activate(pi);
   setMode("auto-review");
@@ -831,7 +954,8 @@ test("completed reviewer text reaches manual approval verbatim and stays out of 
   assert.equal(data.disposition, "manual");
   assert.equal(data.reason, "reviewer");
   assert.equal(data.human, "deny");
-  assert.doesNotMatch(JSON.stringify(data), /example file|sk-example|hidden reviewer reasoning|internal provider error|category/);
+  assert.equal(data.opinion, first + last);
+  assert.doesNotMatch(JSON.stringify(data), /hidden reviewer reasoning|internal provider error|category/);
 });
 
 test("only a verbatim ALLOW can authorize a completed review", async () => {
@@ -866,6 +990,8 @@ test("indeterminate, incomplete, and failed reviews fall back to manual approval
     assert.equal(calls.length, 1);
     assert.deepEqual(approvalReason(), { code });
     assert.doesNotMatch(lastTitle, /provider error/i);
+    assert.equal(pi.entries.at(-1).data.opinion, undefined);
+    assert.doesNotMatch(JSON.stringify(pi.entries.at(-1)), /provider error/i);
   }
   const { ctx, calls, model } = reviewContext(pi);
   for (const [saved, code] of [[null, "missing_model"], [{ provider: "test-provider", id: "removed" }, "missing_model"], [model, "missing_auth"]]) {
