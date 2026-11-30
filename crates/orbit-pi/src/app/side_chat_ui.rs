@@ -225,13 +225,13 @@ impl SideChat {
     }
 
     fn submit_as(&mut self, lane: Option<SendMode>, cx: &mut Context<OrbitApp>) {
-        if self.loading || self.approval.is_some() {
+        if self.loading || self.approval.is_some() || self.client.is_none() {
             return;
         }
-        let Some(client) = self.client.clone() else {
+        let Some((message, images)) = self.build_payload(cx) else {
             return;
         };
-        let Some((message, images)) = self.build_payload(cx) else {
+        let Some(client) = &self.client else {
             return;
         };
         let result = if self.busy {
@@ -906,7 +906,7 @@ impl OrbitApp {
             .id("side-chat-approval-bar")
             .w_full()
             .min_w_0()
-            .p(DynamicSpacing::Base10.px(&theme))
+            .p(DynamicSpacing::Base08.px(&theme))
             .floating_card_surface(&theme, theme.accent.opacity(0.3), theme.surface_elevated)
             .flex()
             .flex_col()
@@ -1283,6 +1283,7 @@ impl OrbitApp {
         let mut list = div().w_full().flex().flex_col();
         for (ix, level) in levels.iter().enumerate() {
             let selected = level == &chat.thinking_label;
+            let label = thinking_display(level);
             let level = level.clone();
             let target = workspace.to_owned();
             let entry = picker_entry(
@@ -1306,7 +1307,7 @@ impl OrbitApp {
                     }
                 }),
             )
-            .child(thinking_display(&level));
+            .child(label);
             if selected {
                 list = list.child(entry);
             } else {
@@ -1394,8 +1395,8 @@ impl OrbitApp {
                         ),
                         att.name.clone(),
                     )
-                    .remove(
-                        ElementId::NamedInteger("side-chat-image-rm".into(), ix as u64),
+                    .on_remove(
+                        tr!("composer.remove_attachment"),
                         move |_, _, cx| {
                             cx.stop_propagation();
                             let _ = weak.update(cx, |app, cx| {
@@ -1424,8 +1425,8 @@ impl OrbitApp {
                         ),
                         file.name.clone(),
                     )
-                    .remove(
-                        ElementId::NamedInteger("side-chat-file-rm".into(), ix as u64),
+                    .on_remove(
+                        tr!("composer.remove_attachment"),
                         move |_, _, cx| {
                             cx.stop_propagation();
                             let _ = weak.update(cx, |app, cx| {
@@ -1637,7 +1638,8 @@ impl OrbitApp {
                 Button::new("side-chat-connecting", ButtonVariant::Secondary)
                     .size(ButtonSize::Medium)
                     .label(tr!("status.connecting"))
-                    .disabled(true),
+                    .disabled(true)
+                    .render(&theme),
             );
         } else if chat.client.is_none() {
             let reconnect_target = target.clone();

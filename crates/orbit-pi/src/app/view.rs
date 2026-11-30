@@ -4234,7 +4234,7 @@ impl OrbitApp {
             })
     }
 
-    fn local_toolbar_unavailable(&self) -> Option<String> {
+    pub(super) fn local_toolbar_unavailable(&self) -> Option<String> {
         self.remote_host_name()
             .map(|host| tr!("remote.surface_unavailable", host = host))
             .or_else(|| {

@@ -281,10 +281,11 @@ fn provider_models_disclose_on_demand_and_on_a_model_search(cx: &mut gpui::TestA
             cx.notify();
         });
     });
+    let drawn = app.clone();
     let _ = closed.draw(
         gpui::point(gpui::px(0.), gpui::px(0.)),
         gpui::size(gpui::px(1400.), gpui::px(3000.)),
-        move |_, _| app.clone(),
+        move |_, _| drawn,
     );
     assert!(
         closed.debug_bounds("provider-models-anthropic").is_none(),
@@ -295,10 +296,11 @@ fn provider_models_disclose_on_demand_and_on_a_model_search(cx: &mut gpui::TestA
             app.toggle_provider_models("anthropic".into(), false, cx);
         });
     });
+    let drawn = app;
     let _ = closed.draw(
         gpui::point(gpui::px(0.), gpui::px(0.)),
         gpui::size(gpui::px(1400.), gpui::px(3000.)),
-        move |_, _| app.clone(),
+        move |_, _| drawn,
     );
     assert!(
         closed
