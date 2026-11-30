@@ -959,6 +959,7 @@ impl std::fmt::Debug for ListItem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Unmeasured { .. } => write!(f, "Unrendered"),
+            Self::Stale { size, .. } => f.debug_struct("Stale").field("size", size).finish(),
             Self::Measured { size, .. } => f.debug_struct("Rendered").field("size", size).finish(),
         }
     }
