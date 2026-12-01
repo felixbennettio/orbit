@@ -640,8 +640,8 @@ mod tests {
         cx: &mut gpui::TestAppContext,
     ) {
         use gpui::{
-            point, px, AppContext, Context, Modifiers, Render, ScrollDelta, ScrollHandle,
-            ScrollWheelEvent, Window,
+            point, px, Context, Modifiers, Render, ScrollDelta, ScrollHandle, ScrollWheelEvent,
+            Window,
         };
 
         struct ScrollProbe {
@@ -652,7 +652,8 @@ mod tests {
             fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
                 div()
                     .id("outer-scroll")
-                    .size(gpui::size(px(300.), px(200.)))
+                    .w(px(300.))
+                    .h(px(200.))
                     .overflow_y_scroll()
                     .track_scroll(&self.outer)
                     .child(

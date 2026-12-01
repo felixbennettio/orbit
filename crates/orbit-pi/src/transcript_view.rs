@@ -14220,6 +14220,7 @@ mod tests {
             summary_files: None,
             summary_turn: None,
             history_cards: Vec::new(),
+            suppress_trailing_error: false,
             summary_finished_at: None,
             summary_usage: None,
             review_changes: None,
