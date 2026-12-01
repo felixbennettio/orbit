@@ -36,6 +36,8 @@ pub(super) struct ApprovalRecord {
     pub(super) approval_id: Option<String>,
     pub(super) timestamp: String,
     pub(super) family: Target,
+    pub(super) tool: Option<String>,
+    pub(super) agent: Option<String>,
     pub(super) child: bool,
     pub(super) model: Option<(String, String)>,
     pub(super) disposition: Disposition,
@@ -118,9 +120,16 @@ impl ApprovalRecord {
             (identifier(provider) && identifier(id)).then(|| (provider.to_owned(), id.to_owned()))
         });
         let family = Target::from_wire(data.get("family")?.as_str()?)?;
-        let command = if family != Target::Exec {
-            None
-        } else if data.get("commandOmitted").and_then(Value::as_bool) == Some(true) {
+        let clean_name = |key: &str| {
+            data.get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
+                .map(str::to_owned)
+        };
+        let tool = clean_name("tool");
+        let agent = clean_name("agent");
+        let command = if data.get("commandOmitted").and_then(Value::as_bool) == Some(true) {
             Some(CommandPayload::Omitted)
         } else {
             data.get("command")
@@ -136,6 +145,8 @@ impl ApprovalRecord {
             approval_id: approval_id.map(str::to_owned),
             timestamp,
             family,
+            tool,
+            agent,
             child: data.get("child")?.as_bool()?,
             model,
             disposition,
@@ -172,8 +183,13 @@ mod tests {
         assert_eq!(read(&entry), Some(CommandPayload::Text(" \t\n".into())));
         entry["data"]["commandOmitted"] = json!(true);
         assert_eq!(read(&entry), Some(CommandPayload::Omitted));
-        entry["data"]["family"] = json!("edit");
-        assert_eq!(read(&entry), None);
+        entry["data"].as_object_mut().unwrap().remove("commandOmitted");
+        entry["data"]["family"] = json!("other");
+        entry["data"]["tool"] = json!("ctx_resume");
+        entry["data"]["command"] = json!("{}");
+        let other = ApprovalRecord::read(&entry, "live").unwrap();
+        assert_eq!(other.tool.as_deref(), Some("ctx_resume"));
+        assert_eq!(other.command, Some(CommandPayload::Text("{}".into())));
     }
 
     #[test]

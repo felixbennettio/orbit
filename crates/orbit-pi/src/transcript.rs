@@ -1302,6 +1302,9 @@ pub struct Transcript {
     /// row from the moment the user hits send instead of from the first
     /// token — otherwise a slow provider looks like a dropped keystroke.
     awaiting_reply: Rc<Cell<bool>>,
+    /// Hide the duplicate trailing assistant error card while the composer's
+    /// retry-exhausted recovery banner already displays that failure.
+    suppress_trailing_error: Cell<bool>,
     /// Cached user-turn row indices, rebuilt only when the message count
     /// changes (messages only append or are rebuilt wholesale). The rail
     /// renders every frame; this keeps that O(message-count) pass off the
@@ -1365,6 +1368,7 @@ impl Transcript {
             review_turn_numbers: Vec::new(),
             review_checkpoints: HashMap::new(),
             awaiting_reply: Rc::new(Cell::new(false)),
+            suppress_trailing_error: Cell::new(false),
             user_turns: Rc::new(RefCell::new((0, Rc::new(Vec::new())))),
             est_tokens: Rc::new(RefCell::new(Vec::new())),
         }
@@ -1458,6 +1462,28 @@ impl Transcript {
 
     pub(crate) fn set_quote_handler(&self, quote_text: transcript_view::QuoteText) {
         self.text_selection.borrow_mut().quote_text = Some(quote_text);
+    }
+
+    pub(crate) fn set_suppress_trailing_error(&self, suppress: bool) {
+        if self.suppress_trailing_error.replace(suppress) != suppress {
+            let len = self.messages.borrow().len();
+            if len > 0 {
+                self.remeasure_row(len - 1);
+            }
+        }
+    }
+
+    pub(crate) fn trailing_assistant_error(&self) -> Option<String> {
+        let messages = self.messages.borrow();
+        let last = messages.last()?;
+        if !last.is_assistant() {
+            return None;
+        }
+        last.error
+            .as_deref()
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_owned)
     }
 
     /// The text of every user turn, in transcript order.
@@ -3408,6 +3434,7 @@ impl Transcript {
                 rewind,
                 regenerate,
                 export_response,
+                suppress_trailing_error: self.suppress_trailing_error.get(),
                 search_hits: search_hits.map(|hits| Rc::new(RefCell::new(hits))),
                 search_active: search_active.map(|ix| Rc::new(Cell::new(Some(ix)))),
             },

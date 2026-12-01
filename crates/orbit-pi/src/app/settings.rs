@@ -630,6 +630,11 @@ const SETTINGS_SEARCH_INDEX: &[(SettingsSection, &str, &str)] = &[
     ),
     (
         SettingsSection::Agent,
+        "settings.auto_compaction_threshold",
+        "compaction compact threshold percent context window limit",
+    ),
+    (
+        SettingsSection::Agent,
         "settings.auto_retry",
         "retry auto error transient",
     ),
@@ -6146,6 +6151,13 @@ impl OrbitApp {
             ),
             self.setting_row(
                 theme,
+                &tr!("settings.auto_compaction_threshold"),
+                Some(&tr!("settings.auto_compaction_threshold_hint")),
+                None,
+                Some(self.auto_compaction_threshold_select(theme, this.clone(), cx)),
+            ),
+            self.setting_row(
+                theme,
                 &tr!("settings.auto_retry"),
                 Some(&tr!(
                     "settings.retry_automatically_on_transient_errors_overload"
@@ -6896,7 +6908,76 @@ impl OrbitApp {
         } else {
             tr!("settings.auto_compaction_off")
         });
+        if self.auto_compaction {
+            self.maybe_auto_compact_at_threshold(cx);
+        }
         cx.notify();
+    }
+
+    fn auto_compaction_threshold_select(
+        &self,
+        theme: Theme,
+        this: Entity<OrbitApp>,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        use crate::auto_compaction::AutoCompactionThreshold;
+        let options: Vec<String> = AutoCompactionThreshold::OPTIONS
+            .iter()
+            .map(|option| match option {
+                AutoCompactionThreshold::Default => {
+                    tr!("settings.auto_compaction_threshold_default")
+                }
+                AutoCompactionThreshold::Percent(percent) => {
+                    tr!("settings.auto_compaction_threshold_percent", percent = percent)
+                }
+            })
+            .collect();
+        let selected = self.auto_compaction_threshold.index();
+        self.select_control(
+            "auto-compaction-threshold-select",
+            SettingsSelect::AutoCompactionThreshold,
+            options[selected].clone(),
+            options,
+            selected,
+            theme,
+            this,
+            cx,
+        )
+    }
+
+    pub(super) fn maybe_auto_compact_at_threshold(&mut self, cx: &mut Context<Self>) {
+        if !self.auto_compaction
+            || self.is_running()
+            || self.is_compacting
+            || self.is_stopping()
+            || self.approval.is_some()
+            || self.queue.has_pending_work()
+            || self.rewind_transition_pending(cx)
+        {
+            return;
+        }
+        let Some(usage) = self.context.as_ref() else {
+            return;
+        };
+        if let Some(percent) = self.auto_compaction_threshold.percent() {
+            if usage
+                .fraction()
+                .is_some_and(|fraction| fraction + 1e-6 < f32::from(percent) / 100.0)
+            {
+                self.last_auto_compacted_tokens = None;
+                return;
+            }
+        }
+        if self
+            .auto_compaction_threshold
+            .should_compact(usage, self.last_auto_compacted_tokens)
+        {
+            let floor = usage.tokens;
+            self.compact_now(cx);
+            if self.is_compacting {
+                self.last_auto_compacted_tokens = floor;
+            }
+        }
     }
 
     pub(super) fn toggle_auto_retry(&mut self, cx: &mut Context<Self>) {
@@ -8595,6 +8676,7 @@ impl OrbitApp {
             | SettingsSelect::WallpaperEffect
             | SettingsSelect::TitleModel
             | SettingsSelect::AgentCalls
+            | SettingsSelect::AutoCompactionThreshold
             | SettingsSelect::DefaultModel
             | SettingsSelect::DefaultThinking
             | SettingsSelect::SubagentModel
@@ -9260,6 +9342,14 @@ impl OrbitApp {
                 cx.notify();
                 return true;
             }
+            SettingsSelect::AutoCompactionThreshold => {
+                self.auto_compaction_threshold =
+                    crate::auto_compaction::AutoCompactionThreshold::from_index(ix);
+                self.auto_compaction_threshold.persist();
+                self.maybe_auto_compact_at_threshold(cx);
+                cx.notify();
+                return true;
+            }
             SettingsSelect::DefaultModel => {
                 let model = if ix == 0 {
                     None
@@ -9399,6 +9489,7 @@ impl OrbitApp {
             | SettingsSelect::WallpaperEffect
             | SettingsSelect::TitleModel
             | SettingsSelect::AgentCalls
+            | SettingsSelect::AutoCompactionThreshold
             | SettingsSelect::DefaultModel
             | SettingsSelect::DefaultThinking
             | SettingsSelect::SubagentModel

@@ -482,6 +482,13 @@ pub struct OrbitApp {
     steering_mode: String,
     /// Settings → Agent: `set_auto_compaction` value (read back from state).
     auto_compaction: bool,
+    /// Settings → Agent: percentage threshold at which Orbit triggers native
+    /// `compact` once an active session settles.
+    auto_compaction_threshold: crate::auto_compaction::AutoCompactionThreshold,
+    /// Token count at which Orbit last fired threshold compaction in the open
+    /// session, preventing repeat compaction if a post-compaction baseline
+    /// still sits above a low threshold.
+    last_auto_compacted_tokens: Option<u64>,
     /// Settings → Agent: `set_auto_retry` value. pi's `get_state` does not
     /// expose this, so it reflects the last value Orbit sent.
     auto_retry: bool,
@@ -2578,6 +2585,8 @@ impl OrbitApp {
             follow_up_mode: "one-at-a-time".into(),
             steering_mode: "one-at-a-time".into(),
             auto_compaction: true,
+            auto_compaction_threshold: crate::auto_compaction::AutoCompactionThreshold::load(),
+            last_auto_compacted_tokens: None,
             auto_retry: true,
             auto_title: crate::auto_title::AutoTitleConfig::load(),
             suggestions: crate::auto_title::AutoTitleConfig::load_suggestions(),
@@ -4892,6 +4901,8 @@ enum SettingsSelect {
     ReportModel,
     /// How agent call details open in the transcript (Settings → Agent).
     AgentCalls,
+    /// Context-window usage share that triggers auto-compaction (Settings → Agent).
+    AutoCompactionThreshold,
     /// The model new sessions start on (Settings → Agent).
     DefaultModel,
     /// The default model's thinking level (Settings → Agent).

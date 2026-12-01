@@ -45,6 +45,7 @@ mod ask;
 mod assets;
 mod attachments;
 mod auth;
+mod auto_compaction;
 mod auto_review;
 mod auto_title;
 mod backdrop;

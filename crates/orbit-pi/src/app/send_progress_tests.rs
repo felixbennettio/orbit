@@ -151,3 +151,91 @@ fn the_alternate_send_takes_the_other_lane(cx: &mut gpui::TestAppContext) {
         });
     });
 }
+
+#[gpui::test]
+fn retry_continue_sends_directly_even_with_unsent_composer_draft(cx: &mut gpui::TestAppContext) {
+    let (_fake, app, cx) = {
+        let fake = SilentPi::start("retry-continue");
+        cx.update(|cx| {
+            cx.set_global(Theme::for_id(ThemeId::Orbit));
+            cx.set_global(crate::theme::AppearancePrefs::default());
+        });
+        let (app, cx) = cx.add_window_view(|_, cx| {
+            let mut app = OrbitApp::new(cx);
+            let workspace = std::env::temp_dir();
+            let client =
+                PiClient::spawn_with_bin(fake.bin.to_str().expect("utf-8 path"), &workspace, None)
+                    .expect("spawn silent pi");
+            app.adopt_client(client);
+            app
+        });
+        (fake, app, cx)
+    };
+    app.update_in(cx, |app, window, cx| {
+        app.execution.apply_event(&orbit_rpc::Event::AgentStart);
+        app.execution.apply_event(&orbit_rpc::Event::AutoRetryEnd {
+            value: serde_json::json!({
+                "success": false,
+                "attempt": 3,
+                "finalError": "Upstream response stream timed out",
+            }),
+        });
+        app.execution
+            .apply_event(&orbit_rpc::Event::AgentSettled { aborted: false });
+        assert_eq!(
+            app.execution.retry_failure().and_then(|f| f.final_error()),
+            Some("Upstream response stream timed out")
+        );
+
+        app.input.update(cx, |input, cx| {
+            input.set_text("unsent draft stays intact", cx)
+        });
+        app.draft_retry_continuation(window, cx);
+
+        assert!(app.busy, "Continue dispatches the continuation prompt immediately");
+        assert!(app.transcript.is_awaiting_reply());
+        assert!(app.execution.retry_failure().is_none());
+        assert_eq!(
+            app.input.read(cx).text(),
+            "unsent draft stays intact",
+            "the unsent composer draft is preserved"
+        );
+    });
+}
+
+#[gpui::test]
+fn auto_compaction_threshold_fires_native_compact_when_context_reaches_selected_percent(
+    cx: &mut gpui::TestAppContext,
+) {
+    let (app, _fake) = app_with_silent_pi(cx);
+    cx.update(|cx| {
+        app.update(cx, |app, cx| {
+            app.auto_compaction = true;
+            app.auto_compaction_threshold =
+                crate::auto_compaction::AutoCompactionThreshold::Percent(80);
+            app.context = Some(orbit_rpc::ContextUsage {
+                tokens: Some(75_000),
+                context_window: 100_000,
+                percent: Some(75.0),
+            });
+            app.maybe_auto_compact_at_threshold(cx);
+            assert!(!app.is_compacting, "below 80% threshold does not compact");
+
+            app.context = Some(orbit_rpc::ContextUsage {
+                tokens: Some(81_000),
+                context_window: 100_000,
+                percent: Some(81.0),
+            });
+            app.maybe_auto_compact_at_threshold(cx);
+            assert!(app.is_compacting, "reaching 80% threshold triggers compact");
+            assert_eq!(app.last_auto_compacted_tokens, Some(81_000));
+
+            app.is_compacting = false;
+            app.maybe_auto_compact_at_threshold(cx);
+            assert!(
+                !app.is_compacting,
+                "same token floor does not re-trigger compaction in a loop"
+            );
+        });
+    });
+}

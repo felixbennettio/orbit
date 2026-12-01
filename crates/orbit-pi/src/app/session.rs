@@ -378,6 +378,64 @@ impl OrbitApp {
         cx.notify();
     }
 
+    /// Dispatch an out-of-band continuation prompt directly over RPC while
+    /// keeping the composer's unsent text, files, and images untouched.
+    pub(super) fn send_direct_prompt(&mut self, text: String, cx: &mut Context<Self>) -> bool {
+        if self.approval.is_some()
+            || self.stop_recovery.is_some()
+            || self.stop_reattach.is_some()
+            || self.rewind_transition_pending(cx)
+            || self.is_running()
+            || self.is_stopping()
+            || self.queue.has_pending_work()
+            || !self.queue.can_submit()
+        {
+            return false;
+        }
+        let text = text.trim().to_string();
+        if text.is_empty() {
+            return false;
+        }
+        self.pending_regenerate = None;
+        let Some(id) = self.send_tracked(
+            CommandBody::Prompt {
+                message: text.clone(),
+                images: None,
+                streaming_behavior: None,
+            },
+            "prompt",
+        ) else {
+            return false;
+        };
+        self.composer_is_new_task = false;
+        if let Some(cwd) = self
+            .current_workspace
+            .clone()
+            .or_else(|| std::env::current_dir().ok())
+        {
+            self.add_workspace(cwd, cx);
+        }
+        let opened = self.begin_turn(cx);
+        self.prompt_in_flight = Some(id.clone());
+        self.execution.prompt_id = Some(id);
+        self.busy = true;
+        self.execution.start();
+        self.transcript.expect_reply();
+        if self.transcript.is_empty() {
+            self.new_task_settle_gen = self.new_task_settle_gen.wrapping_add(1);
+            self.new_task_settle_at = None;
+            self.new_task_settle_pending = true;
+        }
+        let appended = self.transcript.append_user_message(&text, Vec::new());
+        if opened && !appended {
+            self.turns.cancel_begin();
+            self.turns.open = true;
+            self.push_turn_records(cx);
+        }
+        cx.notify();
+        true
+    }
+
     /// Start a new user turn. Last Turn numbers the turn here, before the
     /// user message is appended, and does not wait on a session id or a Git
     /// checkpoint. The checkpoint spawn is skipped when there is nothing to
@@ -1767,6 +1825,7 @@ impl OrbitApp {
         self.busy = false;
         self.added = 0;
         self.removed = 0;
+        self.last_auto_compacted_tokens = None;
         self.transcript = Transcript::new();
         // No client means the clock was not parked with a process. Drop it
         // either way so the outgoing session cannot leak into the next one;
@@ -3726,11 +3785,20 @@ impl OrbitApp {
                     .text_color(theme.text_muted)
                     .child(text)
             };
-            let family = record.family.label();
+            let subject = record.tool.clone().unwrap_or_else(|| record.family.label());
             let family = if record.child {
-                tr!("approval.history_child", family = family)
+                if let Some(agent) = &record.agent {
+                    format!("{agent} · {subject}")
+                } else {
+                    tr!("approval.history_child", family = subject)
+                }
             } else {
-                family
+                subject
+            };
+            let payload_heading = if record.family == crate::permissions::Target::Exec {
+                tr!("transcript.command")
+            } else {
+                tr!("mcp.arguments")
             };
             section = section.child(
                 div()
@@ -3816,7 +3884,7 @@ impl OrbitApp {
                             .p(DynamicSpacing::Base06.px(&theme))
                             .rounded(Radius::Small.px(&theme))
                             .bg(theme.surface_secondary)
-                            .child(meta(tr!("transcript.command")))
+                            .child(meta(payload_heading.clone()))
                             .child(payload)
                     })),
             );

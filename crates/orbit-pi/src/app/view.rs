@@ -1453,6 +1453,8 @@ impl Render for OrbitApp {
                                     app.attach_transcript_quote(text, cx);
                                 });
                             }));
+                        self.transcript
+                            .set_suppress_trailing_error(self.execution.retry_failure().is_some());
                         let transcript = crate::transcript_view::with_file_link_handler(
                             self.session_file_link_handler(cx),
                             || self.transcript.render(
@@ -6305,35 +6307,55 @@ impl OrbitApp {
         cx.notify();
     }
 
-    fn can_draft_retry_continuation(&self, cx: &Context<Self>) -> bool {
+    fn can_continue_after_retry_failure(&self, cx: &Context<Self>) -> bool {
+        if self.is_running()
+            || self.is_stopping()
+            || self.approval.is_some()
+            || self.stop_recovery.is_some()
+            || self.stop_reattach.is_some()
+            || self.queue.has_pending_work()
+            || !self.queue.can_submit()
+        {
+            return false;
+        }
+        if self.client.is_some() {
+            return true;
+        }
         let input = self.input.read(cx);
-        !self.is_running()
-            && !self.is_stopping()
-            && !self.queue.has_pending_work()
-            && !input.is_composing()
-            && input.text().is_empty()
-            && self.attachment_slots_used() == 0
+        !input.is_composing() && input.text().is_empty() && self.attachment_slots_used() == 0
     }
 
     pub(super) fn draft_retry_continuation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.execution.retry_failure().is_none() || !self.can_draft_retry_continuation(cx) {
+        if self.execution.retry_failure().is_none() || !self.can_continue_after_retry_failure(cx) {
+            return;
+        }
+        let prompt = tr!("view.retry_continue_prompt");
+        if self.client.is_some() {
+            if self.send_direct_prompt(prompt, cx) {
+                self.execution.dismiss_retry_failure();
+            }
             return;
         }
         self.input.update(cx, |input, cx| {
-            input.insert_at_caret(&tr!("view.retry_continue_prompt"), cx);
+            input.insert_at_caret(&prompt, cx);
         });
         self.input.read(cx).focus(window);
         cx.notify();
     }
 
     fn retry_failure_banner(&self, theme: Theme, cx: &Context<Self>) -> Option<AnyElement> {
-        self.execution.retry_failure()?;
-        let can_continue = self.can_draft_retry_continuation(cx);
+        let failure = self.execution.retry_failure()?;
+        let can_continue = self.can_continue_after_retry_failure(cx);
+        let detail = failure
+            .final_error()
+            .map(str::to_owned)
+            .or_else(|| self.transcript.trailing_assistant_error());
         let hint = if can_continue {
             tr!("view.retry_continue_hint")
         } else {
             tr!("view.retry_continue_blocked")
         };
+        let last_assistant_ix = self.transcript.message_count().checked_sub(1);
         let actions = div()
             .flex()
             .flex_wrap()
@@ -6351,6 +6373,23 @@ impl OrbitApp {
                             this.draft_retry_continuation(window, cx);
                         }),
                     ),
+            )
+            .when_some(
+                last_assistant_ix.filter(|_| self.client.is_some() && can_continue),
+                |row, ix| {
+                    row.child(
+                        Button::new("retry-regenerate", ButtonVariant::Secondary)
+                            .size(ButtonSize::Default)
+                            .label(tr!("common.retry"))
+                            .on_click(
+                                &theme,
+                                cx.listener(move |this, _, window, cx| {
+                                    this.execution.dismiss_retry_failure();
+                                    this.regenerate_turn(ix, window, cx);
+                                }),
+                            ),
+                    )
+                },
             )
             .child(
                 Button::new("retry-diagnostics", ButtonVariant::Secondary)
@@ -6389,7 +6428,7 @@ impl OrbitApp {
                 .child(error_state(
                     theme,
                     &tr!("events.retries_exhausted"),
-                    None,
+                    detail.as_deref(),
                     Some(&hint),
                     Some(actions.into_any_element()),
                 ))

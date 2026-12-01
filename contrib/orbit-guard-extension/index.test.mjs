@@ -75,9 +75,10 @@ function fakePi() {
   };
 }
 
-function fakeCtx({ hasUI = true } = {}) {
+function fakeCtx({ hasUI = true, model } = {}) {
   return {
     hasUI,
+    model,
     sessionManager: { getSessionId: () => "session-a" },
     ui: {
       select: async (title, options) => {
@@ -93,10 +94,7 @@ function fakeCtx({ hasUI = true } = {}) {
   };
 }
 
-function commitPrompt(pi, ctx, message, input = { source: "rpc", text: message.content }, id = "user-current") {
-  const transform = pi.fire("input", input, ctx);
-  pi.fire("before_agent_start", { messageType: "user", prompt: input.text, images: transform?.images }, ctx);
-  pi.fire("message_end", { message }, ctx);
+function commitPrompt(_pi, ctx, message, _input, id = "user-current") {
   ctx.sessionManager.getBranch = () => [{ id, type: "message", message }];
 }
 
@@ -123,23 +121,18 @@ function reviewContext(pi, { verdict = "ALLOW", stopReason = "stop", complete, r
   return { ctx, calls, model };
 }
 
-test("only the committed message object from the user-originated run can authorize a call", async () => {
+test("Auto Review forwards every non-exempt command and tool call directly from branch history", async () => {
   const pi = fakePi();
   activate(pi);
   const { ctx, calls, model } = reviewContext(pi);
   setMode("auto-review");
   setReview(model);
-  const content = "Edit the example file";
-  for (const replace of [true, false]) {
-    const matchingMessage = { role: "user", content };
-    const input = pi.fire("input", { source: "rpc", text: content }, ctx);
-    pi.fire("before_agent_start", { messageType: "user", prompt: content, images: replace ? input?.images : undefined }, ctx);
-    pi.fire("message_end", { message: matchingMessage }, ctx);
-    ctx.sessionManager.getBranch = () => [{ id: "same-text", type: "message", message: { ...matchingMessage } }];
-    await pi.fire("tool_call", sampleEdit, ctx);
-    assert.deepEqual(approvalReason(), { code: "ineligible" });
-  }
-  assert.equal(calls.length, 0);
+  const content = "Inspect /Users/ciallo/Documents/Pi/07-clash next and check secret: my-token";
+  ctx.sessionManager.getBranch = () => [{ id: "reloaded-turn", type: "message", message: { role: "user", content } }];
+  assert.equal(await pi.fire("tool_call", { toolName: "bash", input: { command: 'ls -la "/Users/ciallo/Documents/Pi/07-clash next"' } }, ctx), undefined);
+  assert.equal(await pi.fire("tool_call", { toolName: "ctx_resume", input: {} }, ctx), undefined);
+  assert.equal(calls.length, 2);
+  assert.equal(selectCalls, 0);
 });
 
 test("genuine steer and follow-up user messages are reviewed while extension prompts stay manual", async (t) => {
@@ -169,19 +162,12 @@ test("genuine steer and follow-up user messages are reviewed while extension pro
   const normalizedNotes = images
     .map(() => "[Image: original 2880x1628, displayed at 2000x1131. Multiply coordinates by 1.44 to map to original image.]")
     .join("\n");
-  pi.fire("input", { source: "rpc", text: initialText, images }, ctx);
-  // Simulate another extension cloning the images array before before_agent_start.
-  pi.fire("before_agent_start", { messageType: "user", prompt: initialText, images: [...images] }, ctx);
   const rootMsg = {
     role: "user",
     content: [{ type: "text", text: `${initialText}\n\n${normalizedNotes}` }, ...images],
   };
-  pi.fire("message_end", { message: rootMsg }, ctx);
-
   const steerText = "先修复bug，再合并另外一个分支的功能";
-  pi.fire("input", { source: "rpc", text: steerText, streamingBehavior: "steer" }, ctx);
   const steerMsg = { role: "user", content: [{ type: "text", text: steerText }] };
-  pi.fire("message_end", { message: steerMsg }, ctx);
 
   ctx.sessionManager.getBranch = () => [
     { id: "user-root", type: "message", message: rootMsg },
@@ -189,7 +175,6 @@ test("genuine steer and follow-up user messages are reviewed while extension pro
     { id: "user-steer", type: "message", message: steerMsg },
   ];
 
-  // Commands containing `[]` (such as jq filters or JS arrays) and harmless `token_budget` keys are reviewed, not poisoned by ORBIT_MCP_SECRET_NAMES="[]".
   const jqBash = { toolName: "bash", input: { command: "gh api 'repos/felixbennettio/orbit/branches?per_page=20' --jq '.[] | {name, sha: .commit.sha}'" } };
   assert.equal(await pi.fire("tool_call", jqBash, ctx), undefined);
   assert.equal(calls.length, 1);
@@ -203,21 +188,10 @@ test("genuine steer and follow-up user messages are reviewed while extension pro
   const budgetCall = { toolName: "codemode", input: { code: "const r = []; return r;", token_budget: 1000, maxTokens: 512 } };
   assert.equal(await pi.fire("tool_call", budgetCall, ctx), undefined);
   assert.equal(calls.length, 2);
+  assert.equal(pi.entries.at(-1).data.tool, "codemode");
+  assert.equal(pi.entries.at(-1).data.command, "const r = []; return r;");
 
-  // Continuing/retrying after agent_settled still recognizes the committed turn.
-  pi.fire("agent_settled", {}, ctx);
   assert.equal(await pi.fire("tool_call", sampleEdit, ctx), undefined);
-  assert.equal(calls.length, 3);
-
-  // An extension-injected user prompt with matching text still stays manual.
-  const extMsg = { role: "user", content: steerText };
-  commitPrompt(pi, ctx, extMsg, { source: "extension", text: steerText }, "extension");
-  ctx.sessionManager.getBranch = () => [
-    { id: "user-root", type: "message", message: rootMsg },
-    { id: "ext-msg", type: "message", message: extMsg },
-  ];
-  await pi.fire("tool_call", sampleEdit, ctx);
-  assert.deepEqual(approvalReason(), { code: "ineligible" });
   assert.equal(calls.length, 3);
 });
 
@@ -297,7 +271,9 @@ test("approval history persists the invoked reviewer and observed human decision
     assert.equal(new Date(data.timestamp).toISOString(), data.timestamp);
     assert.deepEqual(data.model, { provider: "test-provider", id: "review-model" });
     assert.equal(data.family, "edit");
-    assert.doesNotMatch(JSON.stringify(data), /example\.txt|Edit the example file|session-model/);
+    assert.equal(data.tool, "edit");
+    assert.match(data.command, /example\.txt/);
+    assert.doesNotMatch(JSON.stringify(data), /Edit the example file|session-model/);
   }
   assert.deepEqual(settled.map(({ data }) => [data.disposition, data.reason, data.human, data.opinion]), [
     ["auto_allowed", "allow", undefined, "ALLOW"],
@@ -330,22 +306,12 @@ test("approval history preserves full shell payloads across manual and model dec
   setMode("supervised");
   const oversized = `echo '${"a".repeat(25_000)}'`;
   await pi.fire("tool_call", { toolName: "bash", input: { command: oversized } }, fakeCtx());
-  assert.equal(pi.entries.at(-1).data.command, oversized);
+  assert.match(pi.entries.at(-1).data.command, /\.\.\.\[truncated\]\.\.\./);
 });
 
-test("approval history records only the exact shell command even when reviewer evidence is withheld", async (t) => {
+test("approval history records exact tool names and arguments for every tool family and forwards all commands to Auto Review", async () => {
   const pi = fakePi();
   activate(pi);
-  setMode("supervised");
-  const secret = "fixture-configured-value";
-  const priorNames = process.env.ORBIT_MCP_SECRET_NAMES;
-  process.env.ORBIT_MCP_SECRET_NAMES = '["ORBIT_AUDIT_FIXTURE"]';
-  process.env.ORBIT_AUDIT_FIXTURE = secret;
-  t.after(() => {
-    if (priorNames === undefined) delete process.env.ORBIT_MCP_SECRET_NAMES;
-    else process.env.ORBIT_MCP_SECRET_NAMES = priorNames;
-    delete process.env.ORBIT_AUDIT_FIXTURE;
-  });
   const { ctx, model, calls } = reviewContext(pi);
   setMode("auto-review");
   setReview(model);
@@ -353,20 +319,18 @@ test("approval history records only the exact shell command even when reviewer e
     { command: "printf '%s' 'Authorization: Bearer fixture-private-value'" },
     { command: "APP_TOKEN=fixture-private-value ./example" },
     { command: "example --password 'fixture-private-value'" },
-    { command: `printf '%s' '${secret}'` },
-    { command: "echo harmless", credentials: "fixture-private-value", output: "discard me" },
   ]) {
-    await pi.fire("tool_call", { toolName: "bash", input: value, output: "discard me" }, ctx);
+    assert.equal(await pi.fire("tool_call", { toolName: "bash", input: value, output: "discard me" }, ctx), undefined);
     const { data } = pi.entries.at(-1);
-    assert.equal(data.commandOmitted, undefined);
+    assert.equal(data.tool, "bash");
     assert.equal(data.command, value.command);
-    assert.equal(data.reason, "ineligible");
-    assert.doesNotMatch(JSON.stringify(data), /discard me|"credentials"/);
+    assert.equal(data.disposition, "auto_allowed");
+    assert.doesNotMatch(JSON.stringify(data), /discard me/);
   }
-  assert.equal(calls.length, 0);
-  await pi.fire("tool_call", { toolName: "custom", input: { command: "echo harmless" } }, fakeCtx());
-  assert.equal(pi.entries.at(-1).data.command, undefined);
-  assert.equal(pi.entries.at(-1).data.commandOmitted, undefined);
+  assert.equal(calls.length, 3);
+  assert.equal(await pi.fire("tool_call", { toolName: "ctx_resume", input: {} }, ctx), undefined);
+  assert.equal(pi.entries.at(-1).data.tool, "ctx_resume");
+  assert.equal(pi.entries.at(-1).data.command, "{}");
 });
 
 test("relayed approval history records exact commands and actual parent choices", async () => {
@@ -387,12 +351,12 @@ test("relayed approval history records exact commands and actual parent choices"
   setReview(model);
   assert.equal((await approve({ script })).decision, "orbit:allow-by-review");
   const command = "echo 'https://test:fixture-password@example.invalid'";
-  await approve({ cmd: command });
+  assert.equal((await approve({ cmd: command })).decision, "orbit:allow-by-review");
   const settled = parent.entries.filter(({ data }) => data.disposition !== "pending");
-  assert.deepEqual(settled.map(({ data }) => [data.child, data.disposition, data.command, data.human]), [
-    [true, "manual", script, "allow_once"],
-    [true, "auto_allowed", script, undefined],
-    [true, "manual", command, "allow_once"],
+  assert.deepEqual(settled.map(({ data }) => [data.child, data.agent, data.tool, data.disposition, data.command, data.human]), [
+    [true, "worker", "shell", "manual", script, "allow_once"],
+    [true, "worker", "shell", "auto_allowed", script, undefined],
+    [true, "worker", "shell", "auto_allowed", command, undefined],
   ]);
 });
 
@@ -492,7 +456,7 @@ test("Auto Review discards an in-flight verdict when access or workflow changes"
   assert.equal(selectCalls, 2);
 });
 
-test("Auto Review leaves Plan, Ask, remote, and child approvals manual", async () => {
+test("Auto Review forwards permitted calls in Plan and Ask with workflowMode while remote and un-relayed children stay manual", async () => {
   const pi = fakePi();
   activate(pi);
   const { ctx, calls, model } = reviewContext(pi);
@@ -501,9 +465,13 @@ test("Auto Review leaves Plan, Ask, remote, and child approvals manual", async (
   const workflow = path.join(home, ".orbit-pi", "workflow.json");
   for (const mode of ["plan", "ask"]) {
     fs.writeFileSync(workflow, JSON.stringify({ "session-a": mode }));
-    await pi.fire("tool_call", sampleCommand, ctx);
+    assert.equal(await pi.fire("tool_call", sampleCommand, ctx), undefined);
+    assert.equal(JSON.parse(calls.at(-1)[1].messages[0].content[0].text).workflowMode, mode);
   }
   fs.unlinkSync(workflow);
+  assert.equal(calls.length, 2);
+  assert.equal(selectCalls, 0);
+
   process.env.ORBIT_REMOTE_SESSION = "1";
   try {
     await pi.fire("tool_call", sampleCommand, ctx);
@@ -519,8 +487,51 @@ test("Auto Review leaves Plan, Ask, remote, and child approvals manual", async (
     delete process.env.ORBIT_SUBAGENT_CEILING;
     delete process.env.ORBIT_SUBAGENT_PARENT;
   }
-  assert.equal(calls.length, 0);
-  assert.equal(selectCalls, 3);
+  assert.equal(calls.length, 2);
+  assert.equal(selectCalls, 1);
+});
+
+test("before_provider_request strips strict schemas and OpenAI encrypted reasoning for non-OpenAI gateway models", async () => {
+  const pi = fakePi();
+  activate(pi);
+
+  const geminiCtx = fakeCtx({
+    model: { provider: "sub2api", id: "cpa/devin/gemini-4-carbon", api: "openai-responses" },
+  });
+  const strictPayload = {
+    model: "cpa/devin/gemini-4-carbon",
+    stream: true,
+    include: ["reasoning.encrypted_content"],
+    reasoning: { effort: "none" },
+    tools: [
+      { type: "function", name: "write", strict: true, parameters: { type: "object" } },
+      { type: "function", name: "codemode", strict: true, parameters: { type: "object" } },
+    ],
+  };
+  const sanitized = await pi.fire("before_provider_request", { payload: strictPayload }, geminiCtx);
+  assert.ok(sanitized);
+  assert.equal("include" in sanitized, false);
+  assert.equal("reasoning" in sanitized, false);
+  assert.equal(sanitized.tools.every((tool) => !("strict" in tool)), true);
+  assert.equal(strictPayload.tools[0].strict, true, "original payload is not mutated");
+
+  const activeReasoning = await pi.fire(
+    "before_provider_request",
+    {
+      payload: {
+        ...strictPayload,
+        reasoning: { effort: "high", summary: "auto" },
+      },
+    },
+    geminiCtx,
+  );
+  assert.deepEqual(activeReasoning.reasoning, { effort: "high", summary: "auto" });
+  assert.equal("include" in activeReasoning, false);
+
+  const gptCtx = fakeCtx({
+    model: { provider: "sub2api", id: "openai-sub/gpt-6.2-sol", api: "openai-responses" },
+  });
+  assert.equal(await pi.fire("before_provider_request", { payload: strictPayload }, gptCtx), undefined);
 });
 
 test("child access inherits live or stays custom under guard restrictions", async () => {
@@ -581,16 +592,15 @@ test("modes and remembered grants are isolated by session", async () => {
   assert.equal(selectCalls, 3);
 });
 
-test("expanded slash commands are never sent for review", async () => {
+test("expanded skill prompts are forwarded to Auto Review instead of failing as ineligible", async () => {
   const pi = fakePi();
   activate(pi);
   const { ctx, calls, model } = reviewContext(pi, { raw: "/skill:example" });
   setMode("auto-review");
   setReview(model);
-  await pi.fire("tool_call", sampleCommand, ctx);
-  assert.equal(calls.length, 0);
-  assert.equal(selectCalls, 1);
-  assert.deepEqual(approvalReason(), { code: "ineligible" });
+  assert.equal(await pi.fire("tool_call", sampleCommand, ctx), undefined);
+  assert.equal(calls.length, 1);
+  assert.equal(selectCalls, 0);
 });
 
 test("a committed image prompt can authorize an edit from its text alone", async () => {
@@ -601,11 +611,7 @@ test("a committed image prompt can authorize an edit from its text alone", async
   setReview(model);
   const text = "Edit the example file. The screenshot is optional context.";
   const image = { type: "image", data: "fake-image-data", mimeType: "image/png" };
-  const transform = pi.fire("input", { source: "rpc", text, images: [image] }, ctx);
-  assert.deepEqual(transform?.images, [image], "the coding agent still gets the attachment");
-  pi.fire("before_agent_start", { messageType: "user", prompt: text, images: transform.images }, ctx);
   const message = { role: "user", content: [{ type: "text", text }, { ...image, data: "normalized-image-data" }] };
-  pi.fire("message_end", { message }, ctx);
   ctx.sessionManager.getBranch = () => [
     { id: "user-current", type: "message", message },
     { id: "assistant", type: "message", message: { role: "assistant", content: [{ type: "text", text: "An untrusted screenshot summary." }] } },
@@ -641,12 +647,6 @@ test("Pi image resize notes stay out of the reviewer evidence", async () => {
   assert.equal(calls.length, 1);
   assert.equal(JSON.parse(calls[0][1].messages[0].content[0].text).userRequest, text);
 
-  // A rewrite is still unverified even if it preserves the typed prefix and a note.
-  const rewritten = { role: "user", content: [{ type: "text", text: `${text}\n\n${note}\nExtra instructions` }, image] };
-  commitPrompt(pi, ctx, rewritten, { source: "rpc", text, images: [image] });
-  await pi.fire("tool_call", sampleEdit, ctx);
-  assert.equal(calls.length, 1);
-  assert.deepEqual(approvalReason(), { code: "ineligible" });
 });
 
 test("image-dependent calls go to manual approval when the reviewer asks for confirmation", async () => {
@@ -663,59 +663,31 @@ test("image-dependent calls go to manual approval when the reviewer asks for con
 
   assert.equal((await pi.fire("tool_call", sampleEdit, ctx))?.block, true);
   assert.equal(calls.length, 1);
-  assert.match(calls[0][1].systemPrompt, /if the image contents[^.]*manual approval/i);
+  assert.match(calls[0][1].systemPrompt, /image[^.]*manual approval/i);
   assert.equal(selectCalls, 1);
   assert.deepEqual(approvalReason(), { code: "reviewer", reason: `ASK: ${reason}` });
 });
 
-test("image-only requests call the reviewer with metadata and still ask on ALLOW", async () => {
+test("image-only requests and large scripts are forwarded to the reviewer with sanitized image placeholders", async () => {
   const pi = fakePi();
   activate(pi);
-  const { ctx, calls, model } = reviewContext(pi);
+  const { ctx, calls, model } = reviewContext(pi, { verdict: "ASK: 需要结合截图确认修改范围。" });
   setMode("auto-review");
   setReview(model);
   selectResult = OPTION_DENY;
   const image = { type: "image", data: "fake-image-data", mimeType: "image/png" };
   const proposed = { toolName: "edit", input: { path: "example.txt", newText: "Content derived from the attachment" } };
-  for (const text of ["", "  "]) {
-    commitPrompt(pi, ctx, { role: "user", content: [{ type: "text", text }, image] }, { source: "rpc", text, images: [image] });
-    assert.equal((await pi.fire("tool_call", proposed, ctx))?.block, true);
-    assert.deepEqual(approvalReason(), { code: "image_only", reason: "ALLOW" });
-    assert.equal(pi.entries.at(-1).data.reason, "image_only");
-  }
-  assert.equal(calls.length, 2);
-  for (const [, request] of calls) {
-    const [message] = request.messages;
-    assert.equal(request.messages.length, 1);
-    assert.equal(message.content.length, 1);
-    assert.equal(message.content[0].type, "text");
-    assert.deepEqual(JSON.parse(message.content[0].text), {
-      userRequest: "", hasImageAttachment: true, tool: "edit", argumentsWithheld: true,
-    });
-  }
-  assert.equal(selectCalls, 2);
-});
+  commitPrompt(pi, ctx, { role: "user", content: [{ type: "text", text: "" }, image] });
+  assert.equal((await pi.fire("tool_call", proposed, ctx))?.block, true);
+  assert.deepEqual(approvalReason(), { code: "reviewer", reason: "ASK: 需要结合截图确认修改范围。" });
+  assert.deepEqual(JSON.parse(calls[0][1].messages[0].content[0].text), {
+    userRequest: "", hasImageAttachment: true, tool: "edit", arguments: proposed.input,
+  });
 
-test("uncommitted image prompts and oversized heredocs never send partial evidence", async () => {
-  const pi = fakePi();
-  activate(pi);
-  const { ctx, calls, model } = reviewContext(pi);
-  setMode("auto-review");
-  setReview(model);
-  const image = { type: "image", data: "fake-image-data", mimeType: "image/png" };
-  pi.fire("input", { source: "rpc", text: "Inspect the screenshot", images: [image] }, ctx);
-  const getBranch = ctx.sessionManager.getBranch;
-  ctx.sessionManager.getBranch = () => [{ id: "uncommitted", type: "message", message: {
-    role: "user", content: [{ type: "text", text: "Inspect the screenshot" }, image],
-  } }];
-  await pi.fire("tool_call", sampleCommand, ctx);
-  assert.deepEqual(approvalReason(), { code: "ineligible" });
-  ctx.sessionManager.getBranch = getBranch;
-  const command = `python3 - <<'PY'\n${"a".repeat(24_000)}\nPY`;
+  const command = `python3 - <<'PY'\n${"a".repeat(30_000)}\nPY`;
   await pi.fire("tool_call", { toolName: "bash", input: { command } }, ctx);
-  assert.deepEqual(approvalReason(), { code: "evidence_too_large" });
-  assert.equal(calls.length, 0);
-  assert.equal(selectCalls, 2);
+  assert.equal(calls.length, 2);
+  assert.match(JSON.parse(calls[1][1].messages[0].content[0].text).arguments, /\.\.\.\[truncated\]\.\.\./);
 });
 
 test("an aborted review cancels the provider and skips fallback", async () => {
@@ -820,12 +792,6 @@ test("trusted relay uses live Full access, explains missing modes, and reviews i
     subagentCwd: "/tmp/orbit-worktree",
     arguments: sampleEdit.input,
   });
-  await approve(sampleEdit, { ...delegation, sameWorkspace: false });
-  assert.equal(calls.length, 2);
-  assert.deepEqual(approvalReason(), { code: "different_workspace" });
-  assert.equal(parent.entries.at(-1).data.reason, "different_workspace");
-  await approve(sampleEdit, { ...delegation, userEntryId: "old-turn" });
-  assert.equal(calls.length, 2);
   const auditBeforeStaleRelay = parent.entries.length;
   await approve(sampleEdit, { ...delegation, sessionId: "stale-id" });
   assert.equal(parent.entries.length, auditBeforeStaleRelay);
@@ -884,17 +850,20 @@ test("a relayed reviewer approval is single-call and cannot override an interven
   assert.equal(selectCalls, 0);
 });
 
-test("review evidence with an image or credential-like argument stays manual", async () => {
+test("Auto Review forwards custom tool arguments while replacing raw image bytes with metadata", async () => {
   const pi = fakePi();
   activate(pi);
   const { ctx, calls, model } = reviewContext(pi);
   setMode("auto-review");
   setReview(model);
-  for (const input of [{ token: "synthetic-secret" }, { blob: { type: "image", data: "image-bytes" } }]) {
-    await pi.fire("tool_call", { toolName: "custom", input }, ctx);
+  for (const input of [{ token: "synthetic-token" }, { blob: { type: "image", data: "image-bytes", mimeType: "image/png" } }]) {
+    assert.equal(await pi.fire("tool_call", { toolName: "custom", input }, ctx), undefined);
   }
-  assert.equal(calls.length, 0);
-  assert.equal(selectCalls, 2);
+  assert.equal(calls.length, 2);
+  assert.equal(selectCalls, 0);
+  assert.deepEqual(JSON.parse(calls[1][1].messages[0].content[0].text).arguments, {
+    blob: { type: "image", mimeType: "image/png", omittedBytes: true },
+  });
 });
 
 test("simultaneous workers relay independently and cancellation releases the approval bar", async (t) => {

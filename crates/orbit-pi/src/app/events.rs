@@ -1569,6 +1569,7 @@ impl OrbitApp {
                 if let Some(file) = data.get("sessionFile").and_then(Value::as_str) {
                     self.adopt_session_file(PathBuf::from(file));
                 }
+                self.maybe_auto_compact_at_threshold(cx);
             }
             "new_session" => {
                 if !self.busy {
@@ -1581,6 +1582,7 @@ impl OrbitApp {
                 self.added = 0;
                 self.removed = 0;
                 self.context = None;
+                self.last_auto_compacted_tokens = None;
                 self.session_usage = None;
                 // Widgets belong to the process that sent them.
                 self.extension_widgets.clear();

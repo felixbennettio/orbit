@@ -127,45 +127,30 @@ the reviewer. Explicit Ask still prompts you and
 Deny blocks the call. Plan and Ask retain their read-only limits, remote
 sessions stay Supervised, and child tool ceilings still apply.
 
-A local Build child that inherits Auto Review can use the parent's reviewer.
-The guard requires the same parent session and active user run that launched
-the child (including across mid-run Steer and Follow-up messages), with
-original text captured before Pi's prompt expansion. When a delegated child
-runs in another working directory, the reviewer receives `subagentCwd` so it
-can verify whether the user authorized working in that path. Missing or stale
-intent falls back to the parent's approval bar. A missing per-session access
+A local child that inherits Auto Review can use the parent's reviewer across
+Build, Plan, and Ask workflows as well as resumed sessions, mid-run Steer and
+Follow-up messages, and Retry/Continue turns. When a delegated child runs in
+another working directory, the reviewer receives `subagentCwd` so it can verify
+whether the user authorized working in that path. A missing per-session access
 mode falls back to Supervised.
 
-For eligible reviews with user text, the selected model provider receives the
-proposed tool arguments and the verified text of the active user request
-(including mid-run Steer and Follow-up messages, and across Retry/Continue in
-the same session). If
-the prompt includes images, the provider receives an attachment flag. Images
-and assistant summaries are excluded. If the reviewer needs to see an image
-to verify a call, it should ask for manual approval. For image-only prompts,
-the reviewer receives the tool name and attachment flag, with the arguments
-withheld. Any `ALLOW` for an image-only prompt still requires manual approval.
-Otherwise, an exact `ALLOW` applies to that single call. The guard rechecks the
-active access mode, workflow, rules, and saved model before using a verdict.
-Only Auto Review uses the saved model.
+Every tool call that requires approval in Auto Review (unless matched by an
+explicit Ask or Deny rule) is forwarded to the configured review model along
+with the active user request text from the session branch, the active workflow
+mode, attachment presence, and tool arguments (with raw base64 image payloads
+replaced by size-free placeholders). An exact `ALLOW` applies to that single
+call; any other reply or failure falls back to manual approval and displays the
+reviewer's complete visible explanation as scrollable plain text. Virtual
+models are unsupported for Auto Review; choose a nonvirtual model in
+Settings → Permissions.
 
-The approval bar shows the reviewer's full visible reply as scrollable plain
-text. Skipped, failed, and empty reviews show a localized explanation.
-Virtual models are unsupported for Auto Review.
-Choose a nonvirtual model in Settings → Permissions to use the reviewer.
-Expanded and unverified input still require manual approval. The guard skips
-sending evidence containing recognized credentials, configured secret values,
-or image payloads. Other secrets may appear as ordinary text, so use manual
-approval for sensitive requests. Tool arguments that exceed the
-24,000-character evidence limit require manual approval. Auto Review cannot
-authorize a call from partial evidence.
-
-The sidebar’s **Approval history** lists the recorded disposition and human
-choice, when available. New shell approval records include the full command as
-plain text. Orbit shows `[…]` instead of the command when its evidence check
-finds recognized credentials or configured secret values. Older entries keep
-their original fields. If a refresh fails, the page shows a notice and keeps
-the previously loaded entries visible.
+The sidebar’s **Approval history** lists every recorded approval across shell
+commands, file edits, network requests, MCP tools, and custom tools, including
+the tool name, subagent name (when delegated), full command or JSON arguments,
+reviewer model and expandable opinion, and escalation chain (`auto_allowed`,
+`Auto Review → Manual`, `manual`, `cancelled`, `superseded`). Older entries
+keep their original fields. If a refresh fails, the page shows a notice and
+keeps the previously loaded entries visible.
 
 ## Storage and failure behaviour
 

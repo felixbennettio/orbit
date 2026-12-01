@@ -69,14 +69,19 @@ pub(super) struct PendingSessionRequest {
     approval: bool,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub(super) struct RetryFailure {
     attempt: Option<u64>,
+    final_error: Option<String>,
     settled: bool,
 }
 
 impl RetryFailure {
-    pub(super) fn diagnostics(self) -> String {
+    pub(super) fn final_error(&self) -> Option<&str> {
+        self.final_error.as_deref()
+    }
+
+    pub(super) fn diagnostics(&self) -> String {
         // Allowlist numeric metadata. Provider errors can contain secrets,
         // request bodies, or workspace data and must never be copied here.
         let mut text = String::from("Orbit: auto_retry_end\nOutcome: failed (settled)");
@@ -135,8 +140,9 @@ impl SessionExecution {
         }
     }
 
-    pub(super) fn retry_failure(&self) -> Option<RetryFailure> {
+    pub(super) fn retry_failure(&self) -> Option<&RetryFailure> {
         self.retry_failure
+            .as_ref()
             .filter(|failure| failure.settled && self.status() == SessionStatus::Failed)
     }
 
@@ -358,7 +364,7 @@ impl SessionExecution {
                 } else {
                     self.outcome
                 };
-                let retry_failure = self.retry_failure;
+                let retry_failure = self.retry_failure.clone();
                 *self = Self::from_status(outcome);
                 if outcome == SessionStatus::Failed {
                     self.retry_failure = retry_failure.map(|failure| RetryFailure {
@@ -383,6 +389,12 @@ impl SessionExecution {
                         self.outcome = SessionStatus::Failed;
                         self.retry_failure = Some(RetryFailure {
                             attempt: value.get("attempt").and_then(Value::as_u64),
+                            final_error: value
+                                .get("finalError")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|text| !text.is_empty())
+                                .map(str::to_owned),
                             settled: false,
                         });
                     }

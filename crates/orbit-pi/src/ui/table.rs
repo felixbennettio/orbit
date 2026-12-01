@@ -634,4 +634,72 @@ mod tests {
         assert_eq!(inner.style().border_color, Some(theme.border_subtle));
         assert!(last.style().border_color.is_none());
     }
+
+    #[gpui::test]
+    fn vertical_wheel_over_horizontal_scroller_scrolls_page_without_drifting_sideways(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use gpui::{
+            point, px, AppContext, Context, Modifiers, Render, ScrollDelta, ScrollHandle,
+            ScrollWheelEvent, Window,
+        };
+
+        struct ScrollProbe {
+            outer: ScrollHandle,
+            table: ScrollHandle,
+        }
+        impl Render for ScrollProbe {
+            fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+                div()
+                    .id("outer-scroll")
+                    .size(gpui::size(px(300.), px(200.)))
+                    .overflow_y_scroll()
+                    .track_scroll(&self.outer)
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(600.))
+                            .child(
+                                div()
+                                    .id("table-scroll")
+                                    .w(px(300.))
+                                    .h(px(150.))
+                                    .overflow_x_scroll()
+                                    .track_scroll(&self.table)
+                                    .child(div().w(px(900.)).h(px(150.))),
+                            ),
+                    )
+            }
+        }
+
+        let outer = ScrollHandle::new();
+        let table = ScrollHandle::new();
+        let ( outer_read, table_read ) = (outer.clone(), table.clone());
+        let (_, cx) = cx.add_window_view(|_, _| ScrollProbe { outer, table });
+        cx.update(|window, cx| window.draw(cx).clear());
+
+        // Plain vertical mouse wheel or slightly diagonal vertical trackpad swipe:
+        // page scrolls vertically, table stays locked at x == 0.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(100.), px(60.)),
+            delta: ScrollDelta::Pixels(point(px(-2.), px(-40.))),
+            modifiers: Modifiers::none(),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert_eq!(table_read.offset().x, px(0.), "vertical scroll must not slide table sideways");
+        assert!(outer_read.offset().y < px(0.), "outer page scrolls vertically");
+
+        let outer_y = outer_read.offset().y;
+        // Predominantly horizontal swipe: table scrolls horizontally, page y stays put.
+        cx.simulate_event(ScrollWheelEvent {
+            position: point(px(100.), px(60.)),
+            delta: ScrollDelta::Pixels(point(px(-50.), px(-3.))),
+            modifiers: Modifiers::none(),
+            ..Default::default()
+        });
+        cx.update(|window, cx| window.draw(cx).clear());
+        assert!(table_read.offset().x < px(0.), "horizontal swipe scrolls table");
+        assert_eq!(outer_read.offset().y, outer_y, "horizontal swipe stops vertical page drift");
+    }
 }

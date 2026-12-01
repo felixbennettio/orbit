@@ -2420,12 +2420,25 @@ impl Interactivity {
                     let old_scroll_offset = *scroll_offset;
                     let delta = event.delta.pixel_delta(line_height);
 
+                    let horizontal_only =
+                        overflow.x == Overflow::Scroll && overflow.y != Overflow::Scroll;
                     let mut delta_x = Pixels::ZERO;
+                    let mut consume_horizontal = false;
                     if overflow.x == Overflow::Scroll {
-                        if !delta.x.is_zero() {
+                        if horizontal_only {
+                            if event.modifiers.shift
+                                && delta.x.is_zero()
+                                && !delta.y.is_zero()
+                                && !restrict_scroll_to_axis
+                            {
+                                delta_x = delta.y;
+                                consume_horizontal = true;
+                            } else if !delta.x.is_zero() && delta.x.abs() > delta.y.abs() {
+                                delta_x = delta.x;
+                                consume_horizontal = true;
+                            }
+                        } else if !delta.x.is_zero() {
                             delta_x = delta.x;
-                        } else if !restrict_scroll_to_axis && overflow.y != Overflow::Scroll {
-                            delta_x = delta.y;
                         }
                     }
                     let mut delta_y = Pixels::ZERO;
@@ -2445,6 +2458,9 @@ impl Interactivity {
                     }
                     scroll_offset.y += delta_y;
                     scroll_offset.x += delta_x;
+                    if consume_horizontal {
+                        cx.stop_propagation();
+                    }
                     if *scroll_offset != old_scroll_offset {
                         cx.notify(current_view);
                     }

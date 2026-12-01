@@ -357,6 +357,7 @@ pub(crate) struct TranscriptView {
     pub summary_files: Option<TurnFiles>,
     pub summary_turn: Option<usize>,
     pub history_cards: Vec<HistoryCard>,
+    pub suppress_trailing_error: bool,
     /// When the settled run finished (last message's timestamp) — shown in
     /// the summary card's footer next to the copy affordance.
     pub summary_finished_at: Option<i64>,
@@ -1839,6 +1840,7 @@ struct RowPaint {
     /// True for the last message when the tail summary owns the footer, so
     /// the per-message footer is not drawn a second time above it.
     suppress_footer: bool,
+    suppress_error: bool,
     expanded_turns: Rc<RefCell<HashSet<usize>>>,
     expanded_activities: ExpandedActivities,
     copied_at: Rc<RefCell<HashMap<usize, Instant>>>,
@@ -1934,6 +1936,7 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
     let rewind = view.rewind.clone();
     let regenerate = view.regenerate.clone();
     let export_response = view.export_response.clone();
+    let suppress_trailing_error = view.suppress_trailing_error;
     let search_hits = view.search_hits.clone();
     let search_active = view.search_active.clone();
 
@@ -2175,6 +2178,7 @@ pub(crate) fn render_transcript(view: TranscriptView, cx: &gpui::App) -> impl In
                     fold_open,
                     copied: copied_now,
                     suppress_footer: suppress_message_footer(card_owns_footer, ix, row_count),
+                    suppress_error: suppress_trailing_error && ix + 1 == row_count,
                     expanded_turns: expanded_turns.clone(),
                     expanded_activities: expanded_activities.clone(),
                     copied_at: copied.clone(),
@@ -3206,7 +3210,7 @@ fn render_assistant(message: &ChatMessage, paint: &RowPaint) -> impl IntoElement
     // A turn that ended in a provider/agent error (e.g. an unsupported
     // model). pi carries the message in `errorMessage`; render it so a
     // failed turn is never an empty row.
-    if let Some(error) = &message.error {
+    if let Some(error) = message.error.as_ref().filter(|_| !paint.suppress_error) {
         // With text, the response footer already offers regenerate; without
         // it, this card is the only place the failure can be retried.
         let retry = (!paint.live && !message.has_text())
